@@ -18,7 +18,7 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 
 | Dependency | Range |
 |------------|-------|
-| `pydantic` | `>=2.8.0,<3.0` (the first with Python 3.13 wheels) |
+| `pydantic` | `>=2.8.2,<3.0` (the first with Python 3.13 wheels on every platform) |
 | `aio-pika` | `>=9.4.0,<11.0` (9.x and 10.x) |
 | `azure-storage-blob` | `>=12.19.0,<13.0` |
 | `aiohttp` | `>=3.14.4,<4.0` (security floor) |
@@ -27,11 +27,18 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 | `aiormq` | `>=6.8.0,<8.0` (used directly) |
 | `pamqp` | `>=3.3.0,<5.0` (used directly) |
 
+**The release SBOM.** Each GitHub Release carries a CycloneDX SBOM of the wheel's runtime
+dependency closure (`kbm_ledsas_sdk-<version>.cdx.json`), resolved with CPython 3.11 on Linux
+x86_64. The hashes of its platform-specific components (`aiohttp`, `cryptography`, `pydantic-core`
+and the like) are those of the `manylinux` x86_64 files: another platform, such as the base image's
+Alpine Linux (`musllinux`) or `linux/arm64`, installs files with other hashes. The versions are
+those resolved on the release day within the ranges above; the closure you install can differ.
+
 ## Releases
 
 | kbm-ledsas-sdk | Python | AMQP envelope schema | Upgrade from the previous release |
 |----------------|--------|----------------------|-----------------------------------|
-| **0.3.6**      | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but some behaviour changes and invalid input is refused; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
+| **0.3.6**      | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
 | 0.3.5          | — | — | Not released; number skipped, no changes |
 | 0.3.4          | — | — | Not released; number skipped, no changes |
 | 0.3.3          | 3.11–3.13 | `1.0` | Drop-in from 0.3.2, except for misconfigured reply routing |
@@ -59,10 +66,17 @@ directory `/app`.
 There is no image for a number that was not released. The image is built by the project
 maintainers; its build recipe is maintained by them and is not published, so the image carries no
 `org.opencontainers.image.source` label (its `org.opencontainers.image.documentation` label names
-this project). Verify an image by its digest: each release lists the image's digest in the table
-above (`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>`), and,
+this project). Verify an image by its digest: the table above lists each image's digest
+(`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>` shows it too),
+and,
 where the table says the image carries an SBOM attestation, read it with
 `docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct@<digest> --format '{{json .SBOM}}'`.
+
+Where the digests are recorded. An image is published after its release is tagged, and each
+security rebuild later still, so a digest is added to this file on the repository's default branch:
+the [current COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/main/COMPATIBILITY.md#container-base-image).
+The copy of this file in a release's source archive, or at its tag, can lack the digests of images
+published after that release.
 
 Tags. `<version>` is the first image of an SDK release and never changes. A security rebuild of the
 same SDK (Alpine, Python and the SDK's own dependencies within its declared ranges) is published

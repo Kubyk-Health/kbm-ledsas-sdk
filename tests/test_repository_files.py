@@ -256,7 +256,9 @@ def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
     assert "same recipe" not in base
     assert "is maintained by them and is not published" in base
     assert "carries no `org.opencontainers.image.source` label" in base
-    assert "Verify an image by its digest: each release lists the image's digest" in base
+    assert "Verify an image by its digest: the table above lists each image's digest" in base
+    # where a digest published after the release tag is recorded
+    assert "a digest is added to this file on the repository's default branch" in base
     assert "where the table says the image carries an SBOM attestation" in base
     # every published tag row gives its digest and says whether the image carries an SBOM
     # attestation; the moving pointers (`latest`, `<version>-current`) have no fixed digest
@@ -1145,11 +1147,21 @@ def test_upgrading_names_what_is_masked_and_what_is_not():
         assert needed in text, needed
     assert "a handler's result is sent as returned" in text
     assert "wherever they appear" not in text and "reply texts" not in text
+    # Only the SDK's own records and the client library's are masked, and a
+    # configured value only from 6 characters on.
+    assert "each when it is 6 characters or longer, in the SDK's own log records" in text
+    assert "Records of your own loggers are not masked" in text
+    assert "never in `user_message`, `stage` or `note`" in text
+    assert "in log records and in the texts" not in text
 
 
 def test_waits_cover_a_storage_outage():
     callers = " ".join(section(read("UPGRADING.md"), "Callers", level=3).split())
-    assert "Unreachable storage adds about 7.5 seconds per attempt" in callers
+    assert "Unreachable storage adds about 8 to 10 seconds per attempt" in callers
+    assert "Wait at least 60 seconds" in callers
+    # a sender's expiration is not reset by a retry
+    assert "A per-message AMQP `expiration` is not reset when a command is retried" in callers
+    assert "\nWAIT = 60\n" in section(README, "Quickstart")
     send = section(section(README, "Quickstart"), "Send it a command", level=3)
     assert "are the broker and storage reachable?" in send
     assert "(is my_service.py running?)" not in send

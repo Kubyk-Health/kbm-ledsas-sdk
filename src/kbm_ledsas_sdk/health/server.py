@@ -402,7 +402,7 @@ class HealthServer:
             logger.error(message)
             raise HealthServerStartFailure(message) from None
         logger.info(
-            "Health server listening on http://%s (/health, /ready)",
+            "Health server listening on http://%s (/health, /ready, /livez, /readyz)",
             _host_port(self.host, self.port),
         )
 

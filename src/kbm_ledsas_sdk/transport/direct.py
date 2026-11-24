@@ -465,7 +465,7 @@ class DirectTransport(Transport):
                 check_tls_files(parsed_url.query)
             # Scrub user:password from the URL before logging.
             # KBM_LEDSAS_LOG_LEVEL=DEBUG is exactly the level a stuck
-            # customer turns on; the URL in plaintext would put their
+            # user turns on; the URL in plaintext would put their
             # broker credentials in their log aggregator.
             logger.info(
                 "Connecting to the AMQP broker at %s (timeout %gs, heartbeat %s)",
@@ -626,7 +626,7 @@ class DirectTransport(Transport):
             # configuration-error path will log a single clean
             # "Configuration error: ..." line with the actionable
             # message; we just need to clean up and re-raise. Suppress
-            # the 25-line traceback here — the customer doesn't need
+            # the 25-line traceback here — the user doesn't need
             # the SDK's call stack to know the URL is misconfigured.
             logger.debug(
                 "DirectTransport.start refused by config-policy check: %s",
@@ -643,7 +643,7 @@ class DirectTransport(Transport):
             # operator-error class — wrong KBM_LEDSAS_RABBITMQ_URL
             # password, missing vhost ACL, etc. The aiormq/aio_pika
             # internals traceback (~60 lines) has no diagnostic value
-            # for the customer; the broker's reply text is the actual
+            # for the user; the broker's reply text is the actual
             # signal. Log one clean line; app.py's ServiceApp.run()
             # catches this class and exits without re-logging.
             logger.error(

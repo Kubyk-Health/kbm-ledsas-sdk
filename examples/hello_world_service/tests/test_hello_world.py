@@ -150,11 +150,12 @@ def test_idempotency_key_option_is_validated() -> None:
 def test_help_states_the_timeout_formula() -> None:
     help_text = sender.build_parser().format_help()
     assert "KBM_LEDSAS_MAX_RETRIES + 1" in " ".join(help_text.split())
-    assert "(default 30.0)" in help_text
+    assert "(default 60.0)" in help_text
 
 
 def test_default_timeout_allows_for_the_retries() -> None:
-    # The one reply comes after the last attempt: at least 30 s with the defaults.
+    # The one reply comes after the last attempt: at least 60 s with the defaults
+    # (about 40-50 s when storage is unreachable).
     captured = []
 
     async def fake_run(args):
@@ -168,7 +169,7 @@ def test_default_timeout_allows_for_the_retries() -> None:
     finally:
         sender._run = original
     assert captured == [sender.DEFAULT_TIMEOUT_S]
-    assert sender.DEFAULT_TIMEOUT_S >= 30
+    assert sender.DEFAULT_TIMEOUT_S >= 60
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +177,11 @@ def test_default_timeout_allows_for_the_retries() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _FakeAMQPConnectionError(Exception):
+class _FakeAMQPError(Exception):
+    pass
+
+
+class _FakeAMQPConnectionError(_FakeAMQPError):
     pass
 
 
@@ -204,6 +209,7 @@ def _fake_aio_pika(monkeypatch, *, get_exchange_error=None, publish_error=None, 
     fake = SimpleNamespace(
         connect=AsyncMock(side_effect=connect_error, return_value=connection),
         exceptions=SimpleNamespace(
+            AMQPError=_FakeAMQPError,
             AMQPConnectionError=_FakeAMQPConnectionError,
             ProbableAuthenticationError=_FakeAuthError,
             ChannelNotFoundEntity=_FakeNotFound,
@@ -366,6 +372,24 @@ def test_a_broker_that_never_answers_is_named_as_such(monkeypatch, capsys) -> No
     assert (
         err.startswith("error: cannot connect to the broker at") and "no answer within 0.2s" in err
     )
+    assert err.count("\n") == 1
+
+
+def test_an_unknown_virtual_host_is_one_error_line(monkeypatch, capsys) -> None:
+    # The broker closes the connection during the handshake: the client library raises a
+    # protocol error that is not a connection error, with a raw frame description as its text.
+    _fake_aio_pika(monkeypatch)
+    sys.modules["aio_pika"].connect = AsyncMock(
+        side_effect=_FakeAMQPError("Expected one of ['Connection.OpenOk'], got <Connection.Close>")
+    )
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    assert sender.main(["--timeout", "0.2"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        err.startswith("error: the broker at")
+        and "closed the connection during the handshake" in err
+    )
+    assert "a virtual host that does not exist" in err and "Connection.Close" not in err
     assert err.count("\n") == 1
 
 

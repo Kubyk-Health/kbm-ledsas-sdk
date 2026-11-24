@@ -40,8 +40,8 @@ storage account; never point them at a broker or account you share (the tests de
 and queues). With the stack's ports moved by `HELLO_WORLD_AMQP_PORT` and `HELLO_WORLD_BLOB_PORT`:
 
 ```bash
-HELLO_WORLD_AMQP_PORT=25672 HELLO_WORLD_BLOB_PORT=20010 docker compose -f examples/hello_world_service/deploy/local/docker-compose.yml up -d --wait
-export LEDSAS_TEST_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:25672/"
+HELLO_WORLD_AMQP_PORT=5673 HELLO_WORLD_BLOB_PORT=20010 docker compose -f examples/hello_world_service/deploy/local/docker-compose.yml up -d --wait
+export LEDSAS_TEST_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:5673/"
 export LEDSAS_TEST_BLOB_CONN_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:20010/devstoreaccount1;"
 pytest -m integration -rs
 ```
@@ -87,7 +87,10 @@ It also works in a release's source archive (`|| echo 315532800` gives a fixed
 ### Secret scans
 
 The same scans as the `Secret scan` workflow (its `GITLEAKS_IMAGE` and `TRUFFLEHOG_IMAGE`),
-from the repository root, with Docker:
+with Docker. The `dir` and `filesystem` scans read every file under the directory, a `.venv/`
+and caches included, and `--only-verified` sends each candidate found to its service to verify it:
+run them from the root of a fresh clone (`git clone <your clone> /tmp/ledsas-scan && cd
+/tmp/ledsas-scan`), which holds what CI scans and nothing of your environment:
 
 ```bash
 GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
@@ -137,7 +140,9 @@ git rebase --signoff HEAD~N              # last N commits
 
 1. Fork the repository and branch from `main`.
 2. Make your change with tests, in focused, signed-off commits.
-3. Run the "Pull request checks" locally (at least `ruff`, `black`, the typed consumer and `pytest`).
+3. Run the "Pull request checks" locally: at least `ruff`, `black`, the strict `mypy` check of the
+   public modules, the typed consumer, the documented calls, `pytest -m "not integration" -W error`,
+   the example service tests and the reproducible build (each one blocks the merge).
 4. Open a PR against `main` and fill in the template. A maintainer ([CODEOWNERS](CODEOWNERS))
    reviews, usually within a few business days; we squash-merge.
 
@@ -162,7 +167,7 @@ Before tagging:
 ### Pins that Dependabot does not update
 
 Dependabot updates `pyproject.toml`, the Actions, `.github/*-requirements.txt` (regenerate
-them with the `uv pip compile` line at the top of each `.in` file) and the example's
+them with the `uv pip compile` line in the header of each `.txt` file) and the example's
 requirements and compose images. Update these by hand, tag plus digest
 (`docker buildx imagetools inspect <image>:<tag>`):
 

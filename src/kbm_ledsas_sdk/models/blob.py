@@ -395,7 +395,7 @@ class BlobRef(BaseModel):
         Python 3.11+ ``urlparse`` strips newlines, tabs, and CR from the
         netloc during parsing (per CVE-2023-24329) so the ``.container``
         and ``.path`` properties return sanitized values, but the stored
-        ``.uri`` attribute holds the raw input verbatim. Customer code
+        ``.uri`` attribute holds the raw input verbatim. Application code
         that interpolates ``.uri`` into a text-format log message could
         otherwise see the control bytes survive to the terminal. Reject
         at the boundary instead — matches the strictness already applied
@@ -412,7 +412,7 @@ class BlobRef(BaseModel):
 
         # Control characters (ASCII, DEL, U+0080 to U+009F), Unicode
         # "format" characters (zero-width, bidi overrides like U+202E: they
-        # survive urlparse and can spoof what a human reviewer or customer
+        # survive urlparse and can spoof what a human reviewer or application
         # filesystem code sees), the line / paragraph separators and lone
         # surrogates are refused, by the one definition upload paths use
         # too (refused_character).
@@ -492,7 +492,7 @@ class BlobRef(BaseModel):
                 )
 
         # A '..' segment is just a literal key in Azure's flat namespace,
-        # but customer code routinely maps blob paths onto local paths
+        # but application code routinely maps blob paths onto local paths
         # (the docs themselves show csv_uri.split("/") patterns) — reject
         # the traversal shape before it can reach a filesystem. A '.'
         # segment is refused too, as for upload paths: an HTTP client

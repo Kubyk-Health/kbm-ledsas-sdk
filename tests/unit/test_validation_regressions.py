@@ -14,8 +14,10 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import warnings
 
 import pytest
 from pydantic import ValidationError
@@ -47,6 +49,29 @@ def test_aiormq_connection_error_qualname_is_expected() -> None:
     assert f"{cls.__module__}.{cls.__qualname__}" == ("aiormq.exceptions.AMQPConnectionError")
 
 
+def _close_the_spare_event_loop() -> None:
+    """Close an idle, open event loop left set for this thread (none is
+    created).
+
+    After each asyncio test, pytest-asyncio 0.24 and older set a new, unused
+    event loop for the thread. ``ServiceApp.run()`` (``asyncio.run()``)
+    replaces it without closing it, and its unclosed socket fails the run
+    under ``-W error`` (``ResourceWarning``). Called right before
+    ``app.run()``, so the test owns no loop yet. The event loop policy API is
+    deprecated from Python 3.14: its warnings are ignored here, and any
+    failure leaves the loop alone."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            policy = asyncio.get_event_loop_policy()
+            loop = getattr(getattr(policy, "_local", None), "_loop", None)
+            if loop is not None and not loop.is_running() and not loop.is_closed():
+                loop.close()
+                asyncio.set_event_loop(None)
+    except Exception:
+        return
+
+
 def test_broker_unreachable_exits_clean_without_traceback(
     monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture
 ) -> None:
@@ -65,6 +90,7 @@ def test_broker_unreachable_exits_clean_without_traceback(
     async def _noop(ctx, req):  # pragma: no cover - never invoked
         return {}
 
+    _close_the_spare_event_loop()
     with pytest.raises(SystemExit) as exc_info:
         app.run()
     assert exc_info.value.code == 1

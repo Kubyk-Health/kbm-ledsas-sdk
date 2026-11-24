@@ -73,7 +73,7 @@ async def handle(ctx, req: dict) -> dict:
     text = await ctx.blob.download_text(csv_uri)
     out = await ctx.blob.upload_json(
         container=RESULTS_CONTAINER,
-        obj={"rows": len(text.splitlines()) - 1},
+        obj={"rows": max(len(text.splitlines()) - 1, 0)},  # rows below the header line
         # idempotency_key + overwrite=True: a redelivery overwrites the same blob.
         path=f"result-{ctx.idempotency_key}.json",
         overwrite=True,
@@ -150,7 +150,11 @@ from azure.core.exceptions import AzureError
 from azure.storage.blob import BlobServiceClient
 
 CSV = "name,value\na,1\nb,2\n"
-WAIT = 30  # seconds to wait for the reply
+# Seconds to wait for the reply, also the command's expiration, which a retry does not reset.
+# 60 covers storage that refuses the connection (the reply after about 40-50 s). A storage host
+# that stops resolving takes about 100 s and one that does not answer about 3 minutes: raise it
+# for those (for example to 240), or the command is dead-lettered between two attempts, unanswered.
+WAIT = 60
 logging.getLogger("aiormq").setLevel(logging.CRITICAL)  # errors are reported below
 logging.getLogger("aio_pika").setLevel(logging.CRITICAL)
 
@@ -158,7 +162,15 @@ logging.getLogger("aio_pika").setLevel(logging.CRITICAL)
 async def main() -> None:
     with contextlib.suppress(NotImplementedError):  # a kill cleans up like Ctrl+C (not on Windows)
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
-    connection = await aio_pika.connect(os.environ["KBM_LEDSAS_RABBITMQ_URL"], timeout=10)
+    try:
+        connection = await aio_pika.connect(os.environ["KBM_LEDSAS_RABBITMQ_URL"], timeout=10)
+    except (aio_pika.exceptions.AMQPConnectionError, OSError, TimeoutError):
+        raise  # not running, wrong host or port, refused credentials: reported below
+    except AMQPError as error:
+        sys.exit(
+            f"error: the broker closed the connection during the handshake ({type(error).__name__}):"
+            " most often a virtual host that does not exist; check KBM_LEDSAS_RABBITMQ_URL"
+        )
     async with connection:
         channel = await connection.channel()
         try:
@@ -212,8 +224,9 @@ async def main() -> None:
                             break
             except TimeoutError:
                 sys.exit(
-                    f"error: no reply within {WAIT} s "
-                    "(is my_service.py running, and are the broker and storage reachable?)"
+                    f"error: no reply within {WAIT} s (is my_service.py running, and "
+                    "are the broker and storage reachable? The command expired with the wait: "
+                    "if it was still being retried, it is in the service's dead-letter queue)"
                 )
         finally:
             await rq.delete(if_unused=False, if_empty=False)
@@ -268,23 +281,36 @@ pip install kbm-ledsas-sdk==0.3.6
 is Python 3.11 on Alpine Linux with `kbm-ledsas-sdk` of the tag's version installed and pinned
 (`PIP_CONSTRAINT`), running as `kbmuser` (uid 1000) in `/app`. Build on `<version>-current`, which
 moves to each security rebuild of that SDK version; to freeze one image, pin it by digest
-(`...:0.3.6-current@sha256:<digest>`). The minimal shape of an image for the quickstart's
-`my_service.py`, next to a `requirements.txt` with your service's own dependencies (empty for the
-quickstart; for production, copy the example's
-[`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/examples/hello_world_service/Dockerfile)):
+(`...:0.3.6-current@sha256:<digest>`); with a digest pin, moving to another SDK version means
+changing the digest as well as the tag (Docker uses the digest and ignores the tag, so the old
+image and its SDK stay). The minimal shape of an image for the quickstart's `my_service.py`, next
+to a `requirements.txt` with your service's own dependencies (empty for the quickstart). It is
+the shape of the example's
+[`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/examples/hello_world_service/Dockerfile),
+which explains each step and also clears the base image's labels (`LABEL`) for your own:
 
 ```dockerfile
 FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.6-current
 WORKDIR /app
 USER root
 ENV PIP_ROOT_USER_ACTION=ignore
+# /app and the code stay root's: the service cannot change them.
+RUN chown root:root /app && chmod 0755 /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt && pip check
 COPY my_service.py .
+# Remove pip, needed only to build; fail the build if a copy is left.
+RUN python -m pip uninstall --yes pip \
+ && ! python -c "import pip" 2>/dev/null \
+ && ! find / -xdev \( -path '*/site-packages/pip' -o -name 'pip-*.dist-info' \) -print | grep .
 USER 1000:1000
 CMD ["python", "my_service.py"]
 ```
 
+- Keep every `pip` command above the step that removes pip, and install into the base image's
+  Python, not a virtual environment. The base image keeps `setuptools`, `wheel` and Python's
+  bundled `ensurepip`, whose pip and setuptools are old releases with known vulnerabilities:
+  never create a virtual environment or run `ensurepip` in the image.
 - Never list `kbm-ledsas-sdk` in your `requirements.txt`: the image pins its SDK version.
 - Alpine uses musl libc: packages without `musllinux` wheels (torch, onnxruntime, ...) do not install.
 - In a container, point the broker and storage at reachable hosts, use `amqps://` off loopback
@@ -299,7 +325,10 @@ CMD ["python", "my_service.py"]
   as blob references) or `KBM_LEDSAS_PREFETCH`: the defaults allow about 4 GiB of parsed command
   bodies, and a start under a smaller limit logs a WARNING.
 
-[COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/COMPATIBILITY.md#container-base-image) lists the tags and digests.
+[COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/COMPATIBILITY.md#container-base-image) lists the tags and digests. An image is
+published after its release is tagged, so its digest is recorded in COMPATIBILITY.md on the
+repository's default branch, and `docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>`
+shows the digest of any tag.
 
 ## Configuration
 
@@ -327,6 +356,9 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 | `KBM_LEDSAS_DEBUG` | `1`: a configuration error prints its traceback | `0` |
 | `KBM_LEDSAS_HEALTH_HOST` | Health server bind address | `127.0.0.1` |
 | `KBM_LEDSAS_HEALTH_PORT` | Health server port (`0` off) | `8090` |
+| `KBM_LEDSAS_HEALTH_VERBOSE` | `true`: health bodies name the service, version and each check (for development) | `false` |
+| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | Largest command body accepted and reply sent, in bytes (`0` off) | `16777216` |
+| `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `1`: cleartext `amqp://` to a host other than loopback, and `no_verify_ssl`, give a WARNING instead of stopping the start | `0` |
 | `KBM_LEDSAS_DEPLOYMENT_ID` | `deployment_id` in `/health` and `/ready`; wins over its older alias `KBM_LASTCOMMITID`. The SDK sets neither | *(optional)* |
 | `KBM_LASTCOMMITID` | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank | *(optional)* |
 
@@ -338,6 +370,9 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 - [Changelog](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/CHANGELOG.md)
 - [Compatibility](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/COMPATIBILITY.md)
 - [Example service](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.6/examples/hello_world_service)
+
+These documents and the example service are in the GitHub repository, at this release's tag. The
+packages on PyPI do not include them: they carry the SDK's source, this page and the license files.
 
 ## Contributing, security and license
 

@@ -152,5 +152,7 @@ there install on Alpine but are built for glibc, so `import torch` fails.
 
 1. Change the version everywhere this folder names it: the version in the `FROM` tag in the
    `Dockerfile` (and in "Base image" above), the `kbm-ledsas-sdk==` pin in "Run it locally", and
-   the pin in the docstring of `main.py`.
+   the pin in the docstring of `main.py`. If you pinned the base image by digest
+   (`...-current@sha256:<digest>`), replace the digest too: Docker uses the digest and ignores
+   the tag, so with the old digest the image keeps the old SDK whatever the tag says.
 2. Re-run the tests and one local round-trip.

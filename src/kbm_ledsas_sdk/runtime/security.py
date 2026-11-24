@@ -453,7 +453,7 @@ def check_transport_security(url: str) -> None:
 # service_name into fixed prefixes; the worst-case name is
 # ``dlq.queue.{tenant}.{service_name}.v1`` — 10 + len(tenant) + 1 +
 # len(service_name) + 3 chars. Validate the combined length at
-# config-load so the customer sees a clean ValueError pointing at the
+# config-load so the user sees a clean ValueError pointing at the
 # overflow before any I/O.
 AMQP_NAME_MAX = 127
 # Fixed overhead in the worst-case name "dlq.queue.{T}.{S}.v1":

@@ -94,7 +94,7 @@ def is_transient_azure_error(exc: BaseException) -> bool:
     """Classify an Azure exception as transient (worth retrying).
 
     Used by the SDK's blob layer to decide whether to dump a full
-    traceback on error. Customer handlers that catch ``AzureError`` can
+    traceback on error. Handlers that catch ``AzureError`` can
     use this as a hint for whether to re-raise as ``errors.Retryable``
     vs ``errors.Permanent``.
     """

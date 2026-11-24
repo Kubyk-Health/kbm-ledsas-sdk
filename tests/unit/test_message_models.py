@@ -26,7 +26,7 @@ def _envelope(**over) -> Envelope:
         idempotency_key="idem-1",
         sent_at=datetime.now(UTC),
         trace_id="trace-1",
-        reply_to="resp.dev.example_orchestrator.v1",
+        reply_to="resp.dev.example_caller.v1",
     )
     fields.update(over)
     return Envelope(**fields)
@@ -91,7 +91,7 @@ class TestReservedReplyExchange:
         with pytest.raises(pydantic.ValidationError, match="reserved broker exchange"):
             _envelope(reply_to=reply_to)
 
-    @pytest.mark.parametrize("reply_to", ["resp.dev.example_orchestrator.v1", "amqx.reply", ""])
+    @pytest.mark.parametrize("reply_to", ["resp.dev.example_caller.v1", "amqx.reply", ""])
     def test_accepted(self, reply_to):
         assert _envelope(reply_to=reply_to).reply_to == reply_to
 

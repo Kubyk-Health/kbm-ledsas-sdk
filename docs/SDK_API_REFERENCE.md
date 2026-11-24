@@ -110,12 +110,12 @@ How every value is read:
 | `KBM_LEDSAS_LOG_LEVEL` | `INFO` | Level of the `kbm_ledsas_sdk` loggers (see "Logging"). |
 | `KBM_LEDSAS_LOG_FORMAT` | `json` | `json` or `text` (see "Text format"). |
 | `KBM_LEDSAS_HANDLER_TIMEOUT` | `1800` | Handler time limit in seconds (`0` disables; max `86400`). Above `1800` (or `0`) the SDK logs one WARNING at start: keep RabbitMQ's `consumer_timeout` (30 min by default) above the longest handler run plus the time a command waits for a worker (see "Handler Timeout"). |
-| `KBM_LEDSAS_MAX_RETRIES` | `3` | `0` to `100`. Retries, NOT counting the initial attempt, for `Retryable`, `Timeout` and unexpected exceptions: the default runs a failing handler **4 times total** before its message goes to DLQ. See "Retry Mechanism". |
+| `KBM_LEDSAS_MAX_RETRIES` | `3` | `0` to `100`. Retries, NOT counting the initial attempt, for `Retryable`, `Timeout` and unexpected exceptions: the default runs a failing handler **4 times total** before its message goes to DLQ. Counted by each service process on its own: with several replicas a failing command can run more often (see "Where the retry count lives" and "Several replicas" under "Retry Mechanism"). |
 | `KBM_LEDSAS_GENERIC_ERRORS` | `false` | Send a generic message when the handler set no `user_message` (see "Generic Error Messages"). |
 | `KBM_LEDSAS_HEALTH_PORT` | `8090` | HTTP port for `/health` and `/ready` (`0` disables; at most `65535`). A port in use stops the service at start (see "Behavior under failure"). |
 | `KBM_LEDSAS_HEALTH_HOST` | `127.0.0.1` | Health server bind address: an IPv4 or IPv6 address or a host name. Write an IPv6 address without brackets (`::`, `::1`). Anything else (`999.1.1.1`, `[::]`) stops the start with one `Configuration error` line. `0.0.0.0` is what a container orchestrator's HTTP probes need; the SDK then logs one INFO line that the port is reachable from the network (a WARNING if `KBM_LEDSAS_HEALTH_VERBOSE` is also on). |
 | `KBM_LEDSAS_HEALTH_VERBOSE` | `false` | If `true`, health responses include SDK version, service name and per-check status (fingerprintable; for development). |
-| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. |
+| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. Set above `10485760` (10 MiB, the documented limit of one command, envelope and payload together) or to `0`, it gets one WARNING at start (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of one command, 10 MiB ...`): a future release lets this setting only lower that limit and refuses to start with such a value. Left unset, it is not warned on. |
 | `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `0` | If `1` (or `true`), downgrade the refusal of cleartext `amqp://` to a non-loopback host, and of `no_verify_ssl`, to a WARNING (see "Transport security"). |
 | `KBM_LEDSAS_TENANT` | _(unset)_ | Optional tenant for topology names (see "AMQP Topology"). Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. |
 | `KBM_LEDSAS_DEBUG` | `0` | If `1` (or `true`), print the full traceback of a configuration error at start instead of the one-line message. |
@@ -148,7 +148,14 @@ on their own line.
 ### Transport security
 
 Each refusal below stops the start with one `Configuration error` line
-that does not repeat any part of the URL.
+that never repeats the URL's user name or password. The cleartext
+refusal names the host (`amqp:// to non-loopback host 'broker.example'
+would transmit credentials in cleartext. ...`), except when an `@`
+follows a `/` after the `://`: part of an unencoded password could then
+be read as the host, so that refusal names no host (`amqp:// to a
+non-loopback host would transmit credentials in cleartext, and ...`). A
+refused `?cafile=`, `?certfile=` or `?keyfile=` names the path it was
+given.
 
 - **Cleartext AMQP** (`amqp://`) is accepted only for a loopback host
   (`localhost`, `127.0.0.1`, `::1`). Use `amqps://`, or set
@@ -255,7 +262,10 @@ argument, downloads (`download_bytes`, `download_json`, `download_text`,
   `Non-retryable error in handler (not retried): container 'other' is not
   allowed (KBM_LEDSAS_ALLOWED_CONTAINERS)` and one `Permanent` reply. An
   argument of the wrong type (`None`, a malformed URI) keeps its own
-  `TypeError` / `ValueError`.
+  `TypeError` / `ValueError`. A container name that is not a valid name
+  (`Bad_Name`) is never in the list, so with the list set it raises
+  `ContainerNotAllowed` too; without the list, the name check raises
+  `ValueError`. Both are not retried.
 
 The allowlist limits what a command can make the service do with its
 credential; it is not an authorization layer for callers. The credential's own scope (a
@@ -310,7 +320,7 @@ see "`errors.DeadlineExceeded`").
 | `idempotency_key` | string | Yes | Key for idempotent processing. URL-safe `^[A-Za-z0-9_\-:.]+$`, 1..128 chars. |
 | `sent_at` | string | Yes | ISO 8601 timestamp with a timezone (`2026-05-26T10:30:00Z`). Only a timestamp string is accepted: a number (Unix time such as `1760000000`) or numeric string is refused. |
 | `trace_id` | string | Yes | Distributed tracing ID. URL-safe `^[A-Za-z0-9_\-:.]+$`, 1..255 chars. |
-| `reply_to` | string | No | Name of a **pre-declared AMQP exchange** for the reply. URL-safe `^([A-Za-z0-9_\-:.]+)?$`, max 127 chars. Routing key `response` (`status` for `emit_status`). The SDK does not declare it. **Contract: the exchange must exist AND have at least one queue bound** for `response`: replies are published as mandatory, so a missing exchange or an unroutable reply fails the reply and dead-letters the command. A name starting with `cmd.` or `dlq.` (a service's command or dead-letter exchange) or with `amq.` (the broker's reserved exchanges, such as `amq.topic`) makes the envelope invalid (dead-lettered before the handler runs). Leave empty (or omit it, or send JSON `null`, which is read as empty) for fire-and-forget. See `examples/hello_world_service/scripts/send_hello.py` for a runnable caller. |
+| `reply_to` | string | No | Name of a **pre-declared AMQP exchange** for the reply. URL-safe `^([A-Za-z0-9_\-:.]+)?$`, max 127 chars. Routing key `response` (`status` for `emit_status`). The SDK does not declare it. **Contract: the exchange must exist AND have at least one queue bound** for `response`: replies are published as mandatory, so a missing exchange or an unroutable reply fails the reply and dead-letters the command. A name starting with `cmd.` or `dlq.` (a service's command or dead-letter exchange) or with `amq.` (the broker's reserved exchanges, such as `amq.topic`) makes the envelope invalid (dead-lettered before the handler runs). Leave empty (or omit it, or send JSON `null`, which is read as empty) for fire-and-forget. Only this field counts: the AMQP `reply_to` message property is not used (a command that sets it to another value gets one WARNING per process, and no reply there). See `examples/hello_world_service/scripts/send_hello.py` for a runnable caller. |
 | `deadline` | string | No | ISO 8601 with a timezone, after `sent_at`. A number is refused. |
 | `priority` | int | No | An integer 0..9 (`"5"`, `5.0` and `true` are refused). Informational only: copied to the reply; the queue is not a priority queue. |
 | `job_id` | string | No | Business-level job identifier. URL-safe `^[A-Za-z0-9_\-:.]+$`, 1..128 chars. |
@@ -543,9 +553,16 @@ when it arrives (as the example's `scripts/send_hello.py` does). Tell it from
 status updates by the envelope `type`, not by `message_id`. Allow for
 retries in your reply timeout: with the default 3 retries the backoff
 alone adds 7 to 10 seconds, plus the handler's run time per attempt. A
-storage call against unreachable storage takes about 7.5 s of each attempt
+storage call against unreachable storage takes about 8-10 s of each attempt
 (the storage client's own retries), so the reply then arrives after about
-40 s (see "Backend outages and concurrency").
+40-50 s (see "Backend outages and concurrency"): wait 60 s or more
+(longer when storage stops resolving or does not answer, as described
+there). With
+several replicas of the service the count of attempts is per replica, so
+a failing command can run more often and reply later (see "Where the
+retry count lives"). If you give the command an AMQP `expiration`, make
+it longer than that wait: it is not reset by a retry (see "A sender's
+message expiration").
 
 In an error reply, `retryable: true` means the failure was transient and
 the service has stopped retrying (the command is in the dead-letter
@@ -592,7 +609,12 @@ by how the handler ended (it returned, or it raised), never by the
 result's keys: a returned `{"valid": False, "error": "field x missing"}` is
 replied as it is and the command is acknowledged. To fail a command,
 raise (see "Error Handling"); do not return an `error` value shaped like
-an error reply (see "Telling an error reply from a result").
+an error reply (see "Telling an error reply from a result"). For a type
+checker, annotate the result as `dict` (or `dict[str, Any]`): a handler
+annotated to return a `TypedDict` is not accepted by `@app.handler` under
+strict checking (a `TypedDict` is not a `dict` type); return
+`dict(result)`, or annotate the result as `dict` and build it from the
+`TypedDict`.
 
 - **Keys** follow `json.dumps` at every level, the top level included: `str` kept; `int`,
   `float`, `bool` and `None` become the text `json.dumps` writes (`1` ->
@@ -659,8 +681,10 @@ larger than `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is refused the same way
 (`returned a result too large to send as a reply`), and so is a dict
 nested too deeply to serialize: pydantic, which serializes replies, stops
 at 254 or 255 levels (depending on its version; the returned dict is level
-1), and the ERROR says `not JSON-serializable (Circular reference detected
-(depth exceeded))`. A request `payload` can
+1), and the ERROR says `not JSON-serializable (...)` with pydantic's own
+reason in the brackets, which depends on its version (for example
+`not JSON-serializable (Circular reference detected (depth exceeded))` or
+`(Maximum serialization depth exceeded)`). A request `payload` can
 be 255 levels deep, so a handler that returns it, or wraps it, can reach
 this limit.
 
@@ -753,10 +777,43 @@ with the service running, as
 import asyncio, json, logging, os, re, sys, uuid
 from urllib.parse import urlsplit
 import aio_pika
+from pamqp import decode
 
 # The AMQP client library logs its own copy of a connection error; the
 # recipe reports it in one line below.
 logging.getLogger("aiormq").setLevel(logging.CRITICAL)
+
+def install_tolerant_decoders() -> None:
+    # The service dead-letters a command whose AMQP properties (message_id,
+    # reply_to, ...) or header names are not UTF-8. The client library's
+    # decoder refuses such a message and drops the connection, so the
+    # recipe decodes them as the service does: each byte that is not UTF-8
+    # is kept (surrogateescape), and the body can be replayed.
+    short_str, field_table = decode.METHODS["shortstr"], decode.METHODS["table"]
+
+    def tolerant_short_str(value):
+        try:
+            return short_str(value)
+        except UnicodeDecodeError:
+            return value[0] + 1, bytes(value[1:value[0] + 1]).decode("utf-8", "surrogateescape")
+
+    def tolerant_field_table(value):
+        try:
+            return field_table(value)
+        except UnicodeDecodeError:
+            end, offset, data = 4 + int.from_bytes(value[0:4], "big"), 4, {}
+            while offset < end:
+                key_end = offset + 1 + value[offset]
+                key = bytes(value[offset + 1:key_end]).decode("utf-8", "surrogateescape")
+                consumed, data[key] = decode.embedded_value(value[key_end:])
+                offset = key_end + consumed
+            return end, data
+
+    decode.METHODS["shortstr"], decode.METHODS["table"] = tolerant_short_str, tolerant_field_table
+    for kind, function in list(decode.TABLE_MAPPING.items()):
+        if function is field_table:
+            decode.TABLE_MAPPING[kind] = tolerant_field_table
+    decode.short_str, decode.field_table = tolerant_short_str, tolerant_field_table
 
 # The service name (with a tenant: "<tenant>.<service>"), from the command line.
 SERVICE = sys.argv[1] if len(sys.argv) > 1 else "csv-processor"
@@ -802,14 +859,21 @@ async def replay(url: str) -> None:
         broker = f"{parts.hostname}:{parts.port or 5672}"  # never print the password
     except ValueError:
         sys.exit("error: the port in KBM_LEDSAS_RABBITMQ_URL is not a number from 1 to 65535")
+    install_tolerant_decoders()
     try:
         connection = await aio_pika.connect(url, timeout=10)
     except aio_pika.exceptions.ProbableAuthenticationError:
         sys.exit(f"error: the broker at {broker} refused the user name or "
                  "password in KBM_LEDSAS_RABBITMQ_URL")
     except (aio_pika.exceptions.AMQPConnectionError, OSError, asyncio.TimeoutError) as e:
-        # Not running, wrong host or port, unknown virtual host, ...
+        # Not running, wrong host or port, ...
         sys.exit(f"error: cannot connect to the broker at {broker} ({type(e).__name__})")
+    except aio_pika.exceptions.AMQPError as e:
+        # The broker closed the connection during the handshake.
+        sys.exit(f"error: the broker at {broker} closed the connection during the handshake "
+                 f"({type(e).__name__}): most often a virtual host that does not exist, or a "
+                 "user without access to it; check the path after the port in "
+                 "KBM_LEDSAS_RABBITMQ_URL")
     async with connection:
         channel = await connection.channel()
         try:
@@ -910,8 +974,15 @@ What the recipe does:
   `dlq-unreadable-<uuid>.bin` file in the current directory and removed.
   The files are readable by your user only (mode 0600): a body can hold
   personal data, so delete them once read.
-- A broker that cannot be reached or refuses the credentials: one
-  `error:` line, exit code 1.
+- A command with an AMQP property or header name that is not UTF-8
+  (the service dead-letters such a command once) is replayed like any
+  other: the recipe's decoders keep those bytes, as the service does, and
+  the replayed message carries only the body (no properties of the
+  original). Without them the client library drops the connection on that
+  message and nothing behind it is replayed.
+- A broker that cannot be reached, refuses the credentials, or closes the
+  connection during the handshake (a virtual host that does not exist):
+  one `error:` line, exit code 1.
 
 ### Sending Messages to a Service
 
@@ -952,8 +1023,14 @@ async def main() -> None:
         sys.exit(f"error: the broker at {broker} refused the user name or "
                  "password in KBM_LEDSAS_RABBITMQ_URL")
     except (aio_pika.exceptions.AMQPConnectionError, OSError, asyncio.TimeoutError) as e:
-        # Not running, wrong host or port, unknown virtual host, ...
+        # Not running, wrong host or port, ...
         sys.exit(f"error: cannot connect to the broker at {broker} ({type(e).__name__})")
+    except aio_pika.exceptions.AMQPError as e:
+        # The broker closed the connection during the handshake.
+        sys.exit(f"error: the broker at {broker} closed the connection during the handshake "
+                 f"({type(e).__name__}): most often a virtual host that does not exist, or a "
+                 "user without access to it; check the path after the port in "
+                 "KBM_LEDSAS_RABBITMQ_URL")
 
     message = {
         "envelope": {
@@ -1008,8 +1085,8 @@ asyncio.run(main())
   `@app.handler("ProcessCSV")`).
 - Publisher confirms, `on_return_raises=True` and `mandatory=True` make an
   undeliverable command fail the sender (exit code 1, one `error:` line)
-  instead of vanishing; so do an unreachable broker and refused
-  credentials.
+  instead of vanishing; so do an unreachable broker, refused credentials
+  and a virtual host that does not exist.
 - This sender does not wait for the reply. A caller that does declares its
   own reply exchange and queue and sets `reply_to` (see "Response Message
   Structure"). See `examples/hello_world_service/scripts/send_hello.py` for a runnable caller.
@@ -1309,7 +1386,9 @@ takes what a handler may return.
 - `TypeError`: `obj` is not a dict or a list (a number, a string, `True`,
   `None`, a tuple, ...): `upload_json() takes a dict or a list (the root
   of the JSON document), got <type>; use upload_text() or upload_bytes()
-  for other content`. `Permanent` when uncaught. Earlier releases
+  for other content` (the exception's text). Uncaught, one ERROR (no
+  traceback) and a `Permanent` reply that say `upload_json() got <type>,
+  not a dict or a list`. Earlier releases
   uploaded such a value.
 
 **Example:**
@@ -1326,9 +1405,9 @@ ref = await ctx.blob.upload_json(
 #### `async download_json(blob_ref: str | BlobRef) -> dict | list`
 Download and parse a JSON blob.
 
-**Raises**, besides the download errors (each logged once as ERROR
+**Raises**, besides the download errors (each logged once as WARNING
 `Failed to parse blob as JSON`, no traceback, and uncaught, replied as
-`Permanent`, not retried):
+`Permanent`, not retried, with the handler layer's one ERROR):
 - `json.JSONDecodeError` (a `ValueError`): not valid JSON; reply `blob
   content is not valid JSON (...)`.
 - `UnicodeDecodeError`: not UTF-8.
@@ -1339,7 +1418,7 @@ Download and parse a JSON blob.
 - `ValueError` for valid JSON whose root is not an object or an array:
   `Blob <uri> holds JSON whose root is <kind>: download_json() returns a
   dict or a list; use download_text() or download_bytes() for other
-  content`, logged as ERROR `Blob content is JSON but its root is <kind>,
+  content`, logged as WARNING `Blob content is JSON but its root is <kind>,
   not an object or an array`. Earlier releases returned such a value.
 
 **Example:**
@@ -1351,7 +1430,9 @@ config = await ctx.blob.download_json("azblob://config/settings.json")
 # (a type checker in strict mode requires it, too).
 if not isinstance(config, dict):
     raise errors.Permanent("settings.json must be a JSON object")
-print(config["max_retries"])  # 3
+# A key the blob may lack: read it with .get() and a default (a missing key
+# raises KeyError, which fails the command as an unexpected error).
+max_retries = config.get("max_retries", 3)
 ```
 
 ### Text Operations (2)
@@ -1503,13 +1584,23 @@ about 40 s (3 attempts of 10 s plus the backoff).
 The handler is then retried like any unexpected error, so with the
 default `KBM_LEDSAS_MAX_RETRIES=3` the single reply arrives after about
 40-50 s (refused) or about 3 minutes (not answering), and the command is
-dead-lettered. Each failed attempt logs one WARNING, `Transient error in
+dead-lettered. A storage host name that stops resolving (a stopped
+storage container on a Docker network, for example) takes longer still:
+each attempt also waits for the name lookups to fail (about 23 s per
+attempt in a container on the base image), so the reply then arrives
+after about 100 s. Each failed attempt logs one WARNING, `Transient error in
 handler: blob storage not reachable (...)`, without a traceback (the
 storage client's own `Failed to download blob (transient storage
 error)` line, or its upload / stream counterpart, is INFO); if storage
 comes back meanwhile the next attempt succeeds. Size your reply timeout
-for this (allow 30 s or more), or set `KBM_LEDSAS_HANDLER_TIMEOUT` (or lower
-`KBM_LEDSAS_MAX_RETRIES`). A retrying call holds one
+for this: 60 s covers storage that refuses the connection (the reply
+after about 40-50 s with the defaults); a storage host name that stops
+resolving needs about 100 s, and storage that does not answer about 3
+minutes. A sender that also uses its wait as the command's AMQP
+`expiration` must raise both for those cases (for example to 240 s), or
+the broker dead-letters the command between two attempts, with no reply
+(see "A sender's message expiration" under "Retry Mechanism"). Or set
+`KBM_LEDSAS_HANDLER_TIMEOUT` (or lower `KBM_LEDSAS_MAX_RETRIES`). A retrying call holds one
 `KBM_LEDSAS_CONCURRENCY` worker slot.
 
 ### Uncaught exceptions
@@ -1566,8 +1657,8 @@ lives".
 **Exceptions that can never succeed on a retry** are `Permanent` instead:
 one ERROR `Non-retryable error in handler (not retried): <cause>`, no
 traceback, no retries (decode failures of `download_json` /
-`download_text` and objects `upload_json` cannot serialize also get the
-blob call's own ERROR just before). They are: storage HTTP 4xx other than
+`download_text` also get the blob call's own WARNING just before; an
+object `upload_json` cannot serialize gets a DEBUG record only). They are: storage HTTP 4xx other than
 408 and 429 (a missing blob, an invalid name, an authorization failure,
 `ResourceExistsError`; not the HTTP 412 of `download_stream`, which is
 retried); an invalid blob URI; content `download_json` /
@@ -1854,6 +1945,11 @@ async def handle(ctx, req: dict) -> dict:
 ### Checking Remaining Time
 
 ```python
+from datetime import datetime, timezone
+
+from kbm_ledsas_sdk import errors
+
+
 @app.handler("ProcessData")
 async def handle(ctx, req: dict) -> dict:
     if ctx.deadline:
@@ -1918,6 +2014,27 @@ the crash never finishes. Validate sizes and formats before heavy native
 processing, and monitor the restart count. A command redelivered after a
 lost broker connection keeps the attempts it had used (see "Broker
 connection lost while a command runs").
+
+**Several replicas.** Each replica of the service counts the attempts of
+a command on its own, and a requeued command can go to any replica that
+consumes the queue. A failing command therefore runs up to `replicas ×
+KBM_LEDSAS_MAX_RETRIES + 1` times before one replica dead-letters it (13
+times with the default 3 retries and 4 replicas, instead of 4), and its
+one reply comes that much later. Size the caller's reply timeout for the
+replica count, or lower `KBM_LEDSAS_MAX_RETRIES` when you run many
+replicas.
+
+**A sender's message expiration.** A command published with an AMQP
+`expiration` (a per-message TTL) keeps it when the SDK requeues it for a
+retry: the time counts from the first publish, not from the requeue. Once
+it has passed, the broker moves the waiting command to the dead-letter
+queue (its `x-death` reason is `expired`) instead of delivering it again.
+The remaining attempts do not run, and there is no reply and no `Max
+retries` ERROR; the dead-letter queue keeps the command, and a replay runs
+it again. If you set `expiration`, make it longer than the retry budget
+(the handler's run time × (`KBM_LEDSAS_MAX_RETRIES` + 1) plus the
+backoff; about 40-50 s with the defaults when storage is unreachable), or
+leave it unset.
 
 ### Backoff Schedule
 
@@ -2114,7 +2231,8 @@ stream.
 (`2026-10-14T05:43:15.123Z`), in both formats.
 
 **Text format.** `KBM_LEDSAS_LOG_FORMAT=text` writes one line per record:
-`<timestamp> <LEVEL> <logger>: <message>`, then `[corr=...]` (the
+`<timestamp> <LEVEL> <logger>: <message>` (the level name padded with
+spaces to 8 characters, as in `INFO     kbm_ledsas_sdk.app: ...`), then `[corr=...]` (the
 command's `correlation_id`) and `[trace=...]` (the first 16 characters of
 its `trace_id`) on every per-command record (JSON carries the whole
 `trace_id`), then every
@@ -2168,16 +2286,26 @@ seconds (183 s at the default, plus up to half an interval): `Lost the connectio
 frames from the broker within the heartbeat timeout, about 183 s);
 reconnecting automatically ...` (`error_class` `HeartbeatTimeout`), and a
 reply this close cancelled logs `Reply to exchange '<name>' not sent: the
-connection to the AMQP broker was lost (ConnectionLost)`. The client
-library's own records of the close and its reconnect attempts are
-WARNINGs too (the SDK lowers its `Unexpected connection close from remote
-..., CONNECTION_FORCED ...` ERROR). A routine broker restart therefore
-produces no ERROR record. An abrupt loss (the broker killed or crashed, the
-TCP connection cut) is reported the same way: the library's
-`Cancelling cause reader exited abnormally` record is one WARNING naming
-the cause (`(AMQPConnectionError: Server connection unexpectedly closed
-...)`), without a traceback; a reader error that is not a lost connection
-(a malformed frame) keeps its traceback.
+connection to the AMQP broker was lost (ConnectionLost)`. While the SDK
+reports an outage (from its WARNING to its INFO), the client library's
+WARNINGs about the broker's close of the connection (`Unexpected connection
+close from remote ..., CONNECTION_FORCED ...`, an ERROR of the library
+that the SDK lowers to a WARNING outside an outage) and about each
+reconnect attempt (`Connection attempt to "..." failed: ... Reconnecting
+after 5 seconds.`) are DEBUG records, which the library's loggers, capped
+at WARNING, do not write. Only the records about the service's own broker
+connection are lowered: the library's ERRORs keep their level, and so do
+its records about any other connection (one your code opens, also to the
+same broker) and its records outside such an outage. A routine broker
+restart therefore logs
+the SDK's one WARNING and one INFO, and no ERROR record. An abrupt loss
+(the broker killed or crashed, the TCP connection cut) is reported the
+same way: the library's `Cancelling cause reader exited abnormally`
+WARNING (aiormq 7.x) is a DEBUG record too while the SDK reports the
+outage, and outside one it is a single line naming the cause
+(`(AMQPConnectionError: Server connection unexpectedly closed ...)`),
+without a traceback; a reader error that is not a lost connection (a
+malformed frame) keeps its WARNING and traceback.
 
 **Broker connection lost while a command runs.** A delivery of a lost
 connection cannot be acknowledged or answered on it. The SDK does not
@@ -2305,8 +2433,10 @@ default is 10 s), `stop_grace_period:` in Compose,
 
 Blob calls add their own records, per attempt:
 
-- content `download_json` / `download_text` cannot decode, or an object
-  `upload_json` cannot serialize: one ERROR from the blob call;
+- content `download_json` / `download_text` cannot decode: one WARNING
+  from the blob call (the failure's one ERROR is the handler layer's; a
+  handler that catches the exception leaves only this WARNING); an object
+  `upload_json` cannot serialize: a DEBUG record only;
 - a storage failure neither transient nor HTTP 4xx: the storage client's
   ERROR with a traceback (see "Uncaught exceptions");
 - a storage refusal: one WARNING from `kbm_ledsas_sdk.blob.azure_client`
@@ -2419,7 +2549,10 @@ Reference to a blob.
 **Properties:**
 - `uri` (str): Full blob URI (e.g., "azblob://container/path")
 - `container` (str): Container name (derived from `uri`)
-- `path` (str): Blob path within container (derived from `uri`)
+- `path` (str): Blob path within container (derived from `uri`), with a
+  leading `/`: `"/input.json"` for `azblob://data/input.json`. Use
+  `ref.path.lstrip("/")` for the blob's name in the container (an
+  `upload_*` `path` takes either form: one leading `/` is ignored)
 - `version_id` (Optional[str]): from the `?versionId=` query, else
   `None`; the parameter name matches in any letter case (`?versionid=`
   too).
@@ -2471,6 +2604,9 @@ new one with `BlobRef.from_uri(...)`. `ref.model_copy(update={"uri":
 and `BlobRef.model_validate(ref)` check the URI the same way, and every
 `ctx.blob` call checks a `BlobRef` again before it uses or logs its URI, so
 a `BlobRef` the SDK reads holds a URI that passed these checks.
+`ref.copy()` is kept as a deprecated alias of `model_copy()` (it takes no
+`include` / `exclude`) and emits no `DeprecationWarning`; call
+`ref.model_copy(update={"uri": ...})` instead.
 
 **The blob name is literal.** The part after `azblob://<container>/` is
 the blob's name exactly as written: it is not percent-decoded.
@@ -2660,7 +2796,11 @@ A failing default-mode response names the failing checks:
 { "status": "unhealthy", "failed": ["db_alive"] }
 ```
 
-With `KBM_LEDSAS_HEALTH_VERBOSE=true` (for development):
+With `KBM_LEDSAS_HEALTH_VERBOSE=true` (for development), each endpoint
+lists only its own checks: `/health` (and `/livez`) `process` plus your
+`@app.liveness_check`s, `/ready` (and `/readyz`) `transport` plus your
+`@app.readiness_check`s. For a service with the liveness check
+`worker_alive` and the readiness check `db_alive`, `/health` answers:
 
 ```json
 {
@@ -2669,16 +2809,26 @@ With `KBM_LEDSAS_HEALTH_VERBOSE=true` (for development):
   "version": "0.3.6",
   "checks": {
     "process": "healthy",
+    "worker_alive": "healthy"
+  }
+}
+```
+
+and `/ready`:
+
+```json
+{
+  "status": "healthy",
+  "service": "csv-processor",
+  "version": "0.3.6",
+  "checks": {
     "transport": "healthy",
     "db_alive": "healthy"
   }
 }
 ```
 
-A failing check appears as `"unhealthy: <reason>"`. Each endpoint lists
-only its own checks: `/health` (and `/livez`) `process` plus your
-`@app.liveness_check`s, `/ready` (and `/readyz`) `transport` plus your
-`@app.readiness_check`s.
+A failing check appears as `"unhealthy: <reason>"`.
 
 ### Deployment id
 
@@ -2810,9 +2960,8 @@ in-memory test and write I/O checks as `async def`.
   port, or to 0 to run without health endpoints.`; for a host that is not
   an address of the machine it names `KBM_LEDSAS_HEALTH_HOST`), then
   `ServiceApp exiting (startup failure already reported above). Reason
-  class: kbm_ledsas_sdk.health.server.HealthServerStartFailure`, exit
-  code 1, no traceback. Commands already received go back to the queue.
-  Before v0.3.6 the service ran on without health endpoints. On macOS a
+  class: HealthServerStartFailure`, exit code 1, no traceback. Commands
+  already received go back to the queue. Before v0.3.6 the service ran on without health endpoints. On macOS a
   process on the wildcard address (`0.0.0.0:8090`) does not stop the SDK
   binding `127.0.0.1:8090`, so `http://localhost:8090` may reach the other
   process; probe `http://127.0.0.1:<port>`, as the examples do.

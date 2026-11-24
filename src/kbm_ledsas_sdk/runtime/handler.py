@@ -106,7 +106,7 @@ _COMMAND_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _COMMAND_NAME_MAX_LENGTH = 64
 _MESSAGE_VERSION_PATTERN = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}")  # used with fullmatch
 
-# Default generic error messages for customer-facing responses
+# Default generic error messages for the responses callers receive
 # Used when generic_errors=True to hide internal error details from callers.
 # A reply is only sent once the SDK has finished with a command, so none of
 # these promise a further attempt: "Processing deadline exceeded" covers
@@ -1370,7 +1370,7 @@ class HandlerRegistry:
                 )
 
             # Any other uncaught exception - treat as retryable. Do NOT pass str(e)
-            # to the customer-facing message path: the exception's str
+            # to the caller-facing message path: the exception's str
             # repr often leaks internal field names
             # (KeyError("authorization_token") becomes
             # "'authorization_token'") that disclose handler state. The

@@ -34,8 +34,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # 2.8.0: the first pydantic whose pydantic-core has wheels for Python 3.13.
-    "pydantic>=2.8.0,<3.0",
+    # 2.8.2: the first pydantic whose pydantic-core has wheels for Python 3.13 on
+    # every platform (2.8.0 has none for macOS arm64).
+    "pydantic>=2.8.2,<3.0",
     "aio-pika>=9.4.0,<11.0",
     # Imported directly (exceptions, and the protocol decoders the SDK
     # makes tolerant of non-UTF-8 message properties), so declared with the
@@ -60,8 +61,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    # 8.2 / 0.24: the oldest pair that runs the suite with -W error
+    # (pytest-asyncio reads asyncio_default_fixture_loop_scope, set below,
+    # from 0.24, which needs pytest 8.2).
+    "pytest>=8.2",
+    "pytest-asyncio>=0.24",
     # Upper bounds on the formatters, linters and type checker so a future
     # release can't reformat the tree or add rules and break `black --check` /
     # `ruff check` / the blocking mypy checks on an unrelated PR. Bump

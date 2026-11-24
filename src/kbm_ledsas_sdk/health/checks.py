@@ -1,5 +1,5 @@
 """
-Health check registry: stores customer-registered callables and runs them.
+Health check registry: stores the registered check callables and runs them.
 
 Each registered check is a sync or async callable returning truthy = healthy.
 Exceptions are caught and reported as unhealthy with the exception message,

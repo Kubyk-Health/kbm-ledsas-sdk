@@ -312,14 +312,14 @@ def _quiet_noisy_libraries() -> None:
     the SDK's filter that suppresses ERROR-level traceback dumps the
     SDK is already handling cleanly. Unknown errors still pass through.
 
-    ``azure.*`` is included here as well. Customer code that does
+    ``azure.*`` is included here as well. Application code that does
     ``logging.basicConfig(level=DEBUG)`` (or sets
     ``KBM_LEDSAS_LOG_LEVEL=DEBUG`` with a default root config that
     propagates to azure) would otherwise route Azure SDK HTTP traces —
     including SAS tokens in URLs and account keys in request signing
-    paths — to the customer log aggregator. The example services have
-    been advising ``logging.getLogger('azure').setLevel(WARNING)``
-    defensively; doing it here covers customers who forget.
+    paths — to the application's log aggregator. Setting
+    ``logging.getLogger('azure').setLevel(WARNING)`` here means a
+    service does not have to do it itself.
 
     ``pamqp`` is included for the Max-length-exceeded ValueError case;
     capping at WARNING drops its INFO-level frame chatter and the
@@ -549,7 +549,7 @@ class ServiceApp:
         Do warm-up work (loading a model, ...) before ``app.run()``.
 
         The SDK already ships a default readiness check (transport connected),
-        so customer checks are layered on top — all must pass for /ready to
+        so your checks are layered on top — all must pass for /ready to
         return 200.
 
         Example:
@@ -743,8 +743,8 @@ class ServiceApp:
 
         # Configure SDK logging from env (KBM_LEDSAS_LOG_LEVEL /
         # KBM_LEDSAS_LOG_FORMAT). Previously these were parsed into
-        # config but never applied — customers setting LOG_FORMAT=json
-        # got whatever the customer's basicConfig produced.
+        # config but never applied — a service setting LOG_FORMAT=json
+        # got whatever its own basicConfig produced.
         setup_logging(
             log_level=self.config.log_level,
             log_format=self.config.log_format,

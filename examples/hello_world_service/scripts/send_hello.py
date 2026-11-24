@@ -6,7 +6,7 @@ envelope to the service's command exchange, waits for the response on a
 reply exchange it owns, and prints the greeting.
 
 It deliberately uses **aio-pika directly** — NOT the LEDSAS SDK. The SDK is
-the service/handler side; a caller (orchestrator, test rig, this script)
+the service/handler side; a caller (another service, a test rig, this script)
 just speaks AMQP. aio-pika is already a transitive dependency of the SDK,
 so no extra install is needed in the dev venv.
 
@@ -19,7 +19,9 @@ matched on ``correlation_id``; the script deletes its reply queue and
 exchange when it exits (Ctrl+C and SIGTERM included). Should the process be
 killed outright, the broker deletes the queue ``--timeout`` + 60 s after its
 last use, and the exchange with it. The command expires after
-``--timeout``: a service that starts later never runs it.
+``--timeout``, counted from the publish (a retry does not reset it): the
+broker then moves it to the service's dead-letter queue instead of
+delivering it, and a replay from there can still run it later.
 
 Usage::
 
@@ -72,9 +74,14 @@ from urllib.parse import urlsplit
 DEFAULT_SERVICE_NAME = "hello-world"
 DEFAULT_RABBITMQ_URL = "amqp://guest:guest@127.0.0.1:5672/"
 # The service sends one reply per command, after its last attempt, so the
-# wait must cover the retries: with the SDK defaults (3 retries, 7-10 s of
-# backoff) 30 s covers a handler that fails fast on every attempt.
-DEFAULT_TIMEOUT_S = 30.0
+# wait (also the command's expiration, which a retry does not reset) must
+# cover the retries: with the SDK defaults (3 retries, 7-10 s of backoff)
+# 60 s covers a handler that fails on every attempt, also when each attempt
+# waits 8-10 s for storage that refuses the connection (about 40-50 s in
+# all). A storage host that stops resolving takes about 100 s and one that
+# does not answer about 3 minutes: pass a larger --timeout for those (for
+# example 240), or the command is dead-lettered between two attempts.
+DEFAULT_TIMEOUT_S = 60.0
 MAX_TIMEOUT_S = 86400.0
 # The broker deletes a reply queue unused for this long after the wait (a
 # backstop for a process killed before its own cleanup).
@@ -287,9 +294,17 @@ async def _publish_and_wait(
             "KBM_LEDSAS_RABBITMQ_URL"
         ) from None
     except (aio_pika.exceptions.AMQPConnectionError, OSError, TimeoutError) as e:
-        # Not running, wrong host or port, unknown virtual host, ... (the
-        # class only: the library's text may quote the URL).
+        # Not running, wrong host or port, ... (the class only: the
+        # library's text may quote the URL).
         raise SendError(f"cannot connect to the broker at {broker} ({type(e).__name__})") from None
+    except aio_pika.exceptions.AMQPError as e:
+        # The broker closed the connection during the handshake (the
+        # library's text is a raw frame description).
+        raise SendError(
+            f"the broker at {broker} closed the connection during the handshake "
+            f"({type(e).__name__}): most often a virtual host that does not exist, "
+            "or a user without access to it; check KBM_LEDSAS_RABBITMQ_URL"
+        ) from None
     if progress is not None:
         progress["connected"] = True
     try:
@@ -353,8 +368,9 @@ async def _publish_and_wait(
                     body=json.dumps(message).encode("utf-8"),
                     content_type="application/json",
                     delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                    # A command not taken within the wait expires: a service
-                    # that starts later never runs it for a caller gone.
+                    # A command not run within the wait expires (a retry
+                    # does not reset it): the broker dead-letters it rather
+                    # than run it later for a caller gone.
                     expiration=timeout,
                 ),
                 routing_key="command",
@@ -445,7 +461,8 @@ async def _run(args: argparse.Namespace) -> int:
             return 1
         print(
             f"error: no response within {args.timeout:.0f}s "
-            "(is the service running and consuming?)",
+            "(is the service running and consuming? The command expired with the wait: "
+            "if it was still being retried, it is in the service's dead-letter queue)",
             file=sys.stderr,
         )
         return 1
@@ -485,7 +502,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Seconds to wait for the response (default %(default)s). The one reply "
             "comes after the last attempt: allow the handler's run time times "
             "(KBM_LEDSAS_MAX_RETRIES + 1) plus the retry backoff (7 to 10 s with the "
-            "default 3 retries); at least 30 s with the SDK defaults."
+            "default 3 retries); at least 60 s with the SDK defaults. The command "
+            "expires after the same time, also while it is being retried: raise it "
+            "(for example to 240) when storage may be unreachable for minutes."
         ),
     )
     parser.add_argument(

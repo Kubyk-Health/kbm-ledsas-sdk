@@ -34,7 +34,7 @@ def sample_envelope():
         sent_at=datetime.now(UTC),
         deadline=datetime.now(UTC) + timedelta(seconds=30),
         trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        reply_to="resp.dev.orchestrator.v1",
+        reply_to="resp.dev.caller.v1",
         priority=5,
     )
 
@@ -115,7 +115,7 @@ class TestExecutionContextInitialization:
             sent_at=datetime.now(UTC),
             deadline=None,  # No deadline
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
 
         ctx = ExecutionContext(

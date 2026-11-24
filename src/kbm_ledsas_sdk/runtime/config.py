@@ -76,7 +76,7 @@ def _int_env(name: str, default: str) -> int:
     """Parse an integer env var, naming the variable on parse failure.
 
     ``int(os.getenv(name, default))`` raises ValueError with only
-    ``invalid literal for int() with base 10: 'abc'`` — a customer with
+    ``invalid literal for int() with base 10: 'abc'`` — a user with
     multiple env vars set can't tell which one was misconfigured. This
     helper names the offending variable in the error so the startup
     message points at the actual knob.
@@ -536,7 +536,7 @@ class SDKConfig(BaseModel):
            127-byte protocol limit.
         2. Cleartext-AMQP refusal. Running the check here at
            config-load (rather than inside ``DirectTransport.start``)
-           means the customer sees a clean
+           means the user sees a clean
            ``Configuration error: amqp:// to non-loopback host ...``
            on the first line of output, rather than the same error
            buried after ~7 INFO lines of half-built transport state.

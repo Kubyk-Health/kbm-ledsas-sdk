@@ -7,12 +7,16 @@ What to check or change when you upgrade `kbm-ledsas-sdk`. Each change is descri
 
 0.3.4 and 0.3.5 were not released (numbers skipped): upgrade straight from 0.3.3. No public method
 or parameter was removed or renamed, and the AMQP envelope (schema `1.0`) and topology are
-unchanged, but some behaviour changes and input that was never valid is now refused.
+unchanged, but this is not a drop-in upgrade: some behaviour changes, input that was never valid
+is now refused, and a few calls that worked on 0.3.3 now fail (for example `BlobRef(uri=...,
+version_id=...)`, `upload_bytes` with a `str`, assigning a field of `ctx.envelope` or
+`app.service_name`). Each change is listed below with what to do.
 
 ### Checklist
 
 1. Upgrade with `pip install -U --upgrade-strategy eager kbm-ledsas-sdk==0.3.6` (a plain `-U`
-   keeps an installed `aio-pika` 9.x), and raise any pin of `cryptography` below 50.0.0,
+   keeps an installed `aio-pika` 9.x), and raise any pin of `pydantic` below 2.8.0 (2.8.2 on
+   macOS arm64 with Python 3.13, where 2.8.0 has no wheel), `cryptography` below 50.0.0,
    `aiohttp` below 3.14.4 or `azure-core` below 1.38.0.
 2. Import your service module: handler registration errors now appear there (see "Handlers").
 3. Start the service against your configuration: invalid settings now stop the start with one
@@ -26,10 +30,16 @@ unchanged, but some behaviour changes and input that was never valid is now refu
 ### Callers
 
 - **One reply per command.** A retried attempt no longer replies; the one reply comes when the
-  command has finished. Wait at least 30 seconds for a handler that answers in a few seconds
+  command has finished. Wait at least 60 seconds for a handler that answers in a few seconds
   (the default 3 retries add 7 to 10 seconds of backoff); for longer handlers allow the handler's
-  run time × (`KBM_LEDSAS_MAX_RETRIES` + 1) plus the backoff. Unreachable storage adds about 7.5
-  seconds per attempt (the storage client's own retries): about 40 seconds with the defaults.
+  run time × (`KBM_LEDSAS_MAX_RETRIES` + 1) plus the backoff. Unreachable storage adds about 8 to
+  10 seconds per attempt (the storage client's own retries): about 40 to 50 seconds with the
+  defaults when it refuses the connection, about 100 seconds when its host name stops resolving
+  and about 3 minutes when it does not answer. Each replica of a service counts a command's attempts on its own, so with several
+  replicas a failing command can run more often and reply later ("Retry Mechanism" in the API
+  reference). A per-message AMQP `expiration` is not reset when a command is retried: set it
+  above that wait, or leave it unset, else the broker dead-letters the command before its last
+  attempt, with no reply.
 - **Envelopes are checked strictly.** `sent_at` / `deadline` must be ISO 8601 text, `priority` an
   integer, and `schema_version` / `message_version` ASCII digits, 1 to 4 on each side of the dot.
   A `reply_to` naming a `cmd.…` or `dlq.…` exchange, or a reserved broker exchange (`amq.…`,
@@ -61,8 +71,22 @@ unchanged, but some behaviour changes and input that was never valid is now refu
   fail. A result with no JSON form, with `bytes` (return `data.decode()`), or larger than
   `KBM_LEDSAS_MAX_PAYLOAD_BYTES` (return a blob reference) is replied `Permanent`, not retried.
 - **Errors that cannot succeed on a retry are not retried** (a storage 4xx other than 408/429,
-  an invalid blob URI, content that is not JSON or UTF-8, invalid SDK-call arguments). The
-  exception types your handler sees are unchanged.
+  an invalid blob URI, content that is not JSON or UTF-8, invalid SDK-call arguments).
+- **Exception types of invalid blob-call arguments.** The arguments of the `ctx.blob` calls are
+  checked before any storage request: a wrong type raises `TypeError` and an invalid value
+  `ValueError` or `pydantic.ValidationError`, where 0.3.3 raised `ValueError`, `AttributeError` or
+  the storage `HttpResponseError`. A call that fails at the storage keeps its 0.3.3 type (for
+  example `ResourceNotFoundError` for a missing blob). (Until this correction the guide said the
+  exception types were unchanged.)
+- **SDK error messages must be text.** `errors.Retryable(...)`, `errors.Permanent(...)` and the
+  other SDK errors take a `str` message and an optional `str` `user_message`: `raise
+  errors.Retryable(e)` with an exception object raises `TypeError` instead, which is replied as a
+  permanent error without retries. Write `errors.Retryable(str(e))`. `errors.SDKError` takes
+  `(message="", user_message=None)`: it no longer accepts further positional arguments, and a second
+  positional argument is the `user_message`, the text the caller sees. `errors.DeadlineExceeded()`
+  without a message uses `Processing deadline exceeded`.
+- **`ServiceApp.service_name` is read-only.** Assigning to it raises `AttributeError`; pass the
+  name to `ServiceApp(service_name=...)` or set `KBM_LEDSAS_SERVICE_NAME`.
 
 ### Blob storage
 
@@ -104,13 +128,25 @@ unchanged, but some behaviour changes and input that was never valid is now refu
 - **Logs.** A retried failure logs one WARNING per attempt (a traceback only on the last): alert
   on the `Max retries (N) exceeded` ERROR. Timestamps are UTC ISO 8601 with milliseconds and a
   `Z`; the text format adds `key=value` fields.
+- **Broker outages.** A broker outage or restart logs one WARNING from the SDK and, on recovery,
+  one INFO; in 0.3.6 the broker client library logs its own WARNINGs about the closed connection
+  and each reconnect attempt (no ERROR, no traceback). From 0.3.7, while the SDK reports an
+  outage (from its WARNING to its INFO), those library WARNINGs are DEBUG records, which the
+  library's loggers (set to WARNING by the SDK) do not write, so a broker restart logs the SDK's
+  one WARNING and one INFO only. Alert on the SDK's records, not on the count of WARNINGs.
 - **A consumer the broker cancels is noticed:** one ERROR (`The AMQP broker cancelled the command
   consumer on <queue> ...`), `/ready` answers `503`, and the SDK declares the queue and consumes
   again (one INFO `Consuming commands from <queue> again`). `/ready` also answers `503` during a
   broker outage and while the service stops.
 - **Configured secrets are masked** (`***`): the broker password and the storage `AccountKey`
-  and SAS, in log records and in the texts the SDK sends to callers (error messages,
-  `user_message`, status `stage` / `note`); a handler's result is sent as returned. `repr()` of
+  and SAS signature, each when it is 6 characters or longer, in the SDK's own log records (its
+  `kbm_ledsas_sdk` loggers and `ctx.logger`), in the AMQP client library's records and in the
+  texts the SDK sends to callers (error messages, `user_message`, status `stage` / `note`); a
+  handler's result is sent as returned. A shorter value is masked only where a record or an
+  error message quotes it in a form the SDK recognises (a URL's user name and password,
+  `AccountKey=...`), never in `user_message`, `stage` or `note`. Records of your own loggers are
+  not masked, except the WARNING and higher records the SDK writes when you configure no logging
+  ("Secrets in these records are masked" in the API reference). `repr()` of
   `SDKConfig.rabbitmq_url` / `blob_conn_string` is `'**redacted**'`; a test that expected a
   secret in the output now sees the mask.
 - **`deployment_id`** is read as before, from `KBM_LEDSAS_DEPLOYMENT_ID`, or from its older alias
@@ -122,7 +158,9 @@ unchanged, but some behaviour changes and input that was never valid is now refu
 
 - **Build `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.6-current`**, which has the SDK
   installed and moves to each security rebuild of 0.3.6; to freeze one image, pin it by digest
-  (`...:0.3.6-current@sha256:<digest>`). Never list `kbm-ledsas-sdk` in your `requirements.txt`.
+  (`...:0.3.6-current@sha256:<digest>`). With a digest pin, an upgrade changes the digest too:
+  Docker uses the digest and ignores the tag, so changing only the tag keeps the old image and
+  its SDK. Never list `kbm-ledsas-sdk` in your `requirements.txt`.
   See the [README](README.md#container-base-image). (`pip install kbm-ledsas-sdk==0.3.6` on any Python
   3.11+ image still works.)
 - **End your `Dockerfile` with the numeric `USER 1000:1000`** (the base image's `kbmuser`), as
@@ -131,8 +169,11 @@ unchanged, but some behaviour changes and input that was never valid is now refu
 
 ## Older releases
 
-For 0.3.3 (from 0.3.2), see the
-[0.3.3 upgrade guide](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.3/UPGRADING.md).
+**0.3.3 (from 0.3.2)** was a drop-in upgrade with one behaviour change, for a misconfigured reply
+setup only: replies and status updates are published with the AMQP `mandatory` flag, so a reply
+exchange with no queue bound for routing key `response` now dead-letters the command instead of
+the broker discarding the reply silently. **Action:** bind the caller's reply queue for
+`response`. The [CHANGELOG `[0.3.3]` entry](CHANGELOG.md#033---2026-07-10) has the detail.
 
 ## From a clone
 

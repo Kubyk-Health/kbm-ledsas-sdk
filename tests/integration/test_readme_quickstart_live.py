@@ -131,7 +131,10 @@ def test_no_service_exchange_is_one_line(tmp_path, command_exchange):
 
 def test_no_reply_is_one_line(tmp_path, command_exchange):
     if not _port_open(*_blob_endpoint()):
-        pytest.skip("no blob storage emulator (LEDSAS_TEST_BLOB_CONN_STRING / Azurite on :10000)")
+        pytest.skip(
+            "no blob storage at %s:%d (LEDSAS_TEST_BLOB_CONN_STRING, else Azurite)"
+            % _blob_endpoint()
+        )
 
     async def declare(create: bool) -> None:
         connection = await aio_pika.connect(RABBITMQ_URL, timeout=10)
@@ -152,8 +155,9 @@ def test_no_reply_is_one_line(tmp_path, command_exchange):
     assert r.returncode == 1, r
     assert "Traceback" not in r.stderr
     assert r.stderr.strip().splitlines() == [
-        "error: no reply within 2 s "
-        "(is my_service.py running, and are the broker and storage reachable?)"
+        "error: no reply within 2 s (is my_service.py running, and "
+        "are the broker and storage reachable? The command expired with the wait: "
+        "if it was still being retried, it is in the service's dead-letter queue)"
     ], r.stderr
 
 
@@ -200,7 +204,10 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
 
 def _needs_blob_storage() -> None:
     if not _port_open(*_blob_endpoint()):
-        pytest.skip("no blob storage emulator (LEDSAS_TEST_BLOB_CONN_STRING / Azurite on :10000)")
+        pytest.skip(
+            "no blob storage at %s:%d (LEDSAS_TEST_BLOB_CONN_STRING, else Azurite)"
+            % _blob_endpoint()
+        )
 
 
 def test_an_error_reply_is_one_line(tmp_path, command_exchange):
