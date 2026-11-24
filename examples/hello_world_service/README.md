@@ -31,7 +31,7 @@ cd deploy/local && docker compose up -d --wait && cd ../..
 
 # 2. A venv with the SDK (inside a clone you can use .venv/bin/pip install -e ../.. instead):
 python3.11 -m venv .venv     # any Python 3.11+
-.venv/bin/pip install kbm-ledsas-sdk==0.3.6
+.venv/bin/pip install kbm-ledsas-sdk==0.3.7
 
 # 3. The local settings.
 cp .env.example .env
@@ -110,11 +110,11 @@ docker run --rm --network hello-world-net --env-file .env \
 ### Base image
 
 - **The tag starts with the SDK version:**
-  `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.6-current` runs SDK 0.3.6, and the tag moves
-  to each security rebuild of 0.3.6 (Alpine, Python and the SDK's own dependencies), so
+  `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current` runs SDK 0.3.7, and the tag moves
+  to each security rebuild of 0.3.7 (Alpine, Python and the SDK's own dependencies), so
   rebuilding your image with `docker build --pull` picks up the newest one (without `--pull`, a
   cached copy of the base image is reused). To freeze one image for a reproducible build, pin
-  it by digest (`...:0.3.6-current@sha256:<digest>`) and move the digest when you choose. Never
+  it by digest (`...:0.3.7-current@sha256:<digest>`) and move the digest when you choose. Never
   build on `latest`. The SDK repository's
   [COMPATIBILITY.md](../../COMPATIBILITY.md#container-base-image) lists the tags and digests.
 - **Do not install the SDK again:** never list `kbm-ledsas-sdk` in `requirements.txt`. The base

@@ -38,7 +38,8 @@ those resolved on the release day within the ranges above; the closure you insta
 
 | kbm-ledsas-sdk | Python | AMQP envelope schema | Upgrade from the previous release |
 |----------------|--------|----------------------|-----------------------------------|
-| **0.3.6**      | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
+| **0.3.7**      | 3.11–3.13 | `1.0` | Drop-in from 0.3.6 for the public API and the wire, except the `pydantic` minimum (2.8.2): no public method removed; some log records change level or text, and new WARNINGs name values a future release refuses; see [UPGRADING.md](UPGRADING.md#upgrading-to-037-from-036) |
+| 0.3.6          | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
 | 0.3.5          | — | — | Not released; number skipped, no changes |
 | 0.3.4          | — | — | Not released; number skipped, no changes |
 | 0.3.3          | 3.11–3.13 | `1.0` | Drop-in from 0.3.2, except for misconfigured reply routing |
@@ -55,6 +56,7 @@ directory `/app`.
 
 | Image tag | kbm-ledsas-sdk | Python | OS | Platforms | Digest at release |
 |-----------|----------------|--------|----|-----------|-------------------|
+| `0.3.7-current` | 0.3.7 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.7; build on this tag |
 | `0.3.6-current` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.6 (on 2026-11-15, the same image as `0.3.6-r4`); build on this tag |
 | `0.3.6-r4` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:c6d00433361c7d289522d50e5280c7b7be9c45de9de1f7bd0ed073f162a8daa3`; carries an SBOM attestation; security rebuild, the image `0.3.6-current` names on 2026-11-15 |
 | `0.3.6-r3` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:aa84652080b1cc9d08f6f7c1cc43ed811913113315a8c2477206ee1eb7ee8928`; carries an SBOM attestation; same content as `0.3.6-r4`; superseded: use `0.3.6-current` |

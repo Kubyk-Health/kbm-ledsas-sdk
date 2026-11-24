@@ -3,6 +3,113 @@
 What to check or change when you upgrade `kbm-ledsas-sdk`. Each change is described in full in
 [CHANGELOG.md](CHANGELOG.md) and the [API reference](docs/SDK_API_REFERENCE.md).
 
+## Upgrading to 0.3.7 (from 0.3.6)
+
+A hardening release. No public method or parameter was removed or renamed, and the AMQP envelope
+(schema `1.0`) and the topology are unchanged, and no setting was added, removed or renamed. What
+changes is mostly in the logs: some records change level or text, and the SDK now logs one WARNING for a value a future release will
+refuse (this release still accepts it). Each change is listed below with what to do; the
+[CHANGELOG](CHANGELOG.md) has the full list.
+
+### Checklist
+
+1. Upgrade with `pip install -U --upgrade-strategy eager kbm-ledsas-sdk==0.3.7`, and raise any pin
+   of `pydantic` below 2.8.2 (the new minimum; it was 2.8.0). The security floors are those of
+   0.3.6: raise any pin of `cryptography` below 50.0.0, `aiohttp` below 3.14.4 or
+   `azure-core` below 1.38.0.
+2. In a container, build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`. With a digest
+   pin, change the digest as well as the tag (see "Containers").
+3. Check your log alerts and log searches against "Log records that change" below.
+4. Start the service against your configuration and read its first log lines for the new
+   WARNINGs (see "WARNINGs for values a future release refuses").
+5. Run your tests against 0.3.7 before you roll it out.
+
+### Log records that change
+
+- **A blob content error logs one ERROR, not two.** When `download_json` / `download_text` cannot
+  decode a blob's content (not JSON, nested too deeply, a scalar root, not UTF-8), the blob call's
+  own record is now a WARNING (it was an ERROR); the one ERROR is the handler layer's, when the
+  handler does not catch the error. A handler that catches it now sees one WARNING instead of an
+  ERROR. **Action:** alert on the handler layer's ERROR, or move the rule to the WARNING.
+- **The closing ERROR line of a failed start names the class by its short name:** `ServiceApp
+  exiting (startup failure already reported above). Reason class: TransportUnavailable` (was
+  `... Reason class: kbm_ledsas_sdk.transport.base.TransportUnavailable`), and likewise
+  `HealthServerStartFailure`. A broker that refuses the login ends the same way, with `Reason
+  class: TransportUnavailable` and the ERROR `AMQP authentication refused by the broker at ...`.
+  **Action:** match the short class name, or alert on the first ERROR of the failed start and the
+  exit code 1.
+- **The health server's start line names all four paths:** `Health server listening on
+  http://127.0.0.1:8090 (/health, /ready, /livez, /readyz)` (was `... (/health, /ready)`).
+  **Action:** match `Health server listening on` (or the address) instead of the end of the line.
+- **A broker restart or an abrupt loss logs the SDK's one WARNING and one INFO only.** During an
+  outage of the service's own broker connection, the client library's WARNINGs about the close
+  and about each reconnect attempt (`Unexpected connection close from remote ...`, `Connection
+  attempt to "..." failed: ... Reconnecting after 5 seconds.`) are DEBUG records, which are not
+  written. The library's ERRORs keep their level, and so do its records about any other
+  connection. **Action:** alert on the SDK's `Lost the connection to the AMQP broker` WARNING; it
+  is followed by the INFO `Reconnected to the AMQP broker; consuming commands again`.
+- **A refused handler registration is one log line, not a traceback.** A handler written with
+  `def`, or a command name or version that is not valid, and not caught, is reported as one
+  `Configuration error: ...` ERROR line in the SDK log format, and the exit code stays 1. The
+  registration still raises `TypeError` / `ValueError` when your module is imported.
+  `KBM_LEDSAS_DEBUG=1` keeps the traceback. **Action:** a check that looks for the traceback
+  looks for the `Configuration error` line instead.
+- **The closing line of a forced stop counts the cancelled commands:** "All active tasks ended; N
+  of them cancelled and given back without a reply" (field `cancelled_commands`) after a second
+  signal, or when the broker cannot be reached at shutdown, instead of "All active tasks
+  completed".
+
+### WARNINGs for values a future release refuses
+
+Each WARNING says what a future release will do. The value still works in 0.3.7.
+
+- **Size limits, one WARNING per event:** a reply whose serialized result is above 256 KiB, a
+  command received above 10 MiB (envelope and payload together), a blob upload above 256 MiB with
+  `upload_bytes`, `upload_json` or `upload_text`. The WARNING names the sizes, never the data. A
+  blob written with `upload_stream` gets one WARNING when the stream first goes over 256 MiB, and
+  is not refused later. **Action:** keep large data in blobs and pass a reference; split very
+  large data across several blobs.
+- **`KBM_LEDSAS_MAX_PAYLOAD_BYTES` above 10 MiB, or `0`,** gets one WARNING at start: a future
+  release lets this setting only lower the 10 MiB limit of one command. Left unset, it is not
+  warned on, and a future release lowers the largest accepted command to 10 MiB. **Action:** set
+  it to `10485760` or less, or leave it unset, and send large data in a blob.
+- **A backslash in the broker URL's user name, password or host** gets one WARNING that names the
+  fix (`%5C`). **Action:** percent-encode it.
+- **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
+  leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
+- Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message
+  property differs from `envelope.reply_to`. The reply goes to `envelope.reply_to`, as before.
+
+### Configuration
+
+- **A password with an unencoded `/` in `KBM_LEDSAS_RABBITMQ_URL`** is now masked whole in every
+  SDK log record and error message, and an `amqp://` URL to a remote broker that holds such a
+  password is refused at start without naming the host. **Action:** write the password
+  percent-encoded (`@` as `%40`, `/` as `%2F`, `#` as `%23`, `?` as `%3F`, for example with
+  `urllib.parse.quote(password, safe='')`), and do not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get
+  past a connection error.
+- **The health address is checked before the service connects to the broker,** so a health port in
+  use now stops the start before any command is received (it stopped it before too, but only
+  after connecting).
+
+### Type checking
+
+- **`ServiceApp.service_name` and the fields of `BlobRef`, `Envelope`, `Command`, `Response` and
+  `Status` are read-only for type checkers too.** They already were at run time, so an assignment
+  that a type checker now reports already failed when it ran. **Action:** build a changed copy
+  with `model_copy(update={...})`.
+
+### Containers
+
+- Build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`, which has SDK 0.3.7
+  installed and moves to each security rebuild of 0.3.7; to freeze one image, pin it by digest
+  (`...:0.3.7-current@sha256:<digest>`). With a digest pin, an upgrade changes the digest too:
+  Docker uses the digest and ignores the tag. See the [README](README.md#container-base-image).
+- The base image keeps setuptools, wheel and Python's bundled `ensurepip`: removing pip in your
+  image removes only the installer the build uses. Do not create a virtual environment or run
+  `ensurepip` in the image (that brings back old pip and setuptools releases with known
+  vulnerabilities); install everything at build time.
+
 ## Upgrading to 0.3.6 (from 0.3.3)
 
 0.3.4 and 0.3.5 were not released (numbers skipped): upgrade straight from 0.3.3. No public method
@@ -179,7 +286,7 @@ the broker discarding the reply silently. **Action:** bind the caller's reply qu
 
 ```bash
 git fetch --tags
-git checkout v0.3.6
+git checkout v0.3.7
 pip install -e ".[dev]"
 pytest -m "not integration"
 ```

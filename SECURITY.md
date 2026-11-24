@@ -3,7 +3,7 @@
 ## Supported Versions
 
 Security fixes go into the latest release of the latest minor version; run the most recent
-release. The first public release is 0.3.2.
+release.
 
 | Version | Supported |
 | ------- | --------- |

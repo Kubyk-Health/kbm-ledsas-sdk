@@ -270,9 +270,9 @@ Without a clone, take the example from the release's source archive and install 
 PyPI instead of `pip install -e ../..`, then continue with the `docker compose` line:
 
 ```bash
-curl -L https://github.com/Kubyk-Health/kbm-ledsas-sdk/archive/refs/tags/v0.3.6.tar.gz | tar -xz
-cd kbm-ledsas-sdk-0.3.6/examples/hello_world_service
-pip install kbm-ledsas-sdk==0.3.6
+curl -L https://github.com/Kubyk-Health/kbm-ledsas-sdk/archive/refs/tags/v0.3.7.tar.gz | tar -xz
+cd kbm-ledsas-sdk-0.3.7/examples/hello_world_service
+pip install kbm-ledsas-sdk==0.3.7
 ```
 
 ## Container base image
@@ -281,7 +281,7 @@ pip install kbm-ledsas-sdk==0.3.6
 is Python 3.11 on Alpine Linux with `kbm-ledsas-sdk` of the tag's version installed and pinned
 (`PIP_CONSTRAINT`), running as `kbmuser` (uid 1000) in `/app`. Build on `<version>-current`, which
 moves to each security rebuild of that SDK version; to freeze one image, pin it by digest
-(`...:0.3.6-current@sha256:<digest>`); with a digest pin, moving to another SDK version means
+(`...:0.3.7-current@sha256:<digest>`); with a digest pin, moving to another SDK version means
 changing the digest as well as the tag (Docker uses the digest and ignores the tag, so the old
 image and its SDK stay). The minimal shape of an image for the quickstart's `my_service.py`, next
 to a `requirements.txt` with your service's own dependencies (empty for the quickstart). It is
@@ -290,7 +290,7 @@ the shape of the example's
 which explains each step and also clears the base image's labels (`LABEL`) for your own:
 
 ```dockerfile
-FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.6-current
+FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current
 WORKDIR /app
 USER root
 ENV PIP_ROOT_USER_ACTION=ignore

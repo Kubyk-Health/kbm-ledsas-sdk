@@ -224,12 +224,14 @@ def test_readme_points_upgraders_at_the_upgrade_guide_first():
 # --------------------------------------------------------------------------- #
 # COMPATIBILITY, UPGRADING, CONTRIBUTING, SECURITY
 # --------------------------------------------------------------------------- #
+# The 0.3.6 changes stay in the 0.3.6 sections ("Upgrading to 0.3.6", "Exception in
+# 0.3.6"): these tests name that release, not the current one.
 def test_compatibility_exception_paragraph_lists_the_wire_changes():
     text = read("COMPATIBILITY.md")
     match = re.search(
-        rf"\*\*Exception in {re.escape(VERSION)}:\*\*(.*?)(?=^## )", text, re.M | re.S
+        r"\*\*Exception in 0\.3\.6:\*\*(.*?)(?=^## )", text, re.M | re.S
     )
-    assert match, f"no 'Exception in {VERSION}' paragraph"
+    assert match, "no 'Exception in 0.3.6' paragraph"
     para = match.group(1)
     # COMPATIBILITY names the change classes and links the upgrade guide, which has the detail
     for change in ("one reply per command", "envelope types", "reply_to", "health port"):
@@ -657,7 +659,7 @@ def test_readme_configuration_lists_the_heartbeat():
 
 
 def test_upgrading_tells_the_changes_that_can_break_a_deployment():
-    text = " ".join(section(read("UPGRADING.md"), f"Upgrading to {VERSION}").split())
+    text = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.6").split())
     for needed in (
         "`amq.",  # reply_to naming a reserved broker exchange is refused
         "no_verify_ssl",
@@ -678,7 +680,7 @@ def test_upgrading_tells_the_changes_that_can_break_a_deployment():
 
 def test_upgrade_guide_lists_the_other_changes():
     # The list lives in the upgrade guide only (COMPATIBILITY links to it).
-    para = section(read("UPGRADING.md"), f"Upgrading to {VERSION}")
+    para = section(read("UPGRADING.md"), "Upgrading to 0.3.6")
     for change in ("`amq.…`", "no_verify_ssl", "KBM_LEDSAS_HEARTBEAT", "read-only", "ASCII digits"):
         assert change in para, change
     flat = " ".join(para.split())
@@ -781,7 +783,7 @@ def test_upgrading_states_the_heartbeat_detection_time():
     # interval // 2 s: 183 to 213 s at the default 60.
     interval = heartbeat_default()
     low, high = 3 * (interval + 1), 3 * (interval + 1) + max(1, interval // 2)
-    text = " ".join(section(read("UPGRADING.md"), f"Upgrading to {VERSION}").split())
+    text = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.6").split())
     assert f"{low} to {high}" in text
     assert "noticed within about " + "30 seconds" not in text
 
@@ -974,7 +976,7 @@ def test_upgrading_and_compatibility_keep_no_verify_ssl_zero_apart():
 
 
 def test_the_0_3_6_behaviour_changes_are_in_the_upgrade_and_compatibility_guides():
-    upgrading = " ".join(section(read("UPGRADING.md"), f"Upgrading to {VERSION}").split())
+    upgrading = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.6").split())
     for needed in (
         "New, optional `KBM_LEDSAS_ALLOWED_CONTAINERS`",
         "`errors.ContainerNotAllowed` (`from kbm_ledsas_sdk import errors`;",
@@ -985,8 +987,49 @@ def test_the_0_3_6_behaviour_changes_are_in_the_upgrade_and_compatibility_guides
         "`'**redacted**'`",
     ):
         assert needed in upgrading, needed
-    compat = " ".join(read("COMPATIBILITY.md").split(f"**Exception in {VERSION}:**", 1)[1].split())
+    compat = " ".join(read("COMPATIBILITY.md").split("**Exception in 0.3.6:**", 1)[1].split())
     assert "UPGRADING.md#upgrading-to-036-from-033" in compat  # the list is in the upgrade guide
+
+
+def test_the_0_3_7_upgrade_notes_are_in_the_upgrade_and_compatibility_guides():
+    upgrading = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.7").split())
+    for needed in (
+        "kbm-ledsas-sdk==0.3.7",
+        "`pydantic` below 2.8.2",
+        "kbm-ledsas-base-direct:0.3.7-current",
+        "Reason class: TransportUnavailable",
+        "(/health, /ready, /livez, /readyz)",
+        "Lost the connection to the AMQP broker",
+        "Reconnected to the AMQP broker; consuming commands again",
+        "`Configuration error: ...`",
+        "`KBM_LEDSAS_DEBUG=1` keeps the traceback",
+        "`cancelled_commands`",
+        "above 256 KiB",
+        "above 10 MiB",
+        "above 256 MiB",
+        "`10485760` or less",
+        "`%5C`",
+        "`/` as `%2F`",
+        "`model_copy(update={...})`",
+    ):
+        assert needed in upgrading, needed
+    # the quoted log texts are the source's own
+    health = read("src/kbm_ledsas_sdk/health/server.py")
+    assert "Health server listening on http://%s (/health, /ready, /livez, /readyz)" in health
+    app = read("src/kbm_ledsas_sdk/app.py")
+    assert "All active tasks ended; %d of them cancelled and " in app
+    assert "reported above). Reason class: %s" in app and "type(e).__name__" in app
+    assert 'logger.error(f"Configuration error: {error_text}")' in app
+    direct = read("src/kbm_ledsas_sdk/transport/direct.py")
+    for text in (
+        "Lost the connection to the AMQP broker (%s)",
+        "Reconnected to the AMQP broker; consuming commands again",
+        "AMQP authentication refused by the broker at ",
+    ):
+        assert text in direct, text
+    row = next(line for line in read("COMPATIBILITY.md").splitlines() if line.startswith("| **0.3.7**"))
+    assert "UPGRADING.md#upgrading-to-037-from-036" in row
+    assert re.search(r"^## Upgrading to 0\.3\.7 \(from 0\.3\.6\)$", read("UPGRADING.md"), re.M)
 
 
 def test_readme_documents_the_container_allowlist():
@@ -1035,11 +1078,11 @@ def test_repository_scans_skip_virtual_environments(tmp_path):
 def test_the_release_notes_name_the_numeric_example_user():
     """The example ends with ``USER 1000:1000``; the upgrade guide and the
     changelog say why (``runAsNonRoot`` without ``runAsUser``)."""
-    upgrading = " ".join(section(read("UPGRADING.md"), f"Upgrading to {VERSION}").split())
+    upgrading = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.6").split())
     assert "End your `Dockerfile` with the numeric `USER 1000:1000`" in upgrading
     assert "`runAsNonRoot: true` and no `runAsUser`" in upgrading
     entry = " ".join(
-        read("CHANGELOG.md").split(f"## [{VERSION}]", 1)[1].split("\n## [", 1)[0].split()
+        read("CHANGELOG.md").split("## [0.3.6]", 1)[1].split("\n## [", 1)[0].split()
     )
     assert "ends with the numeric `USER 1000:1000`" in entry
     assert "`runAsNonRoot: true` and no `runAsUser` is admitted" in entry

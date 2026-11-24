@@ -4,7 +4,7 @@
 # version; to freeze one image, pin it by digest (...-current@sha256:<digest>).
 # To move the service to another SDK release, change the version in the tag,
 # and the digest too if you pinned one (with a digest, the tag is ignored).
-FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.6-current
+FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current
 
 # An image inherits the labels of the image it is built from, and the base
 # image's labels describe the base image (its name, version, license and
