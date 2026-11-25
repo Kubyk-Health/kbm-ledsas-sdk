@@ -9,6 +9,13 @@ the result:
   SHA-256 of the released wheel;
 - the SHA-256 of every dependency, from the ``pip install --report`` of the
   environment the SBOM describes (the hash of the file pip installed);
+- only the dependency edges the packages declare for this environment:
+  ``cyclonedx-py environment`` links a package to every installed package its
+  metadata names, also through an extra nobody installed (pamqp names
+  ``requests`` for its ``codegen`` extra); an edge is kept only when the
+  parent's requirement on the child holds without an extra (its marker
+  evaluated for this interpreter, extra ``""``), from the pip report's
+  ``requires_dist``;
 - no ``file://`` URL (a path on the build machine) anywhere in the document;
 - valid CycloneDX 1.6.
 
@@ -26,6 +33,51 @@ from pathlib import Path
 
 def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def needs(requires_dist: list[str], child: str) -> bool:
+    """True when one of ``requires_dist`` names ``child`` for this environment, no extra."""
+    from packaging.markers import default_environment
+    from packaging.requirements import Requirement
+
+    env = {**default_environment(), "extra": ""}
+    for text in requires_dist:
+        req = Requirement(text)
+        if _norm(req.name) == child and (req.marker is None or req.marker.evaluate(env)):
+            return True
+    return False
+
+
+def prune_edges(raw: dict, report: dict) -> list[str]:
+    """Drop the dependency edges no package declares for this environment (see the
+    module docstring); return them as "parent -> child" lines."""
+    requires: dict[str, list[str]] = {}
+    for item in report.get("install", []):
+        meta = item.get("metadata", {})
+        if meta.get("name"):
+            requires[_norm(meta["name"])] = meta.get("requires_dist") or []
+    names = {
+        c["bom-ref"]: _norm(c.get("name", ""))
+        for c in [raw.get("metadata", {}).get("component", {}), *raw.get("components", [])]
+        if c.get("bom-ref")
+    }
+    dropped = []
+    for dep in raw.get("dependencies", []):
+        parent = names.get(dep.get("ref", ""))
+        if parent not in requires or not dep.get("dependsOn"):
+            continue
+        kept = []
+        for ref in dep["dependsOn"]:
+            child = names.get(ref)
+            if child is None or needs(requires[parent], child):
+                kept.append(ref)
+            else:
+                dropped.append(f"{dep['ref']} -> {ref}")
+        if kept:
+            dep["dependsOn"] = kept
+        else:
+            del dep["dependsOn"]
+    return dropped
 
 
 def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, list[str]]:
@@ -54,6 +106,8 @@ def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, li
             comp["hashes"] = [{"alg": "SHA-256", "content": digest}]
         elif not comp.get("hashes"):
             problems.append(f"no hash for {comp.get('name')} {comp.get('version')}")
+    for edge in prune_edges(raw, report):
+        print(f"SBOM: dropped the edge {edge} (no requirement for this environment)")
     text = json.dumps(raw)
     if "file://" in text:
         problems.append("a file:// URL is left in the SBOM")

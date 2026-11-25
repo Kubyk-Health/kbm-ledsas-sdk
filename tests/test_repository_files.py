@@ -516,6 +516,69 @@ def test_publish_checks_the_build_digests_and_runs_no_unpinned_code_first():
     assert re.search(r"^    needs: \[publish-pypi, sbom\]$", jobs["attach-release-assets"], re.M)
 
 
+def test_release_and_ci_normalise_the_sdist_before_its_digest():
+    # python -m build writes the runner's account and the build time into the
+    # sdist's archive headers; the digest and the upload take the normalised file.
+    for workflow in ("release.yml", "ci.yml"):
+        [build] = [s for s in steps(workflow) if "python -m build" in s]
+        normalise = build.index("python .github/scripts/normalize_sdist.py dist/*.tar.gz")
+        assert build.index("python -m build") < normalise < build.index("sha256sum"), workflow
+    ci_build = [s for s in steps("ci.yml") if "python -m build" in s][0]
+    assert "normalize_sdist.py dist2/*.tar.gz" in ci_build
+    assert "for f in dist/*.whl dist/*.tar.gz; do" in ci_build  # both files compared
+
+
+def test_release_refuses_a_commit_without_its_authors_sign_off():
+    check = [s for s in steps("release.yml") if "Check the tag" in s][0]
+    assert "git show -s --format='%an <%ae>' \"$GITHUB_SHA\"" in check
+    assert 'grep -Fqx "Signed-off-by: $AUTHOR"' in check
+
+
+@pytest.mark.parametrize("workflow", ALL_WORKFLOWS)
+def test_no_unpinned_pip_upgrade(workflow):
+    for line in read(f".github/workflows/{workflow}").splitlines():
+        assert not re.search(r"install\s+(?:-U|--upgrade)\s+pip\b(?!=)", line), line
+
+
+def test_contributing_commit_commands_need_the_main_of_this_repository():
+    text = read("CONTRIBUTING.md")
+    # A clone without a local "main" made "main.." an error and the scans' "main"
+    # ranges empty (0 commits scanned, exit 0).
+    assert not re.search(r"(?<![/\w])main\.\.|--since-commit main\b|log-opts=\"main", text)
+    blocks = [b for b in bash_blocks(text) if "$BASE..HEAD" in b]
+    assert len(blocks) == 2, blocks
+    for block in blocks:
+        assert "BASE=origin/main" in block
+        guard = block.index('if git rev-parse --verify --quiet "$BASE^{commit}"')
+        assert guard < block.index("$BASE..HEAD") and "else" in block
+    scans = section(text, "Secret scans", level=3)
+    assert '--since-commit "$BASE"' in scans and '--log-opts="$BASE..HEAD"' in scans
+
+
+def test_contributing_scan_clone_is_one_docker_can_mount():
+    scans = section(read("CONTRIBUTING.md"), "Secret scans", level=3)
+    assert "/tmp/" not in scans.split("```bash", 1)[1]
+    assert "git clone <your clone> ~/ledsas-scan" in scans
+
+
+def test_contributing_names_both_merge_methods():
+    process = " ".join(section(read("CONTRIBUTING.md"), "Pull request process").split())
+    assert "squash-merged" in process and "merged with a merge commit" in process
+    releases = " ".join(section(read("CONTRIBUTING.md"), "Releases (maintainers)").split())
+    assert "never squash-merged" in releases
+
+
+def test_contributing_says_the_integration_tests_drive_docker():
+    text = " ".join(read("CONTRIBUTING.md").split())
+    assert "ledsas-quickstart-test-*" in text and "docker info" in text
+
+
+def test_gitleaks_allowlist_entries_name_their_scanner():
+    text = read(".gitleaks.toml")
+    blocks = text.split("[[allowlists]]")[1:]
+    assert any("WITHOUT --only-verified" in b for b in blocks)
+
+
 def test_secret_scans_cover_the_commits():
     text = read(".github/workflows/secret-scan.yml")
     assert "git /repo" in text and "git file:///repo" in text
@@ -591,7 +654,8 @@ def test_contributing_build_command_runs_without_git():
     assert "twine check dist/*" in build
     dev = tomllib.loads(read("pyproject.toml"))["project"]["optional-dependencies"]["dev"]
     assert any(r.startswith("twine") for r in dev)  # the dev extra installs it
-    assert "Only the wheel is reproducible" in " ".join(build.split())
+    assert "python .github/scripts/normalize_sdist.py dist/*.tar.gz" in build
+    assert "identical sdists once `normalize_sdist.py`" in " ".join(build.split())
 
 
 def test_dependencies_name_the_security_floors_and_the_libraries_used_directly():

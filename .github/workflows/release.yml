@@ -13,7 +13,9 @@ name: Release
 # What is built is the tagged commit as it is: nothing in the tree is rewritten
 # before the build (the links of the package page already name the release
 # tag), so a build of the same commit with the same SOURCE_DATE_EPOCH and
-# umask gives the same wheel.
+# umask gives the same wheel and, once .github/scripts/normalize_sdist.py has
+# set its archive headers (owner and group 0, every time SOURCE_DATE_EPOCH), the
+# same sdist; the sdist names no account of the runner.
 #
 # Nothing that is not hash-pinned runs before the upload: every tool comes from
 # the hash-pinned .github/*-requirements.txt files (pip --require-hashes). The
@@ -79,6 +81,13 @@ jobs:
             echo "::error::pyproject version ($PKG_VERSION) or kbm_ledsas_sdk.__version__ ($SRC_VERSION) does not match the release tag ($TAG)"
             exit 1
           fi
+          # The released commit carries its author's sign-off, as dco.yml requires of
+          # every pull-request commit (a squash merge made on GitHub would not).
+          AUTHOR="$(git show -s --format='%an <%ae>' "$GITHUB_SHA")"
+          if ! git show -s --format='%(trailers:key=Signed-off-by)' "$GITHUB_SHA" | grep -Fqx "Signed-off-by: $AUTHOR"; then
+            echo "::error::the release commit $GITHUB_SHA has no Signed-off-by trailer for its author ($AUTHOR)"
+            exit 1
+          fi
       # The tests run on the tree as committed, before a rehearsal changes the
       # version: they check that the documents name the release version.
       - name: Tests
@@ -125,6 +134,9 @@ jobs:
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           python -m build --no-isolation
+          # The sdist's archive headers: owner and group 0 with no account name,
+          # every time SOURCE_DATE_EPOCH, a gzip header with no name or time.
+          python .github/scripts/normalize_sdist.py dist/*.tar.gz
           sha256sum dist/*
           echo "digests=$(cd dist && sha256sum -- * | base64 -w0)" >> "$GITHUB_OUTPUT"
       - name: Check metadata

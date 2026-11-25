@@ -15,7 +15,9 @@ nothing.
 
 The README's shell block that starts RabbitMQ must also end when the
 container cannot start (its host port taken): checked with Docker, and
-skipped without it.
+skipped without it. The port is taken by a first container that the same
+Docker daemon publishes on it, so the check holds wherever the daemon binds
+its ports (on this host, or in a virtual machine or on another host).
 """
 
 from __future__ import annotations
@@ -182,22 +184,33 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
     rabbit_and_wait = "\n".join(
         [lines[start]] + [ln for ln in lines[start + 1 : end] if "azurite" not in ln]
     )
+    image = re.search(r"\s(rabbitmq:[0-9][\w.-]*)", rabbit_and_wait).group(1)
     name = f"ledsas-quickstart-test-{uuid.uuid4().hex[:8]}"
-    with socket.socket() as taken:
-        taken.bind(("127.0.0.1", 0))
-        taken.listen()
-        port = taken.getsockname()[1]
+    holder = f"{name}-holder"
+    try:
+        # The port is taken through the daemon that runs the README's container: a
+        # first container, publishing a port the daemon picks (a socket held by this
+        # process is not seen by a daemon in a virtual machine or on another host).
+        held = subprocess.run(
+            ["docker", "run", "-d", "--name", holder, "-p", "127.0.0.1::5672",
+             "--entrypoint", "sleep", image, "300"],
+            capture_output=True, text=True, timeout=600,
+        )
+        assert held.returncode == 0, held
+        published = subprocess.run(
+            ["docker", "port", holder, "5672/tcp"], capture_output=True, text=True, check=True
+        ).stdout
+        port = int(re.search(r"^127\.0\.0\.1:([0-9]+)$", published, re.M).group(1))
         script = rabbit_and_wait.replace("ledsas-quickstart-rabbitmq", name).replace(
             "127.0.0.1:5672:5672", f"127.0.0.1:{port}:5672"
         )
         assert name in script and f":{port}:5672" in script
         began = time.monotonic()
-        try:
-            r = subprocess.run(
-                ["sh", "-c", script], capture_output=True, text=True, timeout=180, cwd=tmp_path
-            )
-        finally:
-            subprocess.run(["docker", "rm", "-f", "-v", name], capture_output=True)
+        r = subprocess.run(
+            ["sh", "-c", script], capture_output=True, text=True, timeout=180, cwd=tmp_path
+        )
+    finally:
+        subprocess.run(["docker", "rm", "-f", "-v", name, holder], capture_output=True)
     assert time.monotonic() - began < 60, r
     assert "address already in use" in r.stderr or "port is already allocated" in r.stderr, r
 

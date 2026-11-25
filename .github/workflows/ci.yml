@@ -38,8 +38,9 @@ jobs:
       - name: Install
         env:
           AIO_PIKA: ${{ matrix.aio-pika }}
+        # The pip of actions/setup-python (pinned above by commit): no unpinned pip
+        # upgrade runs before the install.
         run: |
-          python -m pip install --upgrade pip
           pip install -e ".[dev]"
           if [ "$AIO_PIKA" = 9 ]; then pip install "aio-pika>=9.4.0,<10" "aiormq<7"; fi
           pip list | grep -Ei '^(aio-pika|aiormq) '
@@ -103,9 +104,8 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        # The pip of actions/setup-python, as in the test job.
+        run: pip install -e ".[dev]"
       - name: Start Azurite
         run: |
           set -euo pipefail
@@ -136,20 +136,22 @@ jobs:
           python-version: "3.11"
       - name: Install the pinned build toolchain
         run: python -m pip install --require-hashes -r .github/release-requirements.txt
-      - name: Build sdist + wheel (twice; the wheels must be identical)
+      - name: Build sdist + wheel (twice; the files must be identical)
         run: |
           set -euo pipefail
           # The release workflow builds the same way: file modes from umask 022,
-          # timestamps from the commit time.
+          # timestamps from the commit time, the sdist's archive headers normalised.
           umask 022
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           python -m build --no-isolation --outdir dist
+          python .github/scripts/normalize_sdist.py dist/*.tar.gz
           rm -rf build src/*.egg-info
           python -m build --no-isolation --outdir dist2
-          for w in dist/*.whl; do
-            cmp "$w" "dist2/$(basename "$w")" || { echo "::error::a second build of $w differs"; exit 1; }
-            sha256sum "$w"
+          python .github/scripts/normalize_sdist.py dist2/*.tar.gz
+          for f in dist/*.whl dist/*.tar.gz; do
+            cmp "$f" "dist2/$(basename "$f")" || { echo "::error::a second build of $f differs"; exit 1; }
+            sha256sum "$f"
           done
       - name: Check metadata
         run: twine check dist/*
