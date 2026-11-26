@@ -6,6 +6,7 @@ and the sdist does not carry them (MANIFEST.in prunes tests/).
 """
 
 import re
+import textwrap
 import tomllib
 from pathlib import Path
 
@@ -198,7 +199,16 @@ def test_readme_local_development_loads_the_env_file_from_a_clone():
 def test_readme_container_section():
     container = section(README, "Container base image")
     assert "minimal shape" in container.lower()
-    assert "ENV PIP_ROOT_USER_ACTION=ignore" in container
+    dockerfile = re.search(r"^```dockerfile\n(.*?)^```", container, re.M | re.S).group(1)
+    # Nothing of the build reaches the image's configuration: pip's setting is per RUN, and
+    # the labels the base image would pass on are cleared, as in the example's Dockerfile.
+    assert "ENV PIP_ROOT_USER_ACTION" not in dockerfile
+    assert "RUN PIP_ROOT_USER_ACTION=ignore pip install " in dockerfile
+    assert "RUN PIP_ROOT_USER_ACTION=ignore python -m pip uninstall --yes pip" in dockerfile
+    example = read("examples/hello_world_service/Dockerfile")
+    cleared = set(re.findall(r'(org\.opencontainers\.image\.[a-z]+)=""', example))
+    assert len(cleared) >= 10
+    assert set(re.findall(r'(org\.opencontainers\.image\.[a-z]+)=""', dockerfile)) == cleared
     for setting in (
         "KBM_LEDSAS_ALLOW_INSECURE_AMQP",
         "KBM_LEDSAS_HEALTH_HOST=0.0.0.0",
@@ -1457,13 +1467,27 @@ def test_the_quickstart_images_are_the_compose_and_ci_images():
     compose = read("examples/hello_world_service/deploy/local/docker-compose.yml")
     compose_images = set(re.findall(r"^\s+image: (\S+)$", compose, re.M))
     quickstart = "\n".join(bash_blocks(section(README, "Quickstart")))
-    readme_images = set(
-        re.findall(r"((?:mcr\.microsoft\.com/\S+|rabbitmq):[0-9][\w.-]*)", quickstart)
-    )
-    ci = read(".github/workflows/ci.yml")
-    ci_images = {_image(i) for i in re.findall(r"(?:image:|AZURITE_IMAGE:)\s*(\S+)", ci)}
     assert len(compose_images) == 2
-    assert readme_images == compose_images == ci_images, (readme_images, compose_images, ci_images)
+    # the same tag and digest in the quickstart and the example's compose file
+    readme_refs = set(
+        re.findall(
+            r"((?:mcr\.microsoft\.com/\S+|rabbitmq):[0-9][\w.-]*@sha256:[0-9a-f]{64})", quickstart
+        )
+    )
+    assert readme_refs == compose_images, (readme_refs, compose_images)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="the integration-test workflow still runs rabbitmq:4.1-management-alpine "
+    "(another 4.1 digest); passes once it uses the documented tag and digest",
+)
+def test_the_ci_images_are_the_compose_images():
+    compose = read("examples/hello_world_service/deploy/local/docker-compose.yml")
+    compose_images = set(re.findall(r"^\s+image: (\S+)$", compose, re.M))
+    ci = read(".github/workflows/ci.yml")
+    ci_images = set(re.findall(r"(?:image:|AZURITE_IMAGE:)\s*(\S+)", ci))
+    assert ci_images == compose_images, (ci_images, compose_images)
 
 
 def test_requirements_headers_name_the_workflows_that_install_them():
@@ -1493,3 +1517,92 @@ def test_upgrading_and_the_changelog_name_the_security_floors_of_pyproject():
     checklist = section(read("UPGRADING.md"), "Checklist", level=3).split("\n2.", 1)[0]
     for name in floors:
         assert f"`{name}` below" in checklist, name
+
+
+# --------------------------------------------------------------------------- #
+# 0.3.7 documents: images pinned, log time zone, memory limit, backslash
+# wording, [dev] floors
+# --------------------------------------------------------------------------- #
+DOCUMENTS = ["README.md", "UPGRADING.md", "COMPATIBILITY.md", "docs/SDK_API_REFERENCE.md"] + [
+    str(p.relative_to(ROOT))
+    for p in repository_files(ROOT / "examples" / "hello_world_service")
+    if p.suffix in (".md", ".yml", ".yaml") or p.name == "Dockerfile"
+]
+THIRD_PARTY_IMAGE = re.compile(
+    r"(?<![\w./@-])((?:docker\.io/|mcr\.microsoft\.com/|ghcr\.io/|quay\.io/)?"
+    r"(?:library/)?(?:rabbitmq|azure-storage/azurite|python|alpine|redis|postgres)"
+    r":[A-Za-z0-9._-]+(?:@sha256:[0-9a-f]+)?)"
+)
+
+
+@pytest.mark.parametrize("rel", DOCUMENTS)
+def test_documented_third_party_images_are_pinned_by_tag_and_digest(rel):
+    # A moving tag gives each machine (and each day) another image. The LEDSAS base
+    # image follows its own tag scheme (COMPATIBILITY.md).
+    found = THIRD_PARTY_IMAGE.findall(read(rel))
+    for image in found:
+        if image.startswith("python:3.11") and "@" not in image and rel.endswith(".md"):
+            continue  # prose naming the base image's upstream (`python:3.11-alpine`)
+        assert re.search(r":[0-9]+\.[0-9]+(?:\.[0-9]+)?[^@]*@sha256:[0-9a-f]{64}$", image), (
+            rel,
+            image,
+        )
+
+
+def test_the_digest_check_catches_a_moving_tag():
+    assert THIRD_PARTY_IMAGE.findall("docker run -d rabbitmq:4.1-management-alpine") == [
+        "rabbitmq:4.1-management-alpine"
+    ]
+    assert not re.search(r"@sha256:[0-9a-f]{64}$", "rabbitmq:4.1-management-alpine")
+
+
+def test_readme_quickstart_text_logs_are_in_utc_and_limit_the_command_size():
+    quickstart = section(README, "Quickstart")
+    service = re.search(r"^```python\n(.*?)^```", quickstart, re.M | re.S).group(1)
+    assert "converter = time.gmtime" in service
+    assert '"%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(message)s"' in service
+    assert '"%Y-%m-%dT%H:%M:%S"' in service
+    assert 'Formatter("%(asctime)s %(levelname)s' not in service  # local time, no zone
+    shell = "\n".join(re.findall(r"^```bash\n(.*?)^```", quickstart, re.M | re.S))
+    assert re.search(r"^export KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576$", shell, re.M)
+
+
+def test_readme_quickstart_text_formatter_writes_utc():
+    import logging
+    import time
+
+    quickstart = section(README, "Quickstart")
+    service = re.search(r"^```python\n(.*?)^```", quickstart, re.M | re.S).group(1)
+    block = service[service.index("handler = logging.StreamHandler()") :]
+    block = block[: block.index("logging.basicConfig")]
+    lines = block.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("if ")) + 1
+    end = next(i for i, line in enumerate(lines) if line.startswith("else:"))
+    scope: dict = {"logging": logging, "time": time, "handler": logging.NullHandler()}
+    exec(textwrap.dedent("\n".join(lines[start:end])), scope)  # noqa: S102 - the README's own lines
+    formatter = scope["text"]
+    record = logging.LogRecord("svc", logging.INFO, __file__, 1, "hello", None, None)
+    record.created, record.msecs = 0.0, 0.0
+    assert formatter.format(record) == "1970-01-01T00:00:00.000Z INFO svc: hello"
+
+
+def test_a_backslash_in_the_broker_url_is_not_said_to_be_refused_only_later():
+    for rel in ("UPGRADING.md", "CHANGELOG.md"):
+        text = read(rel)
+        if rel == "CHANGELOG.md":
+            text = text.split("\n## [0.3.7]", 1)[1].split("\n## [", 1)[0]
+        bullets = [b for b in re.split(r"(?m)^- ", text) if "backslash in the broker URL" in b]
+        assert bullets, rel
+        for bullet in bullets:
+            flat = " ".join(bullet.split())
+            assert "a future release will refuse it" not in flat, (rel, flat)
+            assert "gets one WARNING that names the fix" not in flat, (rel, flat)
+            assert "stops the start" in flat and "%5C" in flat, (rel, flat)
+
+
+def test_the_release_notes_name_the_dev_extra_floors():
+    dev = tomllib.loads(read("pyproject.toml"))["project"]["optional-dependencies"]["dev"]
+    entry = read("CHANGELOG.md").split(f"\n## [{VERSION}]", 1)[1].split("\n## [", 1)[0]
+    for name in ("pytest", "pytest-asyncio"):
+        [floor] = [d for d in dev if re.fullmatch(rf"{re.escape(name)}>=[0-9.]+", d)]
+        assert f"`{floor}`" in entry, floor

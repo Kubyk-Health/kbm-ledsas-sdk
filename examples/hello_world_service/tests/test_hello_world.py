@@ -322,7 +322,7 @@ def test_a_failure_is_one_line_without_the_password(monkeypatch, capsys) -> None
     err = out.err.strip().splitlines()
     assert len(err) == 1 and err[0].startswith("error: "), err
     assert "s3cret-pw" not in out.err + out.out
-    assert "Broker:       amqp://guest:***@127.0.0.1:5672/" in out.out
+    assert "Broker:       amqp://***:***@127.0.0.1:5672/" in out.out
     fake.channel.declare_queue.assert_not_called()
 
 
@@ -455,9 +455,129 @@ def test_the_amqp_libraries_do_not_log_the_url(monkeypatch) -> None:
 
 
 def test_mask_url() -> None:
-    assert sender.mask_url("amqp://u:p@h:5672/v?x=1") == "amqp://u:***@h:5672/v?***"
+    assert sender.mask_url("amqp://u:p@h:5672/v?x=1") == "amqp://***:***@h:5672/v?***"
     assert sender.mask_url("amqps://h/") == "amqps://h/"
-    assert sender.mask_url("amqp://u@h/") == "amqp://u@h/"
+    assert sender.mask_url("amqp://u@h/") == "amqp://***:***@h/"
+    # The credentials end at the LAST "@" of the URL, whatever comes before it.
+    assert sender.mask_url("amqp://u:Jq8/Vx3@h:5672/") == "amqp://***:***@h:5672/"
+    assert sender.mask_url("amqp://u:Jq8@Wk5/Vx3#Zr7@h:5672/") == "amqp://***:***@h:5672/"
+    assert sender.mask_url("amqp://u:p@h/v#Jq8") == "amqp://***:***@h/v?***"
+    assert sender.mask_url("not a url") == "***"
+
+
+# ---------------------------------------------------------------------------
+# sender: no piece of the broker password is ever printed
+# ---------------------------------------------------------------------------
+
+# Synthetic passwords holding each character with a meaning in a URL, written
+# unencoded, alone and together (including a digits-only first part before a "/",
+# and "@" then "/" then "#").
+_SYNTHETIC_PASSWORDS = [
+    "Jq8/Vx3",
+    "4711/Vx3",
+    "Jq8@Vx3",
+    "Jq8#Vx3",
+    "Jq8?Vx3",
+    "Jq8\\Vx3",
+    "Jq8%Vx3",
+    "Jq8%zzVx3",
+    "Jq8@Wk5/Vx3#Zr7",
+    "Jq8@Wk5/Vx3?Zr7",
+    "Jq8/Wk5#Vx3@Zr7",
+    "Ym4@Hn6/Jq8#Vx3?Wk5\\Zr7%Gp2",
+]
+# The run's own random ids (a new key and reply exchange each run): removed
+# before the check, so that a digit pair of a password never matches by chance.
+_RANDOM_IDS = re.compile(r"hello-[0-9a-f]{32}|reply-ex-hello-[0-9a-f]{8}")
+
+
+def assert_no_password_piece(password: str, text: str) -> None:
+    """No substring of ``password`` of two characters or more is in ``text``."""
+    text = _RANDOM_IDS.sub("<id>", text)
+    leaked = sorted(
+        {password[i:j] for i in range(len(password)) for j in range(i + 2, len(password) + 1)}
+        & {
+            text[i:j]
+            for i in range(len(text))
+            for j in range(i + 2, min(i + len(password), len(text)) + 1)
+        }
+    )
+    assert not leaked, f"password pieces in the output: {leaked}"
+
+
+def _with_password(password: str, port: int = 5672) -> str:
+    return "amqp://guest:" + password + f"@127.0.0.1:{port}/"
+
+
+def test_the_password_check_finds_a_leak() -> None:
+    with pytest.raises(AssertionError):
+        assert_no_password_piece("Jq8/Vx3", "error: ... ('Jq8')")
+    assert_no_password_piece("Jq8/Vx3", "error: amqp://***:***@127.0.0.1:1/")
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_when_the_connection_fails(monkeypatch, capsys, password):
+    url = _with_password(password)
+    try:
+        host = sender.urlsplit(url).hostname
+    except ValueError:
+        host = None
+    # The client library's text quotes the URL and the host as it parses it.
+    error = _FakeAMQPConnectionError(f"[Errno 61] Connect call failed ({host!r}, 5672) for {url}")
+    _fake_aio_pika(monkeypatch, connect_error=error)
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", url)
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith("error: ") and out.err.count("\n") == 1, out.err
+    assert_no_password_piece(password, out.out + out.err)
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_when_a_later_step_fails(monkeypatch, capsys, password):
+    url = _with_password(password)
+    _fake_aio_pika(
+        monkeypatch, publish_error=RuntimeError(f"channel closed while talking to {url}")
+    )
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", url)
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    assert_no_password_piece(password, out.out + out.err)
+
+
+@pytest.mark.parametrize("password", [p for p in _SYNTHETIC_PASSWORDS if re.search(r"[@/#?\\]", p)])
+def test_a_url_that_cannot_be_read_safely_is_refused_before_connecting(
+    monkeypatch, capsys, password
+):
+    _fake_aio_pika(monkeypatch)
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", _with_password(password))
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    [line] = out.err.strip().splitlines()
+    assert line.startswith("error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely"), line
+    assert "%2F" in line and "%40" in line and "urllib.parse.quote(password, safe='')" in line
+    assert out.out == ""  # not even the masked "Broker:" line
+    sys.modules["aio_pika"].connect.assert_not_called()
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_against_an_unreachable_broker(tmp_path, password) -> None:
+    """Run as written (the real client library) against a closed local port."""
+    pytest.importorskip("aio_pika")
+    import os
+    import subprocess
+
+    env = dict(os.environ, KBM_LEDSAS_RABBITMQ_URL=_with_password(password, port=1))
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLE_ROOT / "scripts" / "send_hello.py"), "--timeout", "5"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr and proc.stderr.count("\n") == 1, proc.stderr
+    assert_no_password_piece(password, proc.stdout + proc.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -492,6 +612,26 @@ def test_a_greeting_is_printed_and_exit_0(monkeypatch, capsys) -> None:
     _reply(monkeypatch, {"greeting": "hello Ada"})
     assert sender.main(["Ada", "--timeout", "5"]) == 0
     assert "greeting: hello Ada" in capsys.readouterr().out
+
+
+def test_a_reply_cannot_drive_the_terminal(monkeypatch, capsys) -> None:
+    # A name holding escape sequences comes back in the greeting.
+    _reply(monkeypatch, {"greeting": "hello \x1b[2J\x1b]0;title\x07Ada"})
+    assert sender.main(["--timeout", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out
+    assert "greeting: hello \\x1b[2J\\x1b]0;title\\x07Ada" in out
+
+
+def test_an_error_reply_cannot_drive_the_terminal(monkeypatch, capsys) -> None:
+    _reply(
+        monkeypatch,
+        {"error": {"code": "Perm\x1b[31m", "message": "bad \x1b[2J", "retryable": False}},
+    )
+    assert sender.main(["--timeout", "5"]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert err.strip() == "error: Perm\\x1b[31m: bad \\x1b[2J"
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "1e300", "soon"])
@@ -556,16 +696,29 @@ def test_the_service_logs_in_the_configured_format(log_format) -> None:
         "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('m', {str(EXAMPLE_ROOT / 'main.py')!r})\n"
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
-        "m.logger.info('Greeting requested')\n"
+        "m.logger.info('Greeting requested', extra={'correlation_id': 'corr-7'})\n"
+        "m.logger.info('No command')\n"
     )
-    env = dict(os.environ, KBM_LEDSAS_LOG_FORMAT=log_format)
+    # A local time zone far from UTC: the records must still be in UTC.
+    env = dict(os.environ, KBM_LEDSAS_LOG_FORMAT=log_format, TZ="America/New_York")
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     [line] = [ln for ln in r.stderr.splitlines() if "Greeting requested" in ln]
+    [plain] = [ln for ln in r.stderr.splitlines() if "No command" in ln]
     if log_format == "json":
-        assert json.loads(line)["message"] == "Greeting requested"
-    else:
-        assert not line.startswith("{") and line.endswith(" INFO m: Greeting requested"), line
+        record = json.loads(line)
+        assert record["message"] == "Greeting requested"
+        assert record["correlation_id"] == "corr-7"
+        return
+    # UTC ISO time with a Z (as in the SDK's records), the level, the logger,
+    # the message, then the correlation id when the record has one.
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"
+    assert re.fullmatch(stamp + r" INFO m: Greeting requested \[corr=corr-7\]", line), line
+    assert re.fullmatch(stamp + r" INFO m: No command", plain), plain
+    from datetime import UTC, datetime
+
+    written = datetime.strptime(line[:23], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=UTC)
+    assert abs((datetime.now(UTC) - written).total_seconds()) < 120, line
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +746,52 @@ def test_compose_host_ports_are_overridable() -> None:
     assert len(published) >= 3
     for port in published:
         assert re.fullmatch(r"127\.0\.0\.1:\$\{[A-Z_]+:-[0-9]+\}:[0-9]+", port), port
+
+
+def test_compose_images_are_pinned_by_digest() -> None:
+    # A moving tag gives each machine (and each day) another image.
+    images = re.findall(r"^\s+image: (\S+)\s*$", COMPOSE.read_text(encoding="utf-8"), re.M)
+    assert len(images) >= 2
+    for image in images:
+        assert re.fullmatch(r"[^@\s]+:[0-9][^@\s]*@sha256:[0-9a-f]{64}", image), image
+        assert "-management-alpine@" not in image or re.search(
+            r":[0-9]+\.[0-9]+\.[0-9]+-", image
+        ), image
+
+
+def test_compose_names_follow_the_project() -> None:
+    # Fixed container and volume names allow one stack per Docker
+    # host; "docker compose -p <name>" must be enough for a second one.
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "container_name:" not in text
+    volumes = re.search(r"^volumes:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
+    assert "name:" not in volumes, volumes
+    networks = re.search(r"^networks:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
+    for name in re.findall(r"^\s+name: (\S+)\s*$", networks, re.M):
+        assert re.fullmatch(r"\$\{HELLO_WORLD_NETWORK:-[a-z0-9-]+\}", name), name
+    readme = (EXAMPLE_ROOT / "README.md").read_text(encoding="utf-8")
+    for network in re.findall(r"docker run [^\n]*--network (\S+)", readme):
+        assert network == '"${HELLO_WORLD_NETWORK:-hello-world-net}"', network
+
+
+def test_readme_venv_command_needs_no_particular_minor_version() -> None:
+    # "python3.11 -m venv" fails on a host that has only a later
+    # Python 3; the README names the interpreter once (PY) and checks its version
+    # before it makes the virtual environment.
+    readme = (EXAMPLE_ROOT / "README.md").read_text(encoding="utf-8")
+    assert not re.search(r"python3(?:\.1[0-9]+)? -m venv", readme)
+    assert re.search(r"^PY=python3 ", readme, re.M)
+    assert '"$PY" -m venv .venv' in readme
+    check = re.search(r"""^"\$PY" -c '(.+)'$""", readme, re.M)
+    assert check and "(3, 11)" in check.group(1), readme
+    for version, expect_ok in (((3, 11), True), ((3, 15), True), ((3, 10), False)):
+        code = check.group(1).replace("sys.version_info", repr(version))
+        try:
+            exec(code, {"sys": sys})  # noqa: S102 - the README's own one-liner
+            ok = True
+        except SystemExit as e:
+            ok = not e.code
+        assert ok is expect_ok, (version, code)
 
 
 def test_azurite_writes_into_its_volume() -> None:

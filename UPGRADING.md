@@ -73,8 +73,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   release lets this setting only lower the 10 MiB limit of one command. Left unset, it is not
   warned on, and a future release lowers the largest accepted command to 10 MiB. **Action:** set
   it to `10485760` or less, or leave it unset, and send large data in a blob.
-- **A backslash in the broker URL's user name, password or host** gets one WARNING that names the
-  fix (`%5C`). **Action:** percent-encode it.
+- **A backslash in the broker URL's user name, password or host** stops the start: the client
+  library this release installs refuses such a URL now, not in a future release, and the SDK's
+  message names the fix (`%5C`). **Action:** percent-encode it before you upgrade.
 - **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
   leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
 - Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message

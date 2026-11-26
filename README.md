@@ -34,15 +34,21 @@ Save this as `my_service.py`:
 ```python
 import logging
 import os
+import time
 
 import kbm_ledsas_sdk
 from kbm_ledsas_sdk import ServiceApp, errors
 from kbm_ledsas_sdk.models import BlobRef
 
-# Your own records as JSON, like the SDK's, or as text with KBM_LEDSAS_LOG_FORMAT=text.
+# Your own records as JSON, like the SDK's (with every extra= field), or as text with
+# KBM_LEDSAS_LOG_FORMAT=text: UTC time with a Z, as the SDK's text records (no extra= fields).
 handler = logging.StreamHandler()
 if os.environ.get("KBM_LEDSAS_LOG_FORMAT", "").strip().strip("\"'").lower() == "text":
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    text = logging.Formatter(
+        "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(message)s", "%Y-%m-%dT%H:%M:%S"
+    )
+    text.converter = time.gmtime
+    handler.setFormatter(text)
 else:
     handler.setFormatter(kbm_ledsas_sdk.json_log_formatter())
 logging.basicConfig(level=logging.INFO, handlers=[handler])
@@ -102,9 +108,12 @@ Run it against a local RabbitMQ and Azurite (the Azure Blob Storage emulator), f
 where you saved `my_service.py`:
 
 ```bash
-docker run -d --name ledsas-quickstart-rabbitmq -p 127.0.0.1:5672:5672 rabbitmq:4.1-management-alpine
+# Both images pinned by tag and digest (Docker uses the digest): the same images on every machine.
+docker run -d --name ledsas-quickstart-rabbitmq -p 127.0.0.1:5672:5672 \
+  rabbitmq:4.1.8-management-alpine@sha256:474713004388f78230bfc9ab8e941b22704f285da890d6c28cdbb7bd7f97fa3e
 docker run -d --name ledsas-quickstart-azurite -p 127.0.0.1:10000:10000 \
-  mcr.microsoft.com/azure-storage/azurite:3.34.0 azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+  mcr.microsoft.com/azure-storage/azurite:3.34.0@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9 \
+  azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
 # Wait until RabbitMQ has started (at most 2 minutes; stops at once if the container is not running):
 for i in $(seq 60); do
   docker logs ledsas-quickstart-rabbitmq 2>&1 | grep -q "Server startup complete" && break
@@ -116,6 +125,9 @@ done
 # well-known public key: not a secret, it only works against the emulator.
 export KBM_LEDSAS_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:5672/"
 export KBM_LEDSAS_BLOB_CONN_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:10000/devstoreaccount1;"
+# Commands up to 1 MiB (the default, 16 MiB, lets ten parsed commands take about 4 GiB of memory):
+# send large data as blobs.
+export KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576
 python my_service.py
 ```
 
@@ -126,7 +138,7 @@ at `http://127.0.0.1:8090/health` and `/ready`.
 
 ### Send it a command
 
-Save this as `send_command.py` and run it in a second shell with the same two `export` lines
+Save this as `send_command.py` and run it in a second shell with the same `export` lines
 while `my_service.py` runs. It creates the `test-container` and `results` containers, uploads
 `test-container/sample.csv`, publishes `ProcessCSV` to the exchange `cmd.csv-processor.v1` with a
 reply exchange of its own (bound for routing key `response`), prints the reply and deletes the
@@ -143,6 +155,7 @@ import signal
 import sys
 import uuid
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 import aio_pika
 from aio_pika.exceptions import AMQPError, ChannelNotFoundEntity
@@ -159,25 +172,56 @@ logging.getLogger("aiormq").setLevel(logging.CRITICAL)  # errors are reported be
 logging.getLogger("aio_pika").setLevel(logging.CRITICAL)
 
 
+def broker_of(url: str) -> str:
+    """The broker as host:port, for messages: never a piece of the user name or password."""
+    credentials, _, host_port = url.partition("://")[2].rpartition("@")
+    if any(c in credentials for c in "@/#?\\"):  # written as is, part of it would be read as the host
+        sys.exit(
+            "error: percent-encode the user name and password in KBM_LEDSAS_RABBITMQ_URL ('@' -> %40,"
+            " '/' -> %2F, '#' -> %23, '?' -> %3F, '\\' -> %5C): urllib.parse.quote(password, safe='')"
+        )
+    try:
+        parts = urlsplit("//" + host_port)
+        port = parts.port or (5671 if url.lower().startswith("amqps:") else 5672)
+    except ValueError:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL has a host or port that cannot be read")
+    if not parts.hostname:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL names no host (amqp://user:password@host:5672/)")
+    return f"{parts.hostname}:{port}"
+
+
 async def main() -> None:
     with contextlib.suppress(NotImplementedError):  # a kill cleans up like Ctrl+C (not on Windows)
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    url = os.environ["KBM_LEDSAS_RABBITMQ_URL"]
+    broker = broker_of(url)
     try:
-        connection = await aio_pika.connect(os.environ["KBM_LEDSAS_RABBITMQ_URL"], timeout=10)
-    except (aio_pika.exceptions.AMQPConnectionError, OSError, TimeoutError):
-        raise  # not running, wrong host or port, refused credentials: reported below
+        connection = await aio_pika.connect(url, timeout=10)
+    except aio_pika.exceptions.ProbableAuthenticationError:
+        sys.exit(f"error: the broker at {broker} refused the user name or password")
+    except (aio_pika.exceptions.AMQPConnectionError, OSError, TimeoutError) as error:
+        sys.exit(f"error: cannot connect to the broker at {broker} ({type(error).__name__})")
     except AMQPError as error:
         sys.exit(
             f"error: the broker closed the connection during the handshake ({type(error).__name__}):"
             " most often a virtual host that does not exist; check KBM_LEDSAS_RABBITMQ_URL"
         )
+    except Exception as error:  # the class only: the client library's text can quote the URL
+        sys.exit(f"error: cannot connect to the broker at {broker} ({type(error).__name__})")
     async with connection:
         channel = await connection.channel()
         try:
             command_exchange = await channel.get_exchange("cmd.csv-processor.v1", ensure=True)
         except ChannelNotFoundEntity:
             sys.exit("error: no exchange cmd.csv-processor.v1: start my_service.py first")
-        blobs = BlobServiceClient.from_connection_string(os.environ["KBM_LEDSAS_BLOB_CONN_STRING"])
+        # One quick retry and short timeouts: storage that cannot be reached fails in seconds.
+        blobs = BlobServiceClient.from_connection_string(
+            os.environ["KBM_LEDSAS_BLOB_CONN_STRING"],
+            retry_total=1,
+            initial_backoff=1,
+            connection_timeout=5,
+            read_timeout=10,
+        )
         for name in ("test-container", "results"):
             if not blobs.get_container_client(name).exists():
                 blobs.create_container(name)
@@ -240,7 +284,9 @@ async def main() -> None:
 
 try:
     asyncio.run(main())
-except (AMQPError, AzureError, OSError, LookupError, ValueError) as error:
+except AzureError as error:  # the class only: a storage error's text can quote a request URL
+    sys.exit(f"error: storage: {type(error).__name__} (is KBM_LEDSAS_BLOB_CONN_STRING right?)")
+except (AMQPError, OSError, LookupError, ValueError) as error:
     sys.exit(f"error: {type(error).__name__}: {error}")
 except (KeyboardInterrupt, asyncio.CancelledError):
     sys.exit("interrupted")
@@ -287,20 +333,30 @@ image and its SDK stay). The minimal shape of an image for the quickstart's `my_
 to a `requirements.txt` with your service's own dependencies (empty for the quickstart). It is
 the shape of the example's
 [`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/examples/hello_world_service/Dockerfile),
-which explains each step and also clears the base image's labels (`LABEL`) for your own:
+which explains each step. The `LABEL` step clears the labels the image would inherit from the
+base image (they describe the base image): add your service's own there.
 
 ```dockerfile
 FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current
+LABEL org.opencontainers.image.title="" \
+      org.opencontainers.image.description="" \
+      org.opencontainers.image.version="" \
+      org.opencontainers.image.revision="" \
+      org.opencontainers.image.created="" \
+      org.opencontainers.image.licenses="" \
+      org.opencontainers.image.url="" \
+      org.opencontainers.image.documentation="" \
+      org.opencontainers.image.source="" \
+      org.opencontainers.image.vendor=""
 WORKDIR /app
 USER root
-ENV PIP_ROOT_USER_ACTION=ignore
 # /app and the code stay root's: the service cannot change them.
 RUN chown root:root /app && chmod 0755 /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt && pip check
+RUN PIP_ROOT_USER_ACTION=ignore pip install --no-cache-dir -r requirements.txt && pip check
 COPY my_service.py .
 # Remove pip, needed only to build; fail the build if a copy is left.
-RUN python -m pip uninstall --yes pip \
+RUN PIP_ROOT_USER_ACTION=ignore python -m pip uninstall --yes pip \
  && ! python -c "import pip" 2>/dev/null \
  && ! find / -xdev \( -path '*/site-packages/pip' -o -name 'pip-*.dist-info' \) -print | grep .
 USER 1000:1000

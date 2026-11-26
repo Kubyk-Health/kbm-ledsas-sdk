@@ -30,7 +30,9 @@ hello_world_service/
 cd deploy/local && docker compose up -d --wait && cd ../..
 
 # 2. A venv with the SDK (inside a clone you can use .venv/bin/pip install -e ../.. instead):
-python3.11 -m venv .venv     # any Python 3.11+
+PY=python3                   # a Python 3.11 or newer: python3, python3.12, python3.13, ...
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 11) and "error: needs Python 3.11 or newer")'
+"$PY" -m venv .venv
 .venv/bin/pip install kbm-ledsas-sdk==0.3.7
 
 # 3. The local settings.
@@ -68,10 +70,11 @@ docker build -t hello-world-service:dev .
 ```
 
 Inside a container, `127.0.0.1` is the container itself. To run the image against the local
-stack of "Run it locally", join the stack's network and use its service names:
+stack of "Run it locally", join the stack's network (`HELLO_WORLD_NETWORK`, `hello-world-net`
+unless you set it for `docker compose up`) and use its service names:
 
 ```bash
-docker run --rm --network hello-world-net --env-file .env \
+docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .env \
   -e KBM_LEDSAS_RABBITMQ_URL="amqp://guest:guest@rabbitmq:5672/" \
   -e KBM_LEDSAS_BLOB_CONN_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;" \
   -e KBM_LEDSAS_ALLOW_INSECURE_AMQP=1 \

@@ -16,17 +16,36 @@ Send a test command with ``scripts/send_hello.py``.
 
 import logging
 import os
+import time
 
 import kbm_ledsas_sdk
 from kbm_ledsas_sdk import ServiceApp
 
+
 # Our own log records (logger __main__) in the format KBM_LEDSAS_LOG_FORMAT
 # names, as the SDK writes its own once app.run() starts: JSON (the default,
-# extra= fields included) or text. The azure line quiets the Azure SDK's
-# chatty INFO-level HTTP logger.
+# every extra= field included) or text: UTC time with a Z, as in the SDK's
+# records, the level, the logger, the message, then [corr=<correlation_id>]
+# when the record carries one (other extra= fields are written in JSON only).
+# The azure line quiets the Azure SDK's chatty INFO-level HTTP logger.
+class _TextFormatter(logging.Formatter):
+    converter = time.gmtime  # UTC, as the SDK's records
+
+    def __init__(self) -> None:
+        super().__init__(
+            "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
+        )
+
+    def formatMessage(self, record: logging.LogRecord) -> str:
+        line = super().formatMessage(record)
+        correlation_id = getattr(record, "correlation_id", None)
+        return line if correlation_id is None else f"{line} [corr={correlation_id}]"
+
+
 _handler = logging.StreamHandler()
 if os.environ.get("KBM_LEDSAS_LOG_FORMAT", "").strip().strip("\"'").lower() == "text":
-    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    _handler.setFormatter(_TextFormatter())
 else:
     _handler.setFormatter(kbm_ledsas_sdk.json_log_formatter())
 logging.basicConfig(level=logging.INFO, handlers=[_handler])

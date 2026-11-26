@@ -37,8 +37,14 @@ Environment (read from process env; see ../.env.example):
     KBM_LEDSAS_SERVICE_NAME   (default hello-world)
     KBM_LEDSAS_TENANT         (default unset — no tenant)
     KBM_LEDSAS_RABBITMQ_URL   (default amqp://guest:guest@127.0.0.1:5672/; the
-                              broker used is printed at the start, password
-                              masked)
+                              broker used is printed at the start, user name
+                              and password masked)
+
+Write the user name and password percent-encoded where a character has a
+meaning in a URL (``@`` as ``%40``, ``/`` as ``%2F``, ``#`` as ``%23``,
+``?`` as ``%3F``, ``%`` as ``%25``): a URL that cannot be read safely is
+refused before connecting, and no message ever quotes the user name or
+password.
 
 Every failure prints one ``error:`` line: an invalid broker URL, a broker
 that cannot be reached or does not answer, refused credentials, a service
@@ -206,18 +212,62 @@ def build_command_message(
     }
 
 
+# How to write a user name or password that holds a character with a meaning
+# in a URL. Part of every refusal of such a URL.
+PERCENT_ENCODE_HINT = (
+    "percent-encode the user name and password in it ('@' -> %40, '/' -> %2F, "
+    "'#' -> %23, '?' -> %3F, '%' -> %25, '\\' -> %5C), for example with "
+    "urllib.parse.quote(password, safe='')"
+)
+
+
+def _split_url(url: str) -> tuple[str, str, str]:
+    """``(scheme, credentials, rest)``: the credentials are everything between
+    ``://`` and the LAST ``@`` of the whole URL (``""`` without an ``@``),
+    the rest is what follows that ``@`` (host, port, virtual host, query).
+    Read as text, so it never fails and never depends on a URL parser."""
+    scheme, _, after = url.partition("://")
+    credentials, at, rest = after.rpartition("@")
+    return scheme, (credentials + at), rest
+
+
 def broker_url_problem(url: str) -> str | None:
     """Why ``url`` cannot name a broker (``None`` when it can): the scheme must
-    be ``amqp://`` or ``amqps://``, a host must follow it, and a port is 1 to
-    65535. Checked before connecting; the text never repeats the URL."""
+    be ``amqp://`` or ``amqps://``, a host must follow it, a port is 1 to
+    65535, and the user name and password must be percent-encoded where a
+    character has a meaning in a URL. Checked before connecting. Every text
+    is fixed: none repeats the URL or a URL parser's own error text (which
+    can quote part of the password)."""
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("amqp", "amqps"):
+        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://"
+    # The host part ends at the first "/", "?" or "#". An "@" after it means a
+    # password with one of these characters written unencoded: part of the
+    # password would be read as the host (the URL is ambiguous).
+    cut = re.search(r"[/?#]", rest)
+    authority, tail = (rest[: cut.start()], rest[cut.start() :]) if cut else (rest, "")
+    if "@" in tail:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL cannot be read safely: it holds an '@' after a "
+            "'/', '?' or '#', as a password with one of these characters written "
+            "unencoded does; " + PERCENT_ENCODE_HINT
+        )
+    userinfo, _, hostport = authority.rpartition("@")
+    if "@" in userinfo or "\\" in authority:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL cannot be read safely: its user name, password "
+            "or host holds an unencoded '@' or '\\'; " + PERCENT_ENCODE_HINT
+        )
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(f"{scheme.lower()}://{hostport}")
         host = parts.hostname
         port = parts.port  # raises ValueError for a port that is not a number
-    except ValueError as e:
-        return f"KBM_LEDSAS_RABBITMQ_URL is not a valid URL ({e})"
-    if parts.scheme not in ("amqp", "amqps"):
-        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://"
+    except ValueError:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL has a host or port that cannot be read "
+            "(amqp://user:password@host:5672/; a port is 1 to 65535, an IPv6 "
+            "address goes in [ ])"
+        )
     if not host:
         return "KBM_LEDSAS_RABBITMQ_URL names no host (amqp://user:password@host:5672/)"
     if port is not None and not 1 <= port <= 65535:
@@ -226,18 +276,44 @@ def broker_url_problem(url: str) -> str | None:
 
 
 def mask_url(url: str) -> str:
-    """``url`` with its password (and anything after ``?``) replaced by ``***``."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
+    """``url`` as it may be printed: the credentials (everything between
+    ``://`` and the last ``@``) replaced by ``***:***``, and anything after a
+    ``?`` or ``#`` by ``***``. Read as text, as the SDK masks broker URLs, so
+    no URL parser decides where the password ends."""
+    scheme, credentials, rest = _split_url(url)
+    if not scheme or "://" not in url:
         return "***"
-    netloc = parts.netloc
-    if "@" in netloc:
-        userinfo, _, hostport = netloc.rpartition("@")
-        user = userinfo.split(":", 1)[0]
-        netloc = f"{user}:***@{hostport}" if ":" in userinfo else f"{user}@{hostport}"
-    query = "?***" if parts.query else ""
-    return f"{parts.scheme}://{netloc}{parts.path}{query}"
+    cut = re.search(r"[?#]", rest)
+    tail = "?***" if cut else ""
+    rest = rest[: cut.start()] if cut else rest
+    return f"{scheme}://{'***:***@' if credentials else ''}{rest}{tail}"
+
+
+def credential_pieces(url: str) -> list[str]:
+    """The credentials of ``url`` (see ``_split_url``), written and
+    percent-decoded, and each piece of them between ``:``, ``@``, ``/``,
+    ``?``, ``#``, ``\\`` and ``%`` of two characters or more: the texts a
+    message must never carry."""
+    from urllib.parse import unquote
+
+    credentials = _split_url(url)[1].removesuffix("@")
+    pieces: set[str] = set()
+    for text in (credentials, unquote(credentials)):
+        if len(text) >= 2:
+            pieces.add(text)
+        pieces.update(p for p in re.split(r"[:@/?#\\%]", text) if len(p) >= 2)
+    return sorted(pieces, key=len, reverse=True)
+
+
+def printable(value: Any) -> str:
+    """``value`` as one line of plain text: whitespace runs become one space
+    and every other control character (a terminal escape sequence, for
+    example) is shown escaped (``\\x1b``), so a reply cannot drive the
+    terminal."""
+    text = " ".join(str(value).split())
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
 
 
 class Env:
@@ -304,6 +380,13 @@ async def _publish_and_wait(
             f"the broker at {broker} closed the connection during the handshake "
             f"({type(e).__name__}): most often a virtual host that does not exist, "
             "or a user without access to it; check KBM_LEDSAS_RABBITMQ_URL"
+        ) from None
+    except Exception as e:
+        # Anything else the client library raises for the URL (its text may
+        # quote part of it): the class only.
+        raise SendError(
+            f"cannot connect to the broker at {broker} ({type(e).__name__}); "
+            "check KBM_LEDSAS_RABBITMQ_URL"
         ) from None
     if progress is not None:
         progress["connected"] = True
@@ -400,10 +483,14 @@ async def _publish_and_wait(
 
 
 def _error_line(error: BaseException, env: Env) -> str:
-    """One line for a failed run (the broker URL is never echoed)."""
+    """One line for a failed run. The broker URL is never echoed, and an
+    error text that quotes any piece of its user name or password is left
+    out (the class is still named)."""
     if isinstance(error, SendError):
         return f"error: {error}"
-    text = " ".join(str(error).split()).replace(env.rabbitmq_url, mask_url(env.rabbitmq_url))
+    text = printable(error)
+    if any(piece in text for piece in credential_pieces(env.rabbitmq_url)) or "://" in text:
+        text = "details left out: they may quote KBM_LEDSAS_RABBITMQ_URL"
     return f"error: publish/receive failed: {type(error).__name__}: {text or 'no details'}"
 
 
@@ -470,17 +557,18 @@ async def _run(args: argparse.Namespace) -> int:
         print(_error_line(e, env), file=sys.stderr)
         return 1
 
+    # The reply's texts are printed escaped (printable): a reply cannot send
+    # escape sequences to the terminal.
     payload = response.get("payload")
     error = reply_error(payload)
     if error is not None:
-        text = " ".join(str(error["message"]).split())
-        print(f"error: {error['code']}: {text}", file=sys.stderr)
+        print(f"error: {printable(error['code'])}: {printable(error['message'])}", file=sys.stderr)
         return 1
     if not isinstance(payload, dict) or not payload.get("greeting"):
-        print(f"error: the reply carries no greeting: {payload!r}", file=sys.stderr)
+        print(f"error: the reply carries no greeting: {printable(repr(payload))}", file=sys.stderr)
         return 1
     print("\n=== Response ===")
-    print(f"greeting: {payload['greeting']}")
+    print(f"greeting: {printable(payload['greeting'])}")
     return 0
 
 
