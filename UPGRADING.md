@@ -106,6 +106,12 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   ...`, naming no part of the URL. 0.3.6 accepted quotes and angle brackets (a square bracket stopped
   the start with the client library's own error). **Action:** `urllib.parse.quote(value, safe='')`
   encodes all of them.
+- **A host in square brackets must be an IPv6 address alone,** optionally followed by `:` and a port
+  (`[::1]:5672`): anything else after the `]` (for example `[::1]x` or `[::1]evil.com`) stops the
+  start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL has a host with square brackets that is
+  not an IPv6 address in brackets, ...`, naming no part of the URL. 0.3.6 also stopped there, with
+  the client library's own error. **Action:** write an IPv6 broker host as `[address]` or
+  `[address]:port`, with nothing after the `]` but the port.
 - **A backslash in the broker URL's user name, password or host:** if the installed AMQP client
   library refuses such a URL (the one this release resolves does), the start fails with the SDK's
   own `Configuration error: KBM_LEDSAS_RABBITMQ_URL contains an unencoded backslash ...`, which
