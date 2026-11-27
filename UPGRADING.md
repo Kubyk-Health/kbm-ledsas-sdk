@@ -99,6 +99,13 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   `urllib.parse.quote(value, safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:` in
   a user name as `%3A`), write an `@` in the virtual host or in a query value as `%40`, and do not set
   `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
+- **More characters must be percent-encoded in the user name and password:** an unencoded `"`
+  (`%22`), `'` (`%27`), `<` (`%3C`), `>` (`%3E`), `[` (`%5B`), `]` (`%5D`) or ASCII control character
+  (`%00`-`%1F`, `%7F`) stops the start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL holds an
+  unencoded quote, angle bracket, square bracket or control character in its user name or password.
+  ...`, naming no part of the URL. 0.3.6 accepted quotes and angle brackets (a square bracket stopped
+  the start with the client library's own error). **Action:** `urllib.parse.quote(value, safe='')`
+  encodes all of them.
 - **A backslash in the broker URL's user name, password or host:** if the installed AMQP client
   library refuses such a URL (the one this release resolves does), the start fails with the SDK's
   own `Configuration error: KBM_LEDSAS_RABBITMQ_URL contains an unencoded backslash ...`, which
@@ -107,7 +114,8 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   refuse it. **Action:** encode it as `%5C`.
 - **A configured secret shorter than six characters** (the broker password, or the `AccountKey` /
   `SharedAccessKey` value or SAS `sig` in `KBM_LEDSAS_BLOB_CONN_STRING`) gets one WARNING at start
-  that names the setting, never the value; RabbitMQ's default `guest` / `guest` is not reported.
+  that names the setting, never the value. Not reported: RabbitMQ's default `guest` / `guest`, and
+  any broker password for a broker on `localhost`, `127.0.0.1` or `::1`.
   **Action:** use a longer secret.
 - **The health address is checked before the service connects to the broker,** so a health port in
   use now stops the start before any command is received (it stopped it before too, but only
@@ -120,6 +128,10 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   still catches it), before anything is sent to or read from storage. An exception inside a valid
   callback is still logged and ignored.
 - **`BlobRef.from_uri()` and `BlobRef(uri=...)` refuse `bytes`.** **Action:** pass a `str`.
+- **The test double `MockBlobOperations` stores each upload under two keys** of `mock.blobs` (the
+  versioned URI the upload returns and the plain URI, which names the latest upload to that path),
+  and refuses a `progress_callback` that is not callable, as the real calls do. **Action:** a test
+  that counted uploads with `len(mock.blobs)` uses `mock.upload_count` instead.
 
 ### Type checking
 
