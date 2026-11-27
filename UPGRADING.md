@@ -8,7 +8,8 @@ What to check or change when you upgrade `kbm-ledsas-sdk`. Each change is descri
 A hardening release. No public method or parameter was removed or renamed, and the AMQP envelope
 (schema `1.0`) and the topology are unchanged, and no setting was added, removed or renamed. What
 changes is mostly in the logs: some records change level or text, and the SDK now logs one WARNING for a value a future release will
-refuse (this release still accepts it). Each change is listed below with what to do; the
+refuse (this release still accepts it). One broker URL shape is refused at start now (see
+"Configuration"). Each change is listed below with what to do; the
 [CHANGELOG](CHANGELOG.md) has the full list.
 
 ### Checklist
@@ -20,8 +21,9 @@ refuse (this release still accepts it). Each change is listed below with what to
 2. In a container, build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`. With a digest
    pin, change the digest as well as the tag (see "Containers").
 3. Check your log alerts and log searches against "Log records that change" below.
-4. Start the service against your configuration and read its first log lines for the new
-   WARNINGs (see "WARNINGs for values a future release refuses").
+4. Check that the user name and password in `KBM_LEDSAS_RABBITMQ_URL` are percent-encoded (see
+   "Configuration"), then start the service against your configuration and read its first log
+   lines for the new WARNINGs (see "WARNINGs for values a future release refuses").
 5. Run your tests against 0.3.7 before you roll it out.
 
 ### Log records that change
@@ -43,21 +45,28 @@ refuse (this release still accepts it). Each change is listed below with what to
   **Action:** match `Health server listening on` (or the address) instead of the end of the line.
 - **A broker restart or an abrupt loss logs the SDK's one WARNING and one INFO only.** During an
   outage of the service's own broker connection, the client library's WARNINGs about the close
-  and about each reconnect attempt (`Unexpected connection close from remote ...`, `Connection
-  attempt to "..." failed: ... Reconnecting after 5 seconds.`) are DEBUG records, which are not
+  and about each reconnect attempt (`Unexpected connection close from remote ...`, `Server
+  connection ... was stuck. No frames were received in N seconds.`, `Connection attempt to "..."
+  failed: ... Reconnecting after 5 seconds.`) are DEBUG records, which are not
   written. The library's ERRORs keep their level, and so do its records about any other
   connection. **Action:** alert on the SDK's `Lost the connection to the AMQP broker` WARNING; it
   is followed by the INFO `Reconnected to the AMQP broker; consuming commands again`.
-- **A refused handler registration is one log line, not a traceback.** A handler written with
-  `def`, or a command name or version that is not valid, and not caught, is reported as one
-  `Configuration error: ...` ERROR line in the SDK log format, and the exit code stays 1. The
-  registration still raises `TypeError` / `ValueError` when your module is imported.
+- **A refused registration is one log line, not a traceback.** A refused `@app.handler` (a handler
+  written with `def`, or a command name or version that is not valid), a refused
+  `@app.liveness_check` / `@app.readiness_check` (a name or timeout that is not valid, a duplicate
+  name, a check that takes arguments) or a refused `ServiceApp(service_name=...)`, not caught, is
+  reported as one `Configuration error: ...` ERROR line in the SDK log format, and the exit code
+  stays 1. The calls still raise `TypeError` / `ValueError` when your module is imported.
   `KBM_LEDSAS_DEBUG=1` keeps the traceback. **Action:** a check that looks for the traceback
   looks for the `Configuration error` line instead.
 - **The closing line of a forced stop counts the cancelled commands:** "All active tasks ended; N
   of them cancelled and given back without a reply" (field `cancelled_commands`) after a second
   signal, or when the broker cannot be reached at shutdown, instead of "All active tasks
   completed".
+- **The first shutdown line counts only the commands that are running:** `Waiting for N running
+  command(s) to complete...`, or `Waiting for N running command(s) to complete; M not started are
+  given back...` (fields `running_commands`, `unstarted_commands`), instead of `Waiting for N
+  active tasks to complete...`. **Action:** match `Waiting for` and read `running_commands`.
 
 ### WARNINGs for values a future release refuses
 
@@ -73,9 +82,6 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   release lets this setting only lower the 10 MiB limit of one command. Left unset, it is not
   warned on, and a future release lowers the largest accepted command to 10 MiB. **Action:** set
   it to `10485760` or less, or leave it unset, and send large data in a blob.
-- **A backslash in the broker URL's user name, password or host** stops the start: the client
-  library this release installs refuses such a URL now, not in a future release, and the SDK's
-  message names the fix (`%5C`). **Action:** percent-encode it before you upgrade.
 - **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
   leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
 - Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message
@@ -83,15 +89,37 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 
 ### Configuration
 
-- **A password with an unencoded `/` in `KBM_LEDSAS_RABBITMQ_URL`** is now masked whole in every
-  SDK log record and error message, and an `amqp://` URL to a remote broker that holds such a
-  password is refused at start without naming the host. **Action:** write the password
-  percent-encoded (`@` as `%40`, `/` as `%2F`, `#` as `%23`, `?` as `%3F`, for example with
-  `urllib.parse.quote(password, safe='')`), and do not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get
-  past a connection error.
+- **Percent-encode the broker credentials.** 0.3.7 refuses at start a `KBM_LEDSAS_RABBITMQ_URL`
+  that holds an `@` after the first `/`, `?` or `#`, or more than one `@` before the host
+  (`Configuration error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely: ...`), for every scheme and
+  host, also with `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1`; the message names no part of the URL. 0.3.6
+  accepted some of these URLs (`amqps://`, loopback hosts, the cleartext flag set). In every log
+  record and error message that quotes a broker URL, everything between `amqp://` / `amqps://` and
+  the last `@` is masked. **Action:** encode the user name and password with
+  `urllib.parse.quote(value, safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:` in
+  a user name as `%3A`), write an `@` in the virtual host or in a query value as `%40`, and do not set
+  `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
+- **A backslash in the broker URL's user name, password or host:** if the installed AMQP client
+  library refuses such a URL (the one this release resolves does), the start fails with the SDK's
+  own `Configuration error: KBM_LEDSAS_RABBITMQ_URL contains an unencoded backslash ...`, which
+  names `%5C`; the 0.3.6 start failed too, with the client library's error. If the installed client
+  library accepts it, the service starts and logs one WARNING per process; a future release will
+  refuse it. **Action:** encode it as `%5C`.
+- **A configured secret shorter than six characters** (the broker password, or the `AccountKey` /
+  `SharedAccessKey` value or SAS `sig` in `KBM_LEDSAS_BLOB_CONN_STRING`) gets one WARNING at start
+  that names the setting, never the value; RabbitMQ's default `guest` / `guest` is not reported.
+  **Action:** use a longer secret.
 - **The health address is checked before the service connects to the broker,** so a health port in
   use now stops the start before any command is received (it stopped it before too, but only
   after connecting).
+
+### Blob calls
+
+- **A blob `path` that is not a string and a `progress_callback` that is not callable** raise
+  `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`; an `except ValueError`
+  still catches it), before anything is sent to or read from storage. An exception inside a valid
+  callback is still logged and ignored.
+- **`BlobRef.from_uri()` and `BlobRef(uri=...)` refuse `bytes`.** **Action:** pass a `str`.
 
 ### Type checking
 

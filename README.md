@@ -172,6 +172,12 @@ logging.getLogger("aiormq").setLevel(logging.CRITICAL)  # errors are reported be
 logging.getLogger("aio_pika").setLevel(logging.CRITICAL)
 
 
+def printable(value: object) -> str:
+    """One line of plain text: control characters (a terminal escape sequence) shown escaped."""
+    text = " ".join(str(value).split())
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
+
+
 def broker_of(url: str) -> str:
     """The broker as host:port, for messages: never a piece of the user name or password."""
     credentials, _, host_port = url.partition("://")[2].rpartition("@")
@@ -278,8 +284,8 @@ async def main() -> None:
                 await rx.delete()
     error = reply["payload"].get("error")
     if isinstance(error, dict) and {"code", "message", "retryable"} <= error.keys():
-        sys.exit(f"error: {error['code']}: {' '.join(str(error['message']).split())}")
-    print(reply["payload"])  # {'result_uri': 'azblob://results/result-...json'}
+        sys.exit(f"error: {printable(error['code'])}: {printable(error['message'])}")
+    print(printable(reply["payload"]))  # {'result_uri': 'azblob://results/result-...json'}
 
 
 try:

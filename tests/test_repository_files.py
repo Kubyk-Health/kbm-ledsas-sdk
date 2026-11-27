@@ -1477,11 +1477,6 @@ def test_the_quickstart_images_are_the_compose_and_ci_images():
     assert readme_refs == compose_images, (readme_refs, compose_images)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="the integration-test workflow still runs rabbitmq:4.1-management-alpine "
-    "(another 4.1 digest); passes once it uses the documented tag and digest",
-)
 def test_the_ci_images_are_the_compose_images():
     compose = read("examples/hello_world_service/deploy/local/docker-compose.yml")
     compose_images = set(re.findall(r"^\s+image: (\S+)$", compose, re.M))
@@ -1587,17 +1582,37 @@ def test_readme_quickstart_text_formatter_writes_utc():
 
 
 def test_a_backslash_in_the_broker_url_is_not_said_to_be_refused_only_later():
-    for rel in ("UPGRADING.md", "CHANGELOG.md"):
-        text = read(rel)
-        if rel == "CHANGELOG.md":
-            text = text.split("\n## [0.3.7]", 1)[1].split("\n## [", 1)[0]
+    # 0.3.7: refused at start when the installed client library refuses such a URL (the one the
+    # release resolves does), else one WARNING per process; never "the URL still works".
+    upgrading = read("UPGRADING.md").split("\n## Upgrading to 0.3.7", 1)[1].split("\n## ", 1)[0]
+    future = upgrading.split("### WARNINGs for values a future release refuses", 1)[1].split(
+        "\n### ", 1
+    )[0]
+    assert "backslash" not in future  # not listed as a value that still works
+    changelog = read("CHANGELOG.md").split("\n## [0.3.7]", 1)[1].split("\n## [", 1)[0]
+    for rel, text in (("UPGRADING.md", upgrading), ("CHANGELOG.md", changelog)):
         bullets = [b for b in re.split(r"(?m)^- ", text) if "backslash in the broker URL" in b]
         assert bullets, rel
         for bullet in bullets:
             flat = " ".join(bullet.split())
-            assert "a future release will refuse it" not in flat, (rel, flat)
+            assert "the URL is still used" not in flat, (rel, flat)
             assert "gets one WARNING that names the fix" not in flat, (rel, flat)
-            assert "stops the start" in flat and "%5C" in flat, (rel, flat)
+            assert "library refuses such a URL" in flat and "%5C" in flat, (rel, flat)
+            assert "contains an unencoded backslash" in flat, (rel, flat)
+
+
+def test_readme_send_command_prints_reply_texts_escaped():
+    send = section(section(README, "Quickstart"), "Send it a command", level=3)
+    code = re.search(r"^```python\n(.*?)^```", send, re.M | re.S).group(1)
+    assert "sys.exit(f\"error: {printable(error['code'])}: {printable(error['message'])}\")" in code
+    assert 'print(printable(reply["payload"]))' in code
+    # no reply field reaches the terminal unescaped
+    for m in re.finditer(r"\{([^{}]*\b(?:error|reply|payload)(?:\.get\(|\[)[^{}]*)\}", code):
+        assert m.group(1).startswith("printable("), m.group(0)
+    start = code.index("def printable(")
+    scope: dict = {}
+    exec(code[start : code.index("\n\n\n", start)], scope)  # noqa: S102 - the README's own function
+    assert scope["printable"]("\x1b[2J\x1b]0;x\x07ok\x9b") == "\\x1b[2J\\x1b]0;x\\x07ok\\x9b"
 
 
 def test_the_release_notes_name_the_dev_extra_floors():

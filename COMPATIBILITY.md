@@ -27,6 +27,8 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 | `aiormq` | `>=6.8.0,<8.0` (used directly) |
 | `pamqp` | `>=3.3.0,<5.0` (used directly) |
 
+pamqp is capped below 5.0 in 0.3.7; aiormq 7.2.5 and later need pamqp 5 and are not yet supported.
+
 **The release SBOM.** Each GitHub Release carries a CycloneDX SBOM of the wheel's runtime
 dependency closure (`kbm_ledsas_sdk-<version>.cdx.json`), resolved with CPython 3.11 on Linux
 x86_64. The hashes of its platform-specific components (`aiohttp`, `cryptography`, `pydantic-core`

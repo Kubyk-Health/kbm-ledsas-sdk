@@ -488,8 +488,12 @@ def _error_line(error: BaseException, env: Env) -> str:
     out (the class is still named)."""
     if isinstance(error, SendError):
         return f"error: {error}"
-    text = printable(error)
-    if any(piece in text for piece in credential_pieces(env.rabbitmq_url)) or "://" in text:
+    raw = str(error)
+    text = printable(raw)
+    # Checked on the raw text and on the printed form (escaping can split a piece).
+    if "://" in raw or any(
+        piece in form for piece in credential_pieces(env.rabbitmq_url) for form in (raw, text)
+    ):
         text = "details left out: they may quote KBM_LEDSAS_RABBITMQ_URL"
     return f"error: publish/receive failed: {type(error).__name__}: {text or 'no details'}"
 
