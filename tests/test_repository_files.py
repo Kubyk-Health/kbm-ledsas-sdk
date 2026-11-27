@@ -228,9 +228,7 @@ def test_readme_points_upgraders_at_the_upgrade_guide_first():
 # 0.3.6"): these tests name that release, not the current one.
 def test_compatibility_exception_paragraph_lists_the_wire_changes():
     text = read("COMPATIBILITY.md")
-    match = re.search(
-        r"\*\*Exception in 0\.3\.6:\*\*(.*?)(?=^## )", text, re.M | re.S
-    )
+    match = re.search(r"\*\*Exception in 0\.3\.6:\*\*(.*?)(?=^## )", text, re.M | re.S)
     assert match, "no 'Exception in 0.3.6' paragraph"
     para = match.group(1)
     # COMPATIBILITY names the change classes and links the upgrade guide, which has the detail
@@ -485,7 +483,7 @@ def test_ci_blocks_on_the_typed_consumer_and_runs_the_example_tests():
 
 def test_dco_requires_the_authors_sign_off():
     dco = read(".github/workflows/dco.yml")
-    assert 'grep -Fqx "Signed-off-by: $author"' in dco
+    assert 'grep -Fqx "Signed-off-by: $author" <<<"$trailers"' in dco
     # Merge commits ("Update branch") carry no authored change: not checked.
     assert 'git rev-list --no-merges "$BASE".."$HEAD"' in dco
 
@@ -531,13 +529,68 @@ def test_release_and_ci_normalise_the_sdist_before_its_digest():
 def test_release_refuses_a_commit_without_its_authors_sign_off():
     check = [s for s in steps("release.yml") if "Check the tag" in s][0]
     assert "git show -s --format='%an <%ae>' \"$GITHUB_SHA\"" in check
-    assert 'grep -Fqx "Signed-off-by: $AUTHOR"' in check
+    assert 'grep -Fqx "Signed-off-by: $AUTHOR" <<<"$TRAILERS"' in check
+
+
+def _code_lines(workflow: str) -> list[str]:
+    """The workflow's lines without comment lines and trailing comments."""
+    out = []
+    for line in read(f".github/workflows/{workflow}").splitlines():
+        if not line.lstrip().startswith("#"):
+            out.append(re.sub(r"(?<=\s)#(?:\s.*)?$", "", line))
+    return out
+
+
+@pytest.mark.parametrize("workflow", ALL_WORKFLOWS)
+def test_no_pipe_into_a_quiet_grep_under_pipefail(workflow):
+    # grep -q exits at its first match; the command writing into the pipe can then die
+    # of SIGPIPE and, under pipefail, fail the step although the line was found.
+    if "pipefail" not in read(f".github/workflows/{workflow}"):
+        return
+    for line in _code_lines(workflow):
+        assert not re.search(r"\|\s*e?grep\b[^|]*?\s(?:-[A-Za-z]*q[A-Za-z]*|--quiet)\b", line), line
+
+
+UPGRADE_FLAG = re.compile(r"(?:^|\s)(?:-[A-Za-z]*U[A-Za-z]*|--upgrade)(?=\s|$)")
+PIP_REQUIREMENT = re.compile(r"(?:^|\s)[\"']?pip(?:\[[^\]]*\])?(?!\s*==)(?=[\"'<>~!=\s]|$)")
+
+
+def unpinned_pip_upgrades(text: str) -> list[str]:
+    found = []
+    for command in re.split(r"&&|\|\||;|\|", text):
+        install = re.search(r"\bpip(?:3(?:\.[0-9]+)?)?\s+install\b", command)
+        if not install or "--require-hashes" in command:
+            continue
+        args = command[install.end() :]
+        if UPGRADE_FLAG.search(args) and PIP_REQUIREMENT.search(args):
+            found.append(command.strip())
+    return found
+
+
+def test_unpinned_pip_upgrade_forms_are_found():
+    for bad in (
+        "python -m pip install --upgrade pip",
+        "pip install pip -U",
+        "pip3 install -qU pip",
+        "python -m pip install --upgrade --user 'pip>=24'",
+        'pip install -U "pip"',
+    ):
+        assert unpinned_pip_upgrades(bad), bad
+    for ok in (
+        "pip install -U pip==24.2",
+        "python -m pip install --require-hashes -U -r r.txt",
+        'pip install -e ".[dev]"',
+        "pip install --upgrade setuptools",
+        "pip list",
+    ):
+        assert not unpinned_pip_upgrades(ok), ok
 
 
 @pytest.mark.parametrize("workflow", ALL_WORKFLOWS)
 def test_no_unpinned_pip_upgrade(workflow):
-    for line in read(f".github/workflows/{workflow}").splitlines():
-        assert not re.search(r"install\s+(?:-U|--upgrade)\s+pip\b(?!=)", line), line
+    text = re.sub(r"\\\n\s*", " ", "\n".join(_code_lines(workflow)))
+    for line in text.splitlines():
+        assert not unpinned_pip_upgrades(line), line
 
 
 def test_contributing_commit_commands_need_the_main_of_this_repository():
@@ -566,6 +619,13 @@ def test_contributing_names_both_merge_methods():
     assert "squash-merged" in process and "merged with a merge commit" in process
     releases = " ".join(section(read("CONTRIBUTING.md"), "Releases (maintainers)").split())
     assert "never squash-merged" in releases
+    # The merge messages are written from the prepared text, never GitHub's default.
+    assert (
+        "writes the squash commit's message from the pull request's title and description"
+        in process
+    )
+    assert "never GitHub's default message" in process
+    assert "merge commit takes the message prepared with the release" in releases
 
 
 def test_contributing_says_the_integration_tests_drive_docker():
@@ -1091,7 +1151,9 @@ def test_the_0_3_7_upgrade_notes_are_in_the_upgrade_and_compatibility_guides():
         "AMQP authentication refused by the broker at ",
     ):
         assert text in direct, text
-    row = next(line for line in read("COMPATIBILITY.md").splitlines() if line.startswith("| **0.3.7**"))
+    row = next(
+        line for line in read("COMPATIBILITY.md").splitlines() if line.startswith("| **0.3.7**")
+    )
     assert "UPGRADING.md#upgrading-to-037-from-036" in row
     assert re.search(r"^## Upgrading to 0\.3\.7 \(from 0\.3\.6\)$", read("UPGRADING.md"), re.M)
 
@@ -1145,9 +1207,7 @@ def test_the_release_notes_name_the_numeric_example_user():
     upgrading = " ".join(section(read("UPGRADING.md"), "Upgrading to 0.3.6").split())
     assert "End your `Dockerfile` with the numeric `USER 1000:1000`" in upgrading
     assert "`runAsNonRoot: true` and no `runAsUser`" in upgrading
-    entry = " ".join(
-        read("CHANGELOG.md").split("## [0.3.6]", 1)[1].split("\n## [", 1)[0].split()
-    )
+    entry = " ".join(read("CHANGELOG.md").split("## [0.3.6]", 1)[1].split("\n## [", 1)[0].split())
     assert "ends with the numeric `USER 1000:1000`" in entry
     assert "`runAsNonRoot: true` and no `runAsUser` is admitted" in entry
 

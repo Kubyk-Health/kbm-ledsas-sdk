@@ -71,7 +71,7 @@ dev = [
     # `ruff check` / the blocking mypy checks on an unrelated PR. Bump
     # deliberately.
     "ruff>=0.5,<0.18",
-    # Security floor: black 26.10.1 fixes CVE-2026-114134.
+    # Security floor: black 26.10.1 fixes CVE-2026-114134 (GHSA-cg8m-r9f2-5wm2).
     "black>=26.10.1,<27",
     "mypy>=1.10,<3",
     "build>=1.2.1",

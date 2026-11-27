@@ -186,9 +186,10 @@ git rebase --signoff HEAD~N              # last N commits
    the example service tests and the reproducible build (each one blocks the merge).
 4. Open a PR against `main` and fill in the template. A maintainer ([CODEOWNERS](CODEOWNERS))
    reviews, usually within a few business days. A contribution is squash-merged: the
-   maintainer edits the squash commit's message to a description of the change and keeps the
-   `Signed-off-by:` lines of the commits it replaces. A release pull request is merged with a
-   merge commit instead (see "Releases (maintainers)").
+   maintainer writes the squash commit's message from the pull request's title and description
+   (a description of the change), never GitHub's default message (the list of the branch's
+   commit subjects), and keeps the `Signed-off-by:` lines of the commits it replaces. A release
+   pull request is merged with a merge commit instead (see "Releases (maintainers)").
 
 ## Releases (maintainers)
 
@@ -202,9 +203,10 @@ reviewers and a `v*` tag rule, and an environment `testpypi` limited to `main`.
 
 A release pull request is never squash-merged: it is merged with a merge commit, so the
 release commit, signed off by its author, stays on `main` unchanged and is the commit the tag
-names. The `Release` workflow refuses a tagged commit without a `Signed-off-by:` trailer for its
-author. One commit of the 0.3.3 history, `ed68e5a` (a squash merge), has none; it is on `main`
-and stays there.
+names. The merge commit takes the message prepared with the release, pasted unchanged in place
+of GitHub's default; a message typed at merge time is never used. The `Release` workflow
+refuses a tagged commit without a `Signed-off-by:` trailer for its author. One commit of the
+0.3.3 history, `ed68e5a` (a squash merge), has none; it is on `main` and stays there.
 
 Before tagging:
 

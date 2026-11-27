@@ -192,9 +192,22 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
         # first container, publishing a port the daemon picks (a socket held by this
         # process is not seen by a daemon in a virtual machine or on another host).
         held = subprocess.run(
-            ["docker", "run", "-d", "--name", holder, "-p", "127.0.0.1::5672",
-             "--entrypoint", "sleep", image, "300"],
-            capture_output=True, text=True, timeout=600,
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                holder,
+                "-p",
+                "127.0.0.1::5672",
+                "--entrypoint",
+                "sleep",
+                image,
+                "300",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=600,
         )
         assert held.returncode == 0, held
         published = subprocess.run(
