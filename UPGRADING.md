@@ -124,9 +124,11 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   an IPv6 address in brackets, or a control character that counts as whitespace (`Configuration
   error: KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote, angle bracket, square bracket or control
   character in its user name or password. Percent-encode it ...`; 0.3.6 said the port was not a
-  number, or that the URL contains whitespace). In every log record and error message that
-  quotes a broker URL, everything between `amqp://` / `amqps://` and the last `@` is masked.
-  **Action:** encode the user name and password with `urllib.parse.quote(value, safe='')`.
+  number, or that the URL contains whitespace). A password with an unencoded `/` in an `amqp://`
+  URL stops the start on any host, as in 0.3.6: the client library reads the host and
+  port from the text before that `/`. In every log record and error message that quotes a broker
+  URL, everything between `amqp://` / `amqps://` and the last `@` is masked. **Action:** encode the
+  user name and password with `urllib.parse.quote(value, safe='')` (`/` as `%2F`).
 - **A host in square brackets must be an IPv6 address alone,** optionally followed by `:` and a port
   (`[::1]:5672`): anything else after the `]` (for example `[::1]x` or `[::1]evil.com`) stops the
   start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL has a host with square brackets that is

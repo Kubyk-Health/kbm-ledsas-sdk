@@ -205,8 +205,8 @@ A release pull request is never squash-merged: it is merged with a merge commit,
 release commit, signed off by its author, stays on `main` unchanged and is the commit the tag
 names. The merge commit takes the message prepared with the release, pasted unchanged in place
 of GitHub's default; a message typed at merge time is never used. The `Release` workflow
-refuses a tagged commit without a `Signed-off-by:` trailer for its author. One commit of the
-0.3.3 history, `ed68e5a` (a squash merge), has none; it is on `main` and stays there.
+refuses a tagged commit without a `Signed-off-by:` trailer for its author. One older commit on
+`main`, `ed68e5a` (a squash merge), has none; it stays there.
 
 Before tagging:
 
