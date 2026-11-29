@@ -8,8 +8,7 @@ What to check or change when you upgrade `kbm-ledsas-sdk`. Each change is descri
 A hardening release. No public method or parameter was removed or renamed, and the AMQP envelope
 (schema `1.0`) and the topology are unchanged, and no setting was added, removed or renamed. What
 changes is mostly in the logs: some records change level or text, and the SDK now logs one WARNING for a value a future release will
-refuse (this release still accepts it). One broker URL shape is refused at start now (see
-"Configuration"). Each change is listed below with what to do; the
+refuse (this release still accepts it). Each change is listed below with what to do; the
 [CHANGELOG](CHANGELOG.md) has the full list.
 
 ### Checklist
@@ -84,28 +83,45 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   it to `10485760` or less, or leave it unset, and send large data in a blob.
 - **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
   leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
+- **A broker URL with an `@` after the first `/`, `?` or `#`** that follows `amqp://` /
+  `amqps://` (what a user name or password with an unencoded `@`, `/`, `?` or `#` looks like, and
+  what an unencoded `@` in the virtual host or in a query value looks like) gets one WARNING per
+  process at start (`KBM_LEDSAS_RABBITMQ_URL holds an '@' after a '/', '?' or '#'. ...`), which
+  names no part of the URL. It is used as in 0.3.6: the AMQP client library reads it as before,
+  and no log record or error message names a host that may be part of the password. Every
+  decision the SDK takes about the broker's host uses the host the client library connects to: an
+  `amqp://` URL of this shape to a host that is not on this machine is refused at start, as in
+  0.3.6, now without naming the host. **Action:** encode the user name and password with
+  `urllib.parse.quote(value, safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:`
+  in a user name as `%3A`), write an `@` in the virtual host or in a query value as `%40`, and do
+  not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
+- **An unencoded quote, angle bracket, square bracket or control character in the broker user name
+  or password** (`"` as `%22`, `'` as `%27`, `<` as `%3C`, `>` as `%3E`, `[` as `%5B`, `]` as `%5D`,
+  an ASCII control character as `%00`-`%1F` or `%7F`) gets one WARNING per process at start
+  (`KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote, angle bracket, square bracket or control
+  character in its user name or password. The URL is used ...`), which names no part of the URL.
+  **Action:** `urllib.parse.quote(value, safe='')` encodes all of them.
+- **A `progress_callback` that is neither `None` nor callable** (`upload_stream`,
+  `download_stream`, and the test double `MockBlobOperations`) is ignored, with one WARNING per
+  process and call before anything is sent to or read from storage; a future release refuses it
+  with a `TypeError`. **Action:** pass a callable or `None`.
+- **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
+  decoded as before, with one WARNING per process. **Action:** pass a `str`.
 - Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message
   property differs from `envelope.reply_to`. The reply goes to `envelope.reply_to`, as before.
 
 ### Configuration
 
-- **Percent-encode the broker credentials.** 0.3.7 refuses at start a `KBM_LEDSAS_RABBITMQ_URL`
-  that holds an `@` after the first `/`, `?` or `#`, or more than one `@` before the host
-  (`Configuration error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely: ...`), for every scheme and
-  host, also with `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1`; the message names no part of the URL. 0.3.6
-  accepted some of these URLs (`amqps://`, loopback hosts, the cleartext flag set). In every log
-  record and error message that quotes a broker URL, everything between `amqp://` / `amqps://` and
-  the last `@` is masked. **Action:** encode the user name and password with
-  `urllib.parse.quote(value, safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:` in
-  a user name as `%3A`), write an `@` in the virtual host or in a query value as `%40`, and do not set
-  `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
-- **More characters must be percent-encoded in the user name and password:** an unencoded `"`
-  (`%22`), `'` (`%27`), `<` (`%3C`), `>` (`%3E`), `[` (`%5B`), `]` (`%5D`) or ASCII control character
-  (`%00`-`%1F`, `%7F`) stops the start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL holds an
-  unencoded quote, angle bracket, square bracket or control character in its user name or password.
-  ...`, naming no part of the URL. 0.3.6 accepted quotes and angle brackets (a square bracket stopped
-  the start with the client library's own error). **Action:** `urllib.parse.quote(value, safe='')`
-  encodes all of them.
+- **Broker URLs 0.3.6 refused stay refused,** now with texts that name no part of the URL: a user
+  info, before the first `/`, holding an unencoded `@`, `#` or `?` (more than one `@` before the
+  host, for example), or a port that cannot be read (`Configuration error: KBM_LEDSAS_RABBITMQ_URL
+  cannot be read safely: ...`); a square bracket in the user name or password when the host is not
+  an IPv6 address in brackets, or a control character that counts as whitespace (`Configuration
+  error: KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote, angle bracket, square bracket or control
+  character in its user name or password. Percent-encode it ...`; 0.3.6 stopped with the client
+  library's own error or with "contains whitespace"). In every log record and error message that
+  quotes a broker URL, everything between `amqp://` / `amqps://` and the last `@` is masked.
+  **Action:** encode the user name and password with `urllib.parse.quote(value, safe='')`.
 - **A host in square brackets must be an IPv6 address alone,** optionally followed by `:` and a port
   (`[::1]:5672`): anything else after the `]` (for example `[::1]x` or `[::1]evil.com`) stops the
   start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL has a host with square brackets that is
@@ -129,15 +145,13 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 
 ### Blob calls
 
-- **A blob `path` that is not a string and a `progress_callback` that is not callable** raise
-  `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`; an `except ValueError`
-  still catches it), before anything is sent to or read from storage. An exception inside a valid
-  callback is still logged and ignored.
-- **`BlobRef.from_uri()` and `BlobRef(uri=...)` refuse `bytes`.** **Action:** pass a `str`.
-- **The test double `MockBlobOperations` stores each upload under two keys** of `mock.blobs` (the
-  versioned URI the upload returns and the plain URI, which names the latest upload to that path),
-  and refuses a `progress_callback` that is not callable, as the real calls do. **Action:** a test
-  that counted uploads with `len(mock.blobs)` uses `mock.upload_count` instead.
+- **A blob `path` that is not a string** raises `errors.ArgumentTypeError` (a `TypeError` that is
+  also a `ValueError`; an `except ValueError` still catches it), before anything is sent to
+  storage. An exception inside a valid `progress_callback` is still logged and ignored (a
+  `progress_callback` that is not callable: see "WARNINGs for values a future release refuses").
+- **The test double `MockBlobOperations`** downloads an upload by its plain
+  `azblob://<container>/<path>` URI too (the latest upload to that path); each upload is still
+  stored under one key of `mock.blobs`, its versioned URI, so `len(mock.blobs)` counts as before.
 
 ### Type checking
 
