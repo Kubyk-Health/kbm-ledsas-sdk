@@ -14,7 +14,9 @@ refuse (this release still accepts it). Each change is listed below with what to
 ### Checklist
 
 1. Upgrade with `pip install -U --upgrade-strategy eager kbm-ledsas-sdk==0.3.7`, and raise any pin
-   of `pydantic` below 2.8.2 (the new minimum; it was 2.8.0). The security floors are those of
+   of `pydantic` below 2.8.2 (the new minimum; it was 2.8.0: pydantic 2.8.0 and 2.8.1 need
+   pydantic-core 2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon). The
+   security floors are those of
    0.3.6: raise any pin of `cryptography` below 50.0.0, `aiohttp` below 3.14.4 or
    `azure-core` below 1.38.0.
 2. In a container, build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`. With a digest
@@ -87,8 +89,11 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   `amqps://` (what a user name or password with an unencoded `@`, `/`, `?` or `#` looks like, and
   what an unencoded `@` in the virtual host or in a query value looks like) gets one WARNING per
   process at start (`KBM_LEDSAS_RABBITMQ_URL holds an '@' after a '/', '?' or '#'. ...`), which
-  names no part of the URL. It is used as in 0.3.6: the AMQP client library reads it as before,
-  and no log record or error message names a host that may be part of the password. Every
+  names no part of the URL. It is used as in 0.3.6: the AMQP client library reads it as before.
+  No log record or error message names a host that may be part of the password, and each part of
+  the password between its `@`, `/`, `?` and `#` that is two characters or longer is masked where
+  an SDK text quotes it (a two-character part only where no letter or digit is next to it), as is
+  the whole password when it is six characters or longer. Every
   decision the SDK takes about the broker's host uses the host the client library connects to: an
   `amqp://` URL of this shape to a host that is not on this machine is refused at start, as in
   0.3.6, now without naming the host. **Action:** encode the user name and password with
@@ -118,20 +123,23 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   cannot be read safely: ...`); a square bracket in the user name or password when the host is not
   an IPv6 address in brackets, or a control character that counts as whitespace (`Configuration
   error: KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote, angle bracket, square bracket or control
-  character in its user name or password. Percent-encode it ...`; 0.3.6 stopped with the client
-  library's own error or with "contains whitespace"). In every log record and error message that
+  character in its user name or password. Percent-encode it ...`; 0.3.6 said the port was not a
+  number, or that the URL contains whitespace). In every log record and error message that
   quotes a broker URL, everything between `amqp://` / `amqps://` and the last `@` is masked.
   **Action:** encode the user name and password with `urllib.parse.quote(value, safe='')`.
 - **A host in square brackets must be an IPv6 address alone,** optionally followed by `:` and a port
   (`[::1]:5672`): anything else after the `]` (for example `[::1]x` or `[::1]evil.com`) stops the
   start with `Configuration error: KBM_LEDSAS_RABBITMQ_URL has a host with square brackets that is
-  not an IPv6 address in brackets, ...`, naming no part of the URL. 0.3.6 also stopped there, with
-  the client library's own error. **Action:** write an IPv6 broker host as `[address]` or
+  not an IPv6 address in brackets, ...`, naming no part of the URL. 0.3.6 also stopped there (with
+  its port message, or, on a Python that reads such a host, with the client library's error when
+  connecting). **Action:** write an IPv6 broker host as `[address]` or
   `[address]:port`, with nothing after the `]` but the port.
 - **A backslash in the broker URL's user name, password or host:** if the installed AMQP client
-  library refuses such a URL (the one this release resolves does), the start fails with the SDK's
-  own `Configuration error: KBM_LEDSAS_RABBITMQ_URL contains an unencoded backslash ...`, which
-  names `%5C`; the 0.3.6 start failed too, with the client library's error. If the installed client
+  library refuses such a URL (the one this release resolves does), the start fails when the
+  service connects, before any connection attempt, with the SDK's own `Configuration error:
+  KBM_LEDSAS_RABBITMQ_URL contains an unencoded backslash ...`, which names `%5C`. The settings
+  accept such a URL, as 0.3.6's did, and the 0.3.6 start failed at the same point, with the client
+  library's error. If the installed client
   library accepts it, the service starts and logs one WARNING per process; a future release will
   refuse it. **Action:** encode it as `%5C`.
 - **A configured secret shorter than six characters** (the broker password, or the `AccountKey` /
@@ -152,6 +160,8 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 - **The test double `MockBlobOperations`** downloads an upload by its plain
   `azblob://<container>/<path>` URI too (the latest upload to that path); each upload is still
   stored under one key of `mock.blobs`, its versioned URI, so `len(mock.blobs)` counts as before.
+  An upload with `overwrite=False` is refused only when a blob with that exact path is stored
+  (0.3.6 also refused `a` once `ab` was stored).
 
 ### Type checking
 
