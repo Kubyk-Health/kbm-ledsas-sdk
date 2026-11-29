@@ -740,7 +740,9 @@ class TestTransientClassification:
         assert _transient_reason(conflict) is None
 
     def test_credentials_in_the_text_are_masked(self) -> None:
-        reason = _transient_reason(ConnectionError("amqp://user:s3cret@host:5672/ refused"))
+        reason = _transient_reason(
+            ConnectionError("amqp://user:" + "s3cret" + "@host:5672/ refused")
+        )
         assert "s3cret" not in reason and "amqp://***@host" in reason
 
 

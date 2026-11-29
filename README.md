@@ -3,7 +3,7 @@
 [![CI](https://github.com/Kubyk-Health/kbm-ledsas-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/Kubyk-Health/kbm-ledsas-sdk/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/kbm-ledsas-sdk.svg)](https://pypi.org/project/kbm-ledsas-sdk/)
 [![Python versions](https://img.shields.io/pypi/pyversions/kbm-ledsas-sdk.svg)](https://pypi.org/project/kbm-ledsas-sdk/)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/LICENSE)
 
 A Python SDK for building **LEDSAS** (Local External Data Sources Action Service)
 data-processing services. You write async handlers; the SDK consumes command messages from
@@ -102,7 +102,7 @@ can publish a command chooses the blob URIs in it. To hold every handler to a fi
 containers, also set `KBM_LEDSAS_ALLOWED_CONTAINERS` (for example `test-container,results`). It
 limits what the service's storage credential is used for; it does not authenticate callers. See
 "Security model" in the
-[API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md#security-model).
+[API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md#security-model).
 
 Run it against a local RabbitMQ and Azurite (the Azure Blob Storage emulator), from the directory
 where you saved `my_service.py`:
@@ -301,7 +301,7 @@ except (KeyboardInterrupt, asyncio.CancelledError):
 ## Local development
 
 The example service in
-[`examples/hello_world_service/`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.6/examples/hello_world_service) has a handler, a
+[`examples/hello_world_service/`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.7/examples/hello_world_service) has a handler, a
 sender, tests, a `Dockerfile` and a local stack. From a clone of this repository:
 
 ```bash
@@ -338,7 +338,7 @@ changing the digest as well as the tag (Docker uses the digest and ignores the t
 image and its SDK stay). The minimal shape of an image for the quickstart's `my_service.py`, next
 to a `requirements.txt` with your service's own dependencies (empty for the quickstart). It is
 the shape of the example's
-[`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/examples/hello_world_service/Dockerfile),
+[`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/examples/hello_world_service/Dockerfile),
 which explains each step. The `LABEL` step clears the labels the image would inherit from the
 base image (they describe the base image): add your service's own there.
 
@@ -387,7 +387,7 @@ CMD ["python", "my_service.py"]
   as blob references) or `KBM_LEDSAS_PREFETCH`: the defaults allow about 4 GiB of parsed command
   bodies, and a start under a smaller limit logs a WARNING.
 
-[COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/COMPATIBILITY.md#container-base-image) lists the tags and digests. An image is
+[COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/COMPATIBILITY.md#container-base-image) lists the tags and digests. An image is
 published after its release is tagged, so its digest is recorded in COMPATIBILITY.md on the
 repository's default branch, and `docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>`
 shows the digest of any tag.
@@ -395,7 +395,7 @@ shows the digest of any tag.
 ## Configuration
 
 Environment variables; the
-[API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md#environment-variables) has the complete
+[API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md#environment-variables) has the complete
 list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 
 | Variable | Description | Default |
@@ -426,22 +426,22 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 
 ## Documentation
 
-- [Upgrade guide](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/UPGRADING.md): what to do when upgrading (start here)
-- [API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md), including the
-  [security model](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md#security-model)
-- [Changelog](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/CHANGELOG.md)
-- [Compatibility](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/COMPATIBILITY.md)
-- [Example service](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.6/examples/hello_world_service)
+- [Upgrade guide](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/UPGRADING.md): what to do when upgrading (start here)
+- [API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md), including the
+  [security model](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md#security-model)
+- [Changelog](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/CHANGELOG.md)
+- [Compatibility](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/COMPATIBILITY.md)
+- [Example service](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.7/examples/hello_world_service)
 
 These documents and the example service are in the GitHub repository, at this release's tag. The
 packages on PyPI do not include them: they carry the SDK's source, this page and the license files.
 
 ## Contributing, security and license
 
-See [CONTRIBUTING.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/CONTRIBUTING.md) (commits need a DCO sign-off) and the
-[Code of Conduct](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/CODE_OF_CONDUCT.md). Report vulnerabilities privately, never in a
-public issue: see [SECURITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/SECURITY.md).
+See [CONTRIBUTING.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/CONTRIBUTING.md) (commits need a DCO sign-off) and the
+[Code of Conduct](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/CODE_OF_CONDUCT.md). Report vulnerabilities privately, never in a
+public issue: see [SECURITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/SECURITY.md).
 
-Licensed under the [Apache License 2.0](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/LICENSE). Copyright © 2025-2026 KeborMed,
+Licensed under the [Apache License 2.0](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/LICENSE). Copyright © 2025-2026 KeborMed,
 which maintains the SDK under the [Kubyk-Health](https://github.com/Kubyk-Health) GitHub
-organization. Third-party licenses: [THIRD_PARTY_NOTICES.txt](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/THIRD_PARTY_NOTICES.txt).
+organization. Third-party licenses: [THIRD_PARTY_NOTICES.txt](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/THIRD_PARTY_NOTICES.txt).

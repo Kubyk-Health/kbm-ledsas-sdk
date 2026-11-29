@@ -56,8 +56,17 @@ from ..models.messages import Command, Response
 # _command_fields: the identity of a command on every per-command record
 # (correlation_id, message_id, command_name, trace_id, idempotency_key and
 # job_id); imported from here by the service layer too.
-from ..utils.logging import _command_fields, mask_configured_secrets, masked_logger, redact_secrets
+from ..utils.logging import (
+    _command_fields,
+    bind_command_fields,
+    mask_configured_secrets,
+    masked_logger,
+    redact_secrets,
+    reset_command_fields,
+)
 from .context import ExecutionContext
+from .limits import limit as size_limit
+from .limits import over_limit_text
 
 # Type alias for handler functions (also the bound of ServiceApp.handler's
 # type variable). A handler is called with (ctx, payload) and returns a
@@ -883,6 +892,10 @@ class HandlerRegistry:
         self._handlers: dict[tuple[str, str], HandlerFunc] = {}
         self._generic_errors = generic_errors
         self.max_reply_bytes = max_reply_bytes
+        # A successful reply above this size (bytes, serialized) is sent
+        # with one WARNING naming the documented reply limit; None: none.
+        # ServiceApp sets it from the transport.
+        self.reply_size_warn_bytes: int | None = None
 
     def register(self, command_name: str, version: str, handler: HandlerFunc) -> None:
         """
@@ -1127,6 +1140,30 @@ class HandlerRegistry:
             if outcome.failed and outcome.retryable:
                 ...  # retry later
         """
+        # Every SDK record written while the handler runs (a blob call's
+        # included) carries the command's identity.
+        token = bind_command_fields(_command_fields(command.envelope))
+        try:
+            return await self._execute_with_outcome(
+                ctx,
+                command,
+                timeout_seconds,
+                final_attempt=final_attempt,
+                attempt=attempt,
+            )
+        finally:
+            reset_command_fields(token)
+
+    async def _execute_with_outcome(
+        self,
+        ctx: ExecutionContext,
+        command: Command,
+        timeout_seconds: int = 0,
+        *,
+        final_attempt: bool | None = None,
+        attempt: int | None = None,
+    ) -> HandlerOutcome:
+        """The body of :meth:`execute_with_outcome`."""
         envelope = command.envelope
         payload = command.payload
 
@@ -1714,6 +1751,20 @@ class HandlerRegistry:
                         f"in blob storage and return its reference"
                     )
                     response = None
+                if (
+                    response is not None
+                    and self.reply_size_warn_bytes
+                    and size > self.reply_size_warn_bytes
+                ):
+                    logger.warning(
+                        "%s",
+                        over_limit_text(f"The reply of {envelope.name}", size, size_limit("reply")),
+                        extra={
+                            **_command_fields(envelope),
+                            "size_bytes": size,
+                            "limit_bytes": self.reply_size_warn_bytes,
+                        },
+                    )
         if response is not None:
             # The JSON form just checked becomes the payload (already
             # JSON-native, so serializing it again gives the same body).

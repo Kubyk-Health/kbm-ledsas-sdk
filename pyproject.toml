@@ -12,7 +12,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kbm-ledsas-sdk"
-version = "0.3.6"
+version = "0.3.7"
 description = "KeborMed LEDSAS SDK - Python client for building Local External Data Sources Action Service (LEDSAS) data-processing services"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -82,7 +82,7 @@ dev = [
 Homepage = "https://github.com/Kubyk-Health/kbm-ledsas-sdk"
 Repository = "https://github.com/Kubyk-Health/kbm-ledsas-sdk"
 Issues = "https://github.com/Kubyk-Health/kbm-ledsas-sdk/issues"
-Changelog = "https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/CHANGELOG.md"
+Changelog = "https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/CHANGELOG.md"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

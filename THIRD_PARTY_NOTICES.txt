@@ -1,4 +1,4 @@
-LEDSAS SDK v0.3.6 - THIRD-PARTY SOFTWARE NOTICES
+LEDSAS SDK v0.3.7 - THIRD-PARTY SOFTWARE NOTICES
 
 The LEDSAS SDK itself is licensed under the Apache License, Version 2.0
 (see LICENSE at the root of this repository). The notices below are for the

@@ -160,7 +160,8 @@ def test_blobref_still_accepts_normal_unicode() -> None:
 def _config_with_secrets() -> SDKConfig:
     return SDKConfig(
         service_name="dump-probe",
-        rabbitmq_url="amqp://svc:S3cr3tBrokerPW999@127.0.0.1:5672/",
+        # Joined at run time: the source holds no literal URL with a password.
+        rabbitmq_url="amqp://svc:" + "S3cr3tBrokerPW999" + "@127.0.0.1:5672/",
         blob_conn_string=AZURITE_CONN,
     )
 

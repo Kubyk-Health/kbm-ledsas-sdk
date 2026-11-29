@@ -56,7 +56,7 @@ def isolated_env(monkeypatch) -> Iterator[None]:
 
 
 # ---------------------------------------------------------------------------
-# H1a: envelope.reply_to length boundary matches AMQP's 127-byte cap.
+# envelope.reply_to length boundary matches AMQP's 127-byte cap.
 # ---------------------------------------------------------------------------
 
 
@@ -85,7 +85,7 @@ class TestReplyToLengthBoundary:
 
 
 # ---------------------------------------------------------------------------
-# H1b: SDKConfig refuses tenant + service_name combos that overflow the
+# SDKConfig refuses tenant + service_name combos that overflow the
 # AMQP 127-byte cap on the resulting dlq.queue.{tenant}.{service}.v1 name.
 # ---------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ class TestTopologyNameBudget:
 
 
 # ---------------------------------------------------------------------------
-# M3: cleartext-AMQP refusal fires at config-load (was: deferred to
+# cleartext-AMQP refusal fires at config-load (was: deferred to
 # DirectTransport.start, after ~7 INFO lines of half-built state).
 # ---------------------------------------------------------------------------
 
@@ -177,7 +177,7 @@ class TestCleartextAmqpAtConfigLoad:
 
     @pytest.mark.parametrize("truthy", ["1", "true", "TRUE", "yes", "YES", "on", "t", "y"])
     def test_allow_insecure_amqp_accepts_truthy_strings(self, isolated_env, monkeypatch, truthy):
-        """L2: ALLOW_INSECURE_AMQP now accepts any truthy form, not only '1'."""
+        """ALLOW_INSECURE_AMQP now accepts any truthy form, not only '1'."""
         monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@10.0.0.1:5672/")
         monkeypatch.setenv("KBM_LEDSAS_BLOB_CONN_STRING", "x")
         monkeypatch.setenv("KBM_LEDSAS_ALLOW_INSECURE_AMQP", truthy)
@@ -196,7 +196,7 @@ class TestCleartextAmqpAtConfigLoad:
 
 
 # ---------------------------------------------------------------------------
-# L2: unified boolean env-var parsing.
+# Unified boolean env-var parsing.
 # ---------------------------------------------------------------------------
 
 
@@ -309,7 +309,7 @@ class TestHealthServerHardening:
 
     @pytest.mark.asyncio
     async def test_server_header_stripped_on_200(self, started_health_server):
-        """M1: success responses must not advertise Python/aiohttp version."""
+        """Success responses must not advertise Python/aiohttp version."""
         import aiohttp
 
         _, url = started_health_server
@@ -321,20 +321,20 @@ class TestHealthServerHardening:
 
     @pytest.mark.asyncio
     async def test_404_is_json(self, started_health_server):
-        """L3: unknown route responds with JSON, not plaintext."""
+        """Unknown route responds with JSON, not plaintext."""
         import aiohttp
 
         _, url = started_health_server
         async with aiohttp.ClientSession() as s, s.get(f"{url}/admin") as r:
             assert r.status == 404
-            assert "Server" not in r.headers  # M1 covers error paths too
+            assert "Server" not in r.headers  # error responses too
             body = await r.json()
             assert body["status"] == "error"
             assert body["code"] == 404
 
     @pytest.mark.asyncio
     async def test_405_is_json(self, started_health_server):
-        """L3: disallowed method responds with JSON listing allowed verbs."""
+        """Disallowed method responds with JSON listing allowed verbs."""
         import aiohttp
 
         _, url = started_health_server

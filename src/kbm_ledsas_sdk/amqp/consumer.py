@@ -22,12 +22,41 @@ from pydantic import ValidationError
 
 from kbm_ledsas_sdk.models.envelope import Envelope
 from kbm_ledsas_sdk.models.messages import Command
+from kbm_ledsas_sdk.runtime.limits import MESSAGE_MAX_BYTES, over_limit_text
+from kbm_ledsas_sdk.runtime.limits import limit as size_limit
 from kbm_ledsas_sdk.transport.base import DeliveryLost
 from kbm_ledsas_sdk.utils.amqp_text import shown as shown_text
 from kbm_ledsas_sdk.utils.amqp_text import undecodable_properties
 from kbm_ledsas_sdk.utils.logging import _command_fields, masked_logger
 
 logger = masked_logger(__name__)
+
+# The AMQP ``reply_to`` message property is not where a reply goes: only
+# the envelope's ``reply_to`` is. One WARNING per process for a command that
+# sets the property to something else.
+_amqp_reply_to_warned = False
+
+
+def _warn_amqp_reply_to_once(message: Any, command: Any) -> None:
+    """One WARNING per process when a command's AMQP ``reply_to``
+    property is set and differs from its envelope's ``reply_to`` (the
+    property is ignored; a sender that relies on it gets no reply there).
+    Neither value is logged."""
+    global _amqp_reply_to_warned
+    if _amqp_reply_to_warned:
+        return
+    prop = getattr(message, "reply_to", None)
+    if not isinstance(prop, str) or not prop or prop == command.envelope.reply_to:
+        return
+    _amqp_reply_to_warned = True
+    logger.warning(
+        "A command sets the AMQP reply_to message property, which the SDK "
+        "does not use: the reply goes only to the envelope's reply_to (or "
+        "nowhere when the envelope has none). Set envelope.reply_to in the "
+        "message body. Logged once per process.",
+        extra=_command_fields(command.envelope),
+    )
+
 
 T = TypeVar("T")
 
@@ -966,6 +995,20 @@ class AMQPConsumer:
                     extra=_delivery_fields(message),
                 )
                 raise _RejectOnArrivalError
+            if len(message.body) > MESSAGE_MAX_BYTES:
+                # Accepted (within KBM_LEDSAS_MAX_PAYLOAD_BYTES), but above
+                # the documented message limit: one WARNING per message.
+                logger.warning(
+                    "%s",
+                    over_limit_text(
+                        "The command received", len(message.body), size_limit("message")
+                    ),
+                    extra={
+                        **_delivery_fields(message),
+                        "size_bytes": len(message.body),
+                        "limit_bytes": MESSAGE_MAX_BYTES,
+                    },
+                )
 
             # Deserialize message body to Command. Decoding, parsing, the
             # nesting check and the validation run on the event loop; a
@@ -1008,6 +1051,7 @@ class AMQPConsumer:
                 self._note_body_read(time.perf_counter() - read_started, len(message.body))
 
             message_id = command.envelope.message_id
+            _warn_amqp_reply_to_once(message, command)
 
             # Duplicate-id guard. A second delivery with the message_id of a
             # command that is still in progress here (its handler running,

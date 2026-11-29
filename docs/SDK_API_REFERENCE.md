@@ -1,6 +1,6 @@
-# LEDSAS SDK API Reference v0.3.6
+# LEDSAS SDK API Reference v0.3.7
 
-Complete reference for all SDK APIs implemented in kbm-ledsas-sdk v0.3.6.
+Complete reference for all SDK APIs implemented in kbm-ledsas-sdk v0.3.7.
 
 > **Note:** The SDK connects directly to RabbitMQ and Azure Blob Storage; you
 > configure it through the connection environment variables documented below.
@@ -150,15 +150,15 @@ on their own line.
 Each refusal below stops the start with one `Configuration error` line
 that never repeats the URL's user name or password. The cleartext
 refusal names the host (`amqp:// to non-loopback host 'broker.example'
-would transmit credentials in cleartext. ...`), except when an `@`
-follows a `/` after the `://`: part of an unencoded password could then
-be read as the host, so that refusal names no host (`amqp:// to a
-non-loopback host would transmit credentials in cleartext, and ...`). A
+would transmit credentials in cleartext. ...`), except for a URL whose
+host cannot be told apart from its credentials: its refusals name no part
+of the URL (see "Credentials in the URL must be percent-encoded" below). A
 refused `?cafile=`, `?certfile=` or `?keyfile=` names the path it was
 given.
 
 - **Cleartext AMQP** (`amqp://`) is accepted only for a loopback host
-  (`localhost`, `127.0.0.1`, `::1`). Use `amqps://`, or set
+  (`localhost`, `127.0.0.1`, `::1`), as the AMQP client library reads the
+  host it connects to. Use `amqps://`, or set
   `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1` when TLS is terminated in between (a
   service mesh, a local Docker network); the SDK then logs one WARNING per
   host.
@@ -185,10 +185,61 @@ given.
   <host> over http://: the requests, signed with the account key or SAS,
   travel in cleartext. ...`), a local emulator in another container
   (`BlobEndpoint=http://azurite:10000/...`) included.
-- **Credentials in the URL must be percent-encoded.** A user name or
-  password with `@`, `#` or `?` would parse to the wrong host and is
-  refused. Encode them (`@` -> `%40`, `#` -> `%23`, `?` -> `%3F`, `/` ->
-  `%2F`), e.g. with `urllib.parse.quote(password, safe="")`.
+- **Credentials in the URL must be percent-encoded.** A URL that holds an
+  `@` after the first `/`, `?` or `#` that follows `amqp://` / `amqps://`
+  is what a user name or password with an unencoded `@`, `/`, `?` or `#`
+  looks like: part of the password may be read as the host. Such a URL
+  gets one WARNING per process at start (`KBM_LEDSAS_RABBITMQ_URL holds an
+  '@' after a '/', '?' or '#'. ...`; the message names no part of the
+  URL), and a future release refuses it at start. It is used as the AMQP
+  client library reads it, and no record or error message names its host;
+  each part of the password between its `@`, `/`, `?` and `#` that is two
+  characters or longer is masked wherever an SDK text quotes it (as
+  written; a two-character part only where no letter or digit is next to
+  it), as is the whole password, also percent-encoded or decoded, when it
+  is six characters or longer. An `amqp://` URL of this shape to a host
+  that is not on this machine stops the start without naming the host
+  (`Configuration error: amqp:// to a non-loopback host would transmit
+  credentials in cleartext, and KBM_LEDSAS_RABBITMQ_URL holds an '@' after
+  a '/', '?' or '#', ...`); with `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1` it is
+  used, and the acknowledgment WARNING names no host either. A URL whose
+  user info, before the first `/`, holds an unencoded `@`, `#` or `?`
+  (more than one `@` before the host, for example), or whose port cannot
+  be read, stops the start (`Configuration error: KBM_LEDSAS_RABBITMQ_URL
+  cannot be read safely: ...`). Encode them (`@` -> `%40`, `/` -> `%2F`,
+  `?` -> `%3F`, `#` -> `%23`, `:` in a user name -> `%3A`), e.g. with
+  `urllib.parse.quote(password, safe="")`. An `@` in the virtual host or
+  in a query value looks the same and gets the same WARNING: write it
+  `%40` there. A user name or password that holds an unencoded `"`
+  (`%22`), `'` (`%27`), `<` (`%3C`), `>` (`%3E`), `[` (`%5B`), `]` (`%5D`)
+  or an ASCII control character (`%00`-`%1F`, `%7F`) gets one WARNING per
+  process at start (`KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote,
+  angle bracket, square bracket or control character in its user name or
+  password. The URL is used ...`, naming no part of the URL), and a future
+  release refuses it at start: a text that quotes the URL would end it at
+  that character. Where the client library cannot read such a URL (a
+  square bracket when the host is not an IPv6 address in brackets, a
+  control character that counts as whitespace), the start stops
+  (`Configuration error: KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote,
+  angle bracket, square bracket or control character in its user name or
+  password. Percent-encode it ...`). A host in square brackets must be an
+  IPv6 address alone, optionally followed by `:` and a port
+  (`[::1]:5672`): anything else after the `]` stops the start
+  (`Configuration error: KBM_LEDSAS_RABBITMQ_URL has a host with square
+  brackets that is not an IPv6 address in brackets, ...`). Every decision
+  about the broker's host (the cleartext refusal, the loopback checks)
+  uses the host the client library connects to. In every log record and
+  error message that quotes a broker URL, everything between `amqp://` /
+  `amqps://` and the last `@` is masked, even when the text around it
+  holds quotes or angle brackets.
+- **A backslash in the user name, password or host** stops the start when
+  the installed AMQP client library refuses such a URL (the one this
+  release resolves does): one `Configuration error: KBM_LEDSAS_RABBITMQ_URL
+  contains an unencoded backslash ...` that names the fix (`%5C`) and no
+  part of the URL. With a client library that accepts it,
+  the service starts and logs one WARNING per process, which says so; a
+  future release will refuse it. A backslash in the virtual host or the
+  query (a Windows `cafile` path, for example) is not reported.
 - **Only `amqp://` and `amqps://` URLs with a host are accepted.** Another scheme, no
   scheme (`user:pass@host:5672`), no host, a port that is not 1 to 65535,
   or whitespace is refused (`Configuration error: KBM_LEDSAS_RABBITMQ_URL
@@ -263,9 +314,12 @@ argument, downloads (`download_bytes`, `download_json`, `download_text`,
   allowed (KBM_LEDSAS_ALLOWED_CONTAINERS)` and one `Permanent` reply. An
   argument of the wrong type (`None`, a malformed URI) keeps its own
   `TypeError` / `ValueError`. A container name that is not a valid name
-  (`Bad_Name`) is never in the list, so with the list set it raises
-  `ContainerNotAllowed` too; without the list, the name check raises
-  `ValueError`. Both are not retried.
+  (`Bad_Name`) is never in the list, so with the list set an upload naming
+  it raises `ContainerNotAllowed` too; without the list, the name check
+  raises `ValueError`. A download URI is checked as a URI first, so a URI
+  whose container name is not valid (`azblob://Input/a.txt`) raises that
+  `ValueError` (an invalid blob URI), with or without the list. Neither is
+  retried, and nothing is sent to storage.
 
 The allowlist limits what a command can make the service do with its
 credential; it is not an authorization layer for callers. The credential's own scope (a
@@ -275,7 +329,10 @@ container-scoped SAS) remains the boundary.
 
 ## Message Format
 
-Every message is a JSON object with an `envelope` and a `payload`.
+Every message is a JSON object with an `envelope` and a `payload`. The
+AMQP `content_type` of a command is not checked (a command sent as
+`text/plain`, as `application/xml` or without one is processed like any
+other): the body must be JSON in UTF-8, whatever that property says.
 
 ### Command Message Structure
 
@@ -853,12 +910,39 @@ async def exchange_exists(connection, name: str) -> bool:
         if not channel.is_closed:
             await channel.close()
 
-async def replay(url: str) -> None:
-    parts = urlsplit(url)
+def broker_of(url: str) -> str:
+    # "host:port" for messages, never a piece of the user name or password: the
+    # credentials are everything between "://" and the LAST "@" of the URL. An
+    # "@" after a "/", "?" or "#" is what a password with one of these written
+    # unencoded looks like (part of it would be read as the host): refused.
+    # Fixed texts only: urllib's own error text can quote the URL.
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("amqp", "amqps"):
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+    authority, *tail = re.split(r"[/?#]", rest, maxsplit=1)
+    userinfo, _, hostport = authority.rpartition("@")
+    if "@" in "".join(tail) or "@" in userinfo or "\\" in authority:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely; percent-encode the "
+                 "user name and password in it ('@' -> %40, '/' -> %2F, '#' -> %23, "
+                 "'?' -> %3F, '%' -> %25, '\\' -> %5C), e.g. with "
+                 "urllib.parse.quote(password, safe='')")
     try:
-        broker = f"{parts.hostname}:{parts.port or 5672}"  # never print the password
+        parts = urlsplit(f"{scheme}://{hostport}")
+    except ValueError:  # an unmatched "[" or "]"
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL has a host that cannot be read (an IPv6 "
+                 "address goes in [ ])")
+    if not parts.hostname:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL names no host (amqp://user:password@host:5672/)")
+    try:
+        port = parts.port or (5671 if scheme.lower() == "amqps" else 5672)
     except ValueError:
         sys.exit("error: the port in KBM_LEDSAS_RABBITMQ_URL is not a number from 1 to 65535")
+    if parts.port == 0:
+        sys.exit("error: the port in KBM_LEDSAS_RABBITMQ_URL is not a number from 1 to 65535")
+    return f"{parts.hostname}:{port}"
+
+async def replay(url: str) -> None:
+    broker = broker_of(url)
     install_tolerant_decoders()
     try:
         connection = await aio_pika.connect(url, timeout=10)
@@ -874,6 +958,11 @@ async def replay(url: str) -> None:
                  f"({type(e).__name__}): most often a virtual host that does not exist, or a "
                  "user without access to it; check the path after the port in "
                  "KBM_LEDSAS_RABBITMQ_URL")
+    except Exception as e:
+        # Anything else the client library raises for the URL: the class
+        # only (its text can quote the URL).
+        sys.exit(f"error: cannot connect to the broker at {broker} ({type(e).__name__}); "
+                 "check KBM_LEDSAS_RABBITMQ_URL")
     async with connection:
         channel = await connection.channel()
         try:
@@ -982,7 +1071,11 @@ What the recipe does:
   message and nothing behind it is replayed.
 - A broker that cannot be reached, refuses the credentials, or closes the
   connection during the handshake (a virtual host that does not exist):
-  one `error:` line, exit code 1.
+  one `error:` line, exit code 1. No message names any part of the user
+  name or password: they name the broker as `host:port`, and a URL whose
+  password holds an unencoded `@`, `/`, `#`, `?` or `\` (part of it would
+  be read as the host) is refused before connecting, with how to
+  percent-encode it.
 
 ### Sending Messages to a Service
 
@@ -995,6 +1088,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -1011,12 +1105,40 @@ URL = os.environ.get("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:56
 EXCHANGE = "cmd.csv-processor.v1"  # cmd.{service_name}.v1
 
 
-async def main() -> None:
-    url = urlsplit(URL)
+def broker_of(url: str) -> str:
+    # "host:port" for messages, never a piece of the user name or password: the
+    # credentials are everything between "://" and the LAST "@" of the URL. An
+    # "@" after a "/", "?" or "#" is what a password with one of these written
+    # unencoded looks like (part of it would be read as the host): refused.
+    # Fixed texts only: urllib's own error text can quote the URL.
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("amqp", "amqps"):
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+    authority, *tail = re.split(r"[/?#]", rest, maxsplit=1)
+    userinfo, _, hostport = authority.rpartition("@")
+    if "@" in "".join(tail) or "@" in userinfo or "\\" in authority:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely; percent-encode the "
+                 "user name and password in it ('@' -> %40, '/' -> %2F, '#' -> %23, "
+                 "'?' -> %3F, '%' -> %25, '\\' -> %5C), e.g. with "
+                 "urllib.parse.quote(password, safe='')")
     try:
-        broker = f"{url.hostname}:{url.port or 5672}"  # never print the password
+        parts = urlsplit(f"{scheme}://{hostport}")
+    except ValueError:  # an unmatched "[" or "]"
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL has a host that cannot be read (an IPv6 "
+                 "address goes in [ ])")
+    if not parts.hostname:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL names no host (amqp://user:password@host:5672/)")
+    try:
+        port = parts.port or (5671 if scheme.lower() == "amqps" else 5672)
     except ValueError:
         sys.exit("error: the port in KBM_LEDSAS_RABBITMQ_URL is not a number from 1 to 65535")
+    if parts.port == 0:
+        sys.exit("error: the port in KBM_LEDSAS_RABBITMQ_URL is not a number from 1 to 65535")
+    return f"{parts.hostname}:{port}"
+
+
+async def main() -> None:
+    broker = broker_of(URL)
     try:
         connection = await aio_pika.connect(URL, timeout=10)
     except aio_pika.exceptions.ProbableAuthenticationError:
@@ -1031,6 +1153,11 @@ async def main() -> None:
                  f"({type(e).__name__}): most often a virtual host that does not exist, or a "
                  "user without access to it; check the path after the port in "
                  "KBM_LEDSAS_RABBITMQ_URL")
+    except Exception as e:
+        # Anything else the client library raises for the URL: the class
+        # only (its text can quote the URL).
+        sys.exit(f"error: cannot connect to the broker at {broker} ({type(e).__name__}); "
+                 "check KBM_LEDSAS_RABBITMQ_URL")
 
     message = {
         "envelope": {
@@ -1087,6 +1214,13 @@ asyncio.run(main())
   undeliverable command fail the sender (exit code 1, one `error:` line)
   instead of vanishing; so do an unreachable broker, refused credentials
   and a virtual host that does not exist.
+- No message names any part of the user name or password (`broker_of`
+  above): write them percent-encoded in `KBM_LEDSAS_RABBITMQ_URL`; a URL
+  whose password holds an unencoded `@`, `/`, `#`, `?` or `\` is refused
+  before connecting (the service stops at start for some of these URLs
+  and logs one WARNING for the others, which a future release refuses at
+  start; a backslash stops the start when the installed client library
+  refuses it; see "Transport security").
 - This sender does not wait for the reply. A caller that does declares its
   own reply exchange and queue and sets `reply_to` (see "Response Message
   Structure"). See `examples/hello_world_service/scripts/send_hello.py` for a runnable caller.
@@ -1143,6 +1277,14 @@ logging.captureWarnings(True)  # Python warnings as JSON records too
 This writes your records as JSON whatever `KBM_LEDSAS_LOG_FORMAT` says; to
 follow it, set this formatter instead when it is `text`:
 `logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")`.
+Such a formatter writes the **local** time without a zone and leaves out
+your `extra={...}` fields, while the SDK's text records are in UTC with a
+`Z` and carry them (`[corr=...]` and `key=value`). For UTC times in the
+same shape, give it `datefmt="%Y-%m-%dT%H:%M:%S"`, write the time as
+`%(asctime)s.%(msecs)03dZ` and set its `converter = time.gmtime`; a field
+you need on every line goes into the format string
+(`[corr=%(correlation_id)s]`, with `defaults={"correlation_id": "-"}` for
+records without one), or keep JSON, which carries every field.
 
 `kbm_ledsas_sdk.json_log_formatter()` returns the SDK's JSON formatter, so
 your records come out in the SDK's shape **with** your `extra={...}`
@@ -1164,7 +1306,11 @@ ctx.logger.info("Processing", extra={"correlation_id": ctx.correlation_id})
 ctx.logger.info("Processing", correlation_id=ctx.correlation_id)
 ```
 
-**Payload-field safety:** payload fields are caller-controlled and may
+**Payload-field safety:** what a payload field may be logged at all is
+set by "Logging rule for your service" (under "Logging"): never patient
+health information, and a blob URI (as below) only when its container
+and path carry no patient identifier. The fields you do log are
+caller-controlled and may
 hold ANSI escape sequences, newlines or other control characters. Pass
 them in `extra={...}` (the JSON formatter escapes control characters
 there), never interpolated into the message, where they can move the
@@ -1316,7 +1462,9 @@ container before anything is sent (see "Container allowlist").
   leading `/`); no `.` or `..` segment; no `/` at the end (`dir/`). Any
   other character (letters, digits, `/`, `-`, `_`, `.`, spaces, `%`,
   non-ASCII letters) is accepted. An invalid path raises `ValueError`
-  **before anything is written**.
+  **before anything is written**; a `path` that is not a string raises
+  `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError`
+  (an `except ValueError` still catches it).
 - `overwrite` (bool, default `False`): `True` replaces an existing blob;
   `False` raises `azure.core.exceptions.ResourceExistsError`. Set `True`
   for the idempotency-key replay pattern (see "Examples — `message_id` vs
@@ -1474,9 +1622,16 @@ large files.
 - `stream`: each chunk must be `bytes`, `bytearray` or `memoryview`;
   encode text first (`text.encode()`, or use `upload_text`).
 - `progress_callback` (callable, optional): called with the cumulative
-  bytes uploaded after each chunk.
+  bytes uploaded after each chunk. An exception raised inside it is logged
+  and ignored, and the upload goes on. A value that is neither `None` nor
+  callable is ignored (no progress reports), with one WARNING per process
+  (`progress_callback of upload_stream is not callable (got str): it is
+  ignored, ...`) before anything is sent to storage; a future release
+  refuses it with a `TypeError`.
 
 **Raises:**
+- `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`):
+  a `path` that is not a string, before anything is sent to storage.
 - `TypeError`: a chunk of another type
   (`upload_stream() got a chunk of type str; the stream must yield bytes`).
   A `str` chunk is refused too. The upload stops and the blob is not
@@ -1515,7 +1670,12 @@ coroutine: read the iterator it returns with `async for` (no `await`).
   pass a URI with `?versionId=...` (storage accounts with blob
   versioning).
 - `progress_callback` (callable, optional): called with
-  `(bytes_downloaded_so_far, total_bytes)` after each chunk.
+  `(bytes_downloaded_so_far, total_bytes)` after each chunk. An exception
+  raised inside it is logged and ignored, and the download goes on. A
+  value that is neither `None` nor callable is ignored (no progress
+  reports), with one WARNING per process (`progress_callback of
+  download_stream is not callable ...`) before anything is read from
+  storage; a future release refuses it with a `TypeError`.
 
 **Raises:** the download errors; `ValueError` if `chunk_size` is not a
 positive integer. Argument errors are raised at the first iteration.
@@ -1713,7 +1873,7 @@ network timeouts, rate limiting (HTTP 429), a service temporarily
 unavailable.
 
 **Constructor:**
-```python
+```text
 errors.Retryable(message: str, user_message: str | None = None)
 ```
 
@@ -1751,7 +1911,7 @@ one reply, dead-lettered at once, no retries. Logged once at ERROR
 (`Permanent error in handler`, no traceback).
 
 **Constructor:**
-```python
+```text
 errors.Permanent(message: str, user_message: str | None = None)
 ```
 
@@ -1774,7 +1934,7 @@ Processing cannot finish within the command's deadline: **not retried**
 new deadline. Logged at WARNING.
 
 **Constructor:**
-```python
+```text
 errors.DeadlineExceeded(message: str = "Processing deadline exceeded", user_message: str | None = None)
 ```
 
@@ -1801,7 +1961,7 @@ operation names an unlisted container (see "Container allowlist"); a
 handler may raise or re-raise it too. A `PermissionError`, not an
 `errors.SDKError`.
 
-```python
+```text
 errors.ContainerNotAllowed(message: str, container: str)
 ```
 
@@ -2199,6 +2359,11 @@ export KBM_LEDSAS_LOG_FORMAT=text     # human-readable / colored
 (`__main__`, your modules, `handler.<command_name>` from `ctx.logger`)
 use your root logging configuration.
 
+**What your service may log** is set by "Logging rule for your service"
+at the end of this section: no patient health information, no secrets and
+no whole objects in any record. Read it before you hand a service over for
+deployment.
+
 **When you configure no logging yourself.** If the root logger has no
 handler when `app.run()` starts, it replaces Python's last-resort handler
 (`logging.lastResort`, which writes only a record's message) with one in `KBM_LEDSAS_LOG_FORMAT` on
@@ -2472,8 +2637,8 @@ carries `error_class`, `error_message` and `attempt`.
 - the ERROR lines of non-retryable failures (or the WARNINGs, to see
   failed attempts).
 
-An `Uncaught exception in handler` record is never an ERROR (it was before
-v0.3.6). A broker restart the SDK recovers from logs WARNING and INFO
+An `Uncaught exception in handler` record is never an ERROR (older releases
+logged one). A broker restart the SDK recovers from logs WARNING and INFO
 records only. The storage client's ERROR lines come once per attempt.
 
 Every record of the handler layer about a command (`No handler for <name>
@@ -2539,6 +2704,66 @@ unusable `KBM_LEDSAS_RABBITMQ_URL` or `KBM_LEDSAS_BLOB_CONN_STRING` is
 reported (naming every missing one) after `Starting <service> service`
 and `Registered handler for ...`.
 
+### Logging rule for your service
+
+Treat everything your service receives as patient health information: the
+commands and their parameters, the blobs it reads and the replies it
+writes. Logs are often kept longer, and seen by more people, than the data
+they describe, so your service's logs must never contain it. The SDK masks
+the credentials it recognises in its own records and in `ctx.logger`'s
+(see "Secrets in these records are masked"), but it cannot recognise
+patient health information: keeping it out of the log is your code's job.
+
+1. **Log what happened, not what was in the data.** A good log line names
+   the command, its message id, the processing step, counts (rows read,
+   values produced), timings and the outcome. Pass the ids in
+   `extra={...}`, for example `extra={"correlation_id":
+   ctx.correlation_id, "message_id": ctx.message_id}` (see "Logging
+   note"); the SDK's own records about a command already carry its
+   identity fields.
+2. **Never log patient health information.** This includes names,
+   patient, study or session identifiers, dates of birth, device serial
+   numbers or any other link between a device and a person, measured
+   values, and any content of a command, a reply or a file. It also
+   includes values formatted into a message, and exception text that
+   quotes the input (for example, a parser error that repeats the line it
+   could not read). The SDK writes exception text to its own records: the
+   message of an `errors.Permanent` or `errors.Retryable` you raise is
+   logged as `error_message`, the text of an uncaught exception as
+   `internal_message`, and the record of its last attempt carries the
+   traceback (see "Log lines per failed command"). The SDK also logs the
+   URI of every blob a `ctx.blob` call reads or writes (INFO, field
+   `uri`), and the container and path of one it cannot read or write: do
+   not build container names or blob paths from patient identifiers; key
+   them on `ctx.idempotency_key` (see "Examples — `message_id` vs
+   `idempotency_key` for output paths").
+3. **Describe a failure by the rule that failed**, for example
+   "calibration sensor id is invalid", not by the value that broke it:
+   `raise errors.Permanent("calibration sensor id is invalid")`, not
+   `raise errors.Permanent(f"invalid sensor id {value}")`. A
+   `user_message` is sent to the caller and not logged (see "Custom User
+   Messages"); keep patient health information out of it too.
+4. **Never log secrets or whole objects.** No connection strings, keys,
+   tokens or passwords, and never a whole request, reply, settings object
+   or set of environment variables (`ctx.payload`, `ctx.envelope`, the
+   handler's `req` or its result, `os.environ`). The SDK's masking covers
+   only the secrets it recognises, and only in its own records and
+   `ctx.logger`'s.
+5. **Keep debug logging of inputs out of the version you hand over for
+   deployment.** Log at INFO level or above by default. Leave
+   `KBM_LEDSAS_LOG_LEVEL` at its default, `INFO`, too: at `DEBUG` the SDK
+   also logs the top-level keys of every JSON object `download_json`
+   reads.
+6. **Check before each hand-over.** Run your service once on sample data
+   and read its log line by line. Search your code for log calls that
+   format identifiers or whole objects, and for exception messages built
+   from input, and fix them.
+
+If you find that your service has written patient health information to a
+log, tell us as soon as you notice, by email to security@kebormed.com (not
+in a public issue), with the service name and the time range but not the
+data itself, and we will agree the next steps with you.
+
 ---
 
 ## Supporting Types
@@ -2558,7 +2783,11 @@ Reference to a blob.
   too).
 
 **Class Methods:**
-- `BlobRef.from_uri(uri: str) -> BlobRef`: Parse URI string into BlobRef
+- `BlobRef.from_uri(uri: str) -> BlobRef`: Parse URI string into BlobRef.
+  Given `bytes` or `bytearray` (here, to `BlobRef(uri=...)` or to
+  `model_validate`), it decodes them as UTF-8 and logs one WARNING per
+  process (`BlobRef: the URI was given as bytes or bytearray; ...`); a
+  future release refuses them. Pass a `str`.
 
 **Validation.** `BlobRef.from_uri()` (and every `ctx.blob.download_*`
 call given a string) raises `ValueError` (a pydantic `ValidationError`)
@@ -2600,7 +2829,8 @@ a `BlobRef` field of your own model.
 
 A `BlobRef` is immutable (assigning raises a `ValidationError`); build a
 new one with `BlobRef.from_uri(...)`. `ref.model_copy(update={"uri":
-...})`, `copy.replace(ref, uri=...)`, `BlobRef.model_construct(uri=...)`
+...})`, `copy.replace(ref, uri=...)` (Python 3.13 and later),
+`BlobRef.model_construct(uri=...)`
 and `BlobRef.model_validate(ref)` check the URI the same way, and every
 `ctx.blob` call checks a `BlobRef` again before it uses or logs its URI, so
 a `BlobRef` the SDK reads holds a URI that passed these checks.
@@ -2806,7 +3036,7 @@ lists only its own checks: `/health` (and `/livez`) `process` plus your
 {
   "status": "healthy",
   "service": "csv-processor",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "checks": {
     "process": "healthy",
     "worker_alive": "healthy"
@@ -2820,7 +3050,7 @@ and `/ready`:
 {
   "status": "healthy",
   "service": "csv-processor",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "checks": {
     "transport": "healthy",
     "db_alive": "healthy"
@@ -2961,7 +3191,7 @@ in-memory test and write I/O checks as `async def`.
   an address of the machine it names `KBM_LEDSAS_HEALTH_HOST`), then
   `ServiceApp exiting (startup failure already reported above). Reason
   class: HealthServerStartFailure`, exit code 1, no traceback. Commands
-  already received go back to the queue. Before v0.3.6 the service ran on without health endpoints. On macOS a
+  already received go back to the queue. Older releases ran on without health endpoints. On macOS a
   process on the wildcard address (`0.0.0.0:8090`) does not stop the SDK
   binding `127.0.0.1:8090`, so `http://localhost:8090` may reach the other
   process; probe `http://127.0.0.1:<port>`, as the examples do.
@@ -3014,8 +3244,8 @@ the queue and the logs.
 
 ---
 
-**Version:** 0.3.6
-**Release:** 2026-10-20
+**Version:** 0.3.7
+**Release:** 2026-12-15
 
 ### Version history
 

@@ -30,8 +30,15 @@ from kbm_ledsas_sdk.blob.azure_client import AzureBlobClient
 from kbm_ledsas_sdk.blob.direct_operations import DirectBlobOperations
 from kbm_ledsas_sdk.blob.operations import BlobOperations
 from kbm_ledsas_sdk.models.messages import Command, Response, Status
+from kbm_ledsas_sdk.runtime.limits import INLINE_REPLY_MAX_BYTES
 from kbm_ledsas_sdk.runtime.security import (
+    AMBIGUOUS_HOST_TEXT,
+    CLIENT_LIBRARY_REFUSED_TEXT,
+    check_client_library_reads,
     check_tls_files,
+    client_library_host,
+    has_at_after_first_slash,
+    hide_ambiguous_url_fragments,
     redacted,
 )
 from kbm_ledsas_sdk.runtime.security import (
@@ -49,6 +56,8 @@ from kbm_ledsas_sdk.utils.logging import (
     _command_fields,
     masked_logger,
     register_connection_secrets,
+    unwatch_broker_outages,
+    watch_broker_outages,
 )
 
 logger = masked_logger(__name__)
@@ -109,9 +118,37 @@ _UNRESOLVED_ERRNOS = frozenset(
 )
 
 
-def _unresolved_host_error(error: BaseException, host: str | None = None) -> str | None:
+def _unresolved_host_subject(host: str | None, host_hidden: bool) -> str:
+    """How a 'does not resolve' reason names the broker's host: by name,
+    without a name, or (``host_hidden``: the URL holds an '@' after a '/',
+    so the host as read may be part of the password) by the neutral
+    placeholder."""
+    if host_hidden:
+        return AMBIGUOUS_HOST_TEXT
+    return f"the host name {host!r}" if host else "the host name"
+
+
+def _unresolved_host_advice(host_hidden: bool) -> str:
+    """What to check after a 'does not resolve' reason."""
+    if host_hidden:
+        return (
+            "percent-encode the credentials in KBM_LEDSAS_RABBITMQ_URL "
+            "('/' -> %2F, '@' -> %40), then check its host and the DNS of "
+            "the network the service runs in"
+        )
+    return (
+        "check the host in KBM_LEDSAS_RABBITMQ_URL and the DNS of the "
+        "network the service runs in"
+    )
+
+
+def _unresolved_host_error(
+    error: BaseException, host: str | None = None, host_hidden: bool = False
+) -> str | None:
     """The 'host name does not resolve' reason when ``error`` (or an error
-    it was raised from) is such a name-lookup failure, else None."""
+    it was raised from) is such a name-lookup failure, else None. With
+    ``host_hidden`` the reason never names the host (see
+    :func:`_unresolved_host_subject`)."""
     seen: set[int] = set()
     current: BaseException | None = error
     while current is not None and id(current) not in seen:
@@ -122,12 +159,10 @@ def _unresolved_host_error(error: BaseException, host: str | None = None) -> str
         ]
         for candidate in candidates:
             if isinstance(candidate, socket.gaierror) and candidate.errno in _UNRESOLVED_ERRNOS:
-                name = f"{host!r} " if host else ""
                 return (
-                    f"the host name {name}does not resolve "
-                    f"({candidate.strerror or candidate}); check the host in "
-                    "KBM_LEDSAS_RABBITMQ_URL and the DNS of the network the "
-                    "service runs in"
+                    f"{_unresolved_host_subject(host, host_hidden)} does not "
+                    f"resolve ({candidate.strerror or candidate}); "
+                    f"{_unresolved_host_advice(host_hidden)}"
                 )
         current = current.__cause__ or current.__context__
     return None
@@ -268,6 +303,10 @@ class DirectTransport(Transport):
         blob_ops: Blob operations interface
     """
 
+    # Replies above the documented reply limit are sent with a WARNING
+    # (a future release refuses them).
+    reply_size_warn_bytes = INLINE_REPLY_MAX_BYTES
+
     #: Upper bound, in seconds, for each broker round trip made once
     #: shutdown has begun: the reply/status publishes of commands still in
     #: flight (channel open, exchange check, publish + confirm, channel
@@ -405,6 +444,11 @@ class DirectTransport(Transport):
         # The error the broker connection was lost with (None while it is
         # up): the cause reported when a shutdown begins during the outage.
         self._broker_connection_lost_error: BaseException | None = None
+        # The protocol-level connection under the robust connection, as last
+        # seen (at start and after each reconnect): the object the client
+        # library names in its records about a close (see
+        # reports_broker_record).
+        self._protocol_connection: object = None
 
         # True from the moment the broker cancelled the command consumer
         # (its queue was deleted, or the queue's node is down) until the
@@ -438,6 +482,33 @@ class DirectTransport(Transport):
             },
         )
 
+    def _broker_host_hidden(self) -> bool:
+        """True when no text may name the broker's host as read: the URL
+        holds an '@' after a '/', so that host (and the virtual host) may be
+        part of a password with an unencoded '/'."""
+        return has_at_after_first_slash(str(self.rabbitmq_url))
+
+    def _broker_text(self, text: str) -> str:
+        """``text`` (a record or error message about the broker connection)
+        with the pieces of the URL that may be part of its password hidden
+        when the URL holds an '@' after a '/' (the host and the virtual host
+        as read, quoted by a DNS or TLS error or by the broker's reply);
+        unchanged for any other URL."""
+        return hide_ambiguous_url_fragments(text, str(self.rabbitmq_url))
+
+    def _authentication_refused(self, error: BaseException) -> TransportUnavailable:
+        """The error for credentials the broker refused: names the broker
+        (user name and password masked) and the broker's reply."""
+        return TransportUnavailable(
+            self._broker_text(
+                "AMQP authentication refused by the broker at "
+                f"{_scrub_url_credentials(self.rabbitmq_url)}: check the "
+                "user name and password in KBM_LEDSAS_RABBITMQ_URL and "
+                "the user's access to the virtual host. Broker reply: "
+                f"{_describe_error(error) or type(error).__name__}"
+            )
+        )
+
     async def start(self) -> None:
         """
         Initialize transport and connect to RabbitMQ.
@@ -456,6 +527,11 @@ class DirectTransport(Transport):
             # Refuse cleartext AMQP to non-loopback hosts unless
             # explicitly opted in. Raises ValueError on misuse.
             _check_transport_security(self.rabbitmq_url)
+            # A URL the installed client library cannot read: one constant
+            # configuration error before any connection attempt (the
+            # settings accept it, as earlier releases did; they failed
+            # here, at the connect, with the library's own error).
+            check_client_library_reads(str(self.rabbitmq_url))
             # A TLS file named in the URL that is missing or unreadable:
             # one configuration error naming the option, before any
             # connection attempt (checked here, where the files are opened,
@@ -491,6 +567,13 @@ class DirectTransport(Transport):
             # The connection object being made, so a start that is given
             # up while it connects can close it (see below).
             connecting: list = []
+            library_refused_url: str | None = None
+            # The only AMQP connect of the package (a test pins it). It is
+            # reached only after check_client_library_reads above: the
+            # settings accept a URL the client library cannot read, as
+            # earlier releases did (a service that never connects behaves
+            # as before), so that check is what refuses it before any
+            # connection attempt.
             try:
                 # The timeout bounds each connection attempt, including
                 # later reconnects; a first attempt that times out fails
@@ -513,13 +596,7 @@ class DirectTransport(Transport):
                 # without access to the virtual host): one clean line naming
                 # the broker, raised as TransportUnavailable like every other
                 # refusal of the connection.
-                raise TransportUnavailable(
-                    "AMQP authentication refused by the broker at "
-                    f"{_scrub_url_credentials(self.rabbitmq_url)}: check the "
-                    "user name and password in KBM_LEDSAS_RABBITMQ_URL and "
-                    "the user's access to the virtual host. Broker reply: "
-                    f"{_describe_error(e) or type(e).__name__}"
-                ) from e
+                raise self._authentication_refused(e) from e
             except Exception as e:
                 # Broker unreachable (connection refused, DNS, timeout) or
                 # it refused the connection during setup (unknown virtual
@@ -527,36 +604,63 @@ class DirectTransport(Transport):
                 # clean line below, no traceback. Anything else (a
                 # malformed URL is a ValueError) keeps its own handling.
                 if not _is_connect_failure(e):
-                    raise
-                unresolved = _unresolved_host_error(e, urlsplit(str(self.rabbitmq_url)).hostname)
-                if unresolved is None and isinstance(e, asyncio.TimeoutError):
-                    # A slow or failing name lookup counts in the connect
-                    # timeout: tell it apart from a host that does not
-                    # answer before blaming a firewall.
-                    unresolved = await self._host_lookup_failure()
-                if unresolved is not None:
-                    # The reason names the host and what to check: no
-                    # generic advice after it.
-                    raise TransportUnavailable(
-                        "Could not connect to the AMQP broker at "
-                        f"{_scrub_url_credentials(self.rabbitmq_url)}: "
-                        f"{unresolved}."
-                    ) from e
-                if isinstance(e, asyncio.TimeoutError):
-                    reason = (
-                        f"no answer within {self.connect_timeout:g}s "
-                        "(KBM_LEDSAS_CONNECT_TIMEOUT); a firewall may be "
-                        "dropping the connection, or the host or port is wrong"
-                    )
+                    if not isinstance(e, ValueError):
+                        raise
+                    # The client library refused the URL itself (its error
+                    # text can quote the URL): raised below, outside this
+                    # block, as one constant configuration error. Only the
+                    # exception's class is kept (a DEBUG record below), so a
+                    # cause that is not the URL stays findable.
+                    library_refused_url = type(e).__name__
                 else:
-                    reason = _describe_connect_error(e)
-                raise TransportUnavailable(
-                    "Could not connect to the AMQP broker at "
-                    f"{_scrub_url_credentials(self.rabbitmq_url)}: "
-                    f"{reason}. Check "
-                    "KBM_LEDSAS_RABBITMQ_URL (host, port, virtual host) and "
-                    "that the broker is running."
-                ) from e
+                    # A URL with an '@' after a '/' (a password with an
+                    # unencoded '/'?): the host as read may be part of the
+                    # password, so no text names it, and the texts below are
+                    # cleared of every piece that may be (see _broker_text).
+                    unresolved = _unresolved_host_error(
+                        e,
+                        client_library_host(str(self.rabbitmq_url)),
+                        host_hidden=self._broker_host_hidden(),
+                    )
+                    if unresolved is None and isinstance(e, asyncio.TimeoutError):
+                        # A slow or failing name lookup counts in the connect
+                        # timeout: tell it apart from a host that does not
+                        # answer before blaming a firewall.
+                        unresolved = await self._host_lookup_failure()
+                    if unresolved is not None:
+                        # The reason names the host and what to check: no
+                        # generic advice after it.
+                        raise TransportUnavailable(
+                            self._broker_text(
+                                "Could not connect to the AMQP broker at "
+                                f"{_scrub_url_credentials(self.rabbitmq_url)}: "
+                                f"{unresolved}."
+                            )
+                        ) from e
+                    if isinstance(e, asyncio.TimeoutError):
+                        reason = (
+                            f"no answer within {self.connect_timeout:g}s "
+                            "(KBM_LEDSAS_CONNECT_TIMEOUT); a firewall may be "
+                            "dropping the connection, or the host or port is wrong"
+                        )
+                    else:
+                        reason = _describe_connect_error(e)
+                    raise TransportUnavailable(
+                        self._broker_text(
+                            "Could not connect to the AMQP broker at "
+                            f"{_scrub_url_credentials(self.rabbitmq_url)}: "
+                            f"{reason}. Check "
+                            "KBM_LEDSAS_RABBITMQ_URL (host, port, virtual host) and "
+                            "that the broker is running."
+                        )
+                    ) from e
+            if library_refused_url is not None:
+                logger.debug(
+                    "The AMQP client library refused the connection settings "
+                    "(%s; its text is not shown: it can quote the URL)",
+                    library_refused_url,
+                )
+                raise ValueError(CLIENT_LIBRARY_REFUSED_TEXT) from None
 
             # Report broker outages / recoveries as SDK log events.
             self._watch_connection_state(self.connection)
@@ -639,20 +743,13 @@ class DirectTransport(Transport):
             await self.stop()
             raise
         except aiormq.exceptions.ProbableAuthenticationError as e:
-            # Broker rejected our credentials. This is an expected
-            # operator-error class — wrong KBM_LEDSAS_RABBITMQ_URL
-            # password, missing vhost ACL, etc. The aiormq/aio_pika
-            # internals traceback (~60 lines) has no diagnostic value
-            # for the user; the broker's reply text is the actual
-            # signal. Log one clean line; app.py's ServiceApp.run()
-            # catches this class and exits without re-logging.
-            logger.error(
-                "AMQP authentication refused by broker — check "
-                "KBM_LEDSAS_RABBITMQ_URL credentials. Broker reply: %s",
-                e,
-            )
+            # The same refusal raised by a later setup step (not by the
+            # connect call above): the same line, the same class, so the
+            # exit line is the same (Reason class: TransportUnavailable).
+            refused = self._authentication_refused(e)
+            logger.error("%s", refused)
             await self.stop()
-            raise
+            raise refused from e
         except aiormq.exceptions.AMQPError as e:
             # The broker refused a setup step after connecting (e.g. the
             # user has no permission on the virtual host's exchanges or
@@ -662,6 +759,8 @@ class DirectTransport(Transport):
             hint = _setup_refusal_hint(reason)
             if hint:
                 reason = f"{reason}. {hint}"
+            # The broker's reply may name the virtual host as read.
+            reason = self._broker_text(reason)
             logger.error(
                 "AMQP broker refused the startup sequence (%s): %s",
                 step,
@@ -1098,6 +1197,57 @@ class DirectTransport(Transport):
             reconnect_callbacks.add(self._on_broker_reconnected)
         except Exception:  # pragma: no cover - never block startup on logging
             logger.debug("Could not watch the broker connection state", exc_info=True)
+            return
+        # The SDK now reports this connection's outages itself: the client
+        # library's own WARNINGs about the same events go to DEBUG (see
+        # reports_broker_record).
+        self._note_protocol_connection(connection)
+        watch_broker_outages(self)
+
+    def _note_protocol_connection(self, connection: object) -> None:
+        """Remember the protocol-level connection under ``connection``
+        (``connection.transport.connection``) while it has one."""
+        current = getattr(getattr(connection, "transport", None), "connection", None)
+        if current is not None:
+            self._protocol_connection = current
+
+    def reports_broker_record(self, kind: str, connection: object) -> bool:
+        """True when a client-library record about ``connection`` (the
+        broker connection object the record names) describes an event this
+        transport reports in its own records:
+
+        - ``"close"``: the broker closed the connection. The close callback
+          logs the outage WARNING for it (or already has, during an outage),
+          unless the service is stopping, when the record keeps its level.
+        - ``"reconnect"``: a reconnect attempt while the outage WARNING has
+          been logged and the recovery INFO has not.
+
+        Matched by identity only: the robust connection itself (the
+        reconnect records name it) or the protocol-level connection under it
+        (the close records name that one), never another connection, also
+        one of the application's own to the same broker URL."""
+        mine = self.connection
+        if mine is None or connection is None:
+            return False
+        if connection is not mine:
+            under = getattr(getattr(mine, "transport", None), "connection", None)
+            if connection is not under and connection is not self._protocol_connection:
+                return False
+        if kind == "close":
+            # Ordering: the library logs its close record (the broker's
+            # Connection.Close, or aiormq 7.x's "reader exited abnormally")
+            # about 1 ms BEFORE the close callback that logs the SDK's own
+            # outage WARNING for that same close, so the record is matched
+            # here while the service is running, not only once the WARNING
+            # is out. If the close callback never fired (callbacks not
+            # registered: then this transport never registered as a watcher
+            # either, see _watch_connection_state), no record would be
+            # lowered; if it fires but logs nothing because the outage is
+            # already reported, the record belongs to that outage.
+            return not self._shutdown_guard.stopping
+        if kind == "reconnect":
+            return self._broker_connection_lost
+        return False
 
     def _watch_consumer_channel(self, channel: object) -> None:
         """Register on the consumer channel's close callbacks, so that a
@@ -1164,7 +1314,7 @@ class DirectTransport(Transport):
             )
             error_class = "HeartbeatTimeout"
         else:
-            cause = _describe_error(error) or type(error).__name__
+            cause = self._broker_text(_describe_error(error) or type(error).__name__)
             error_class = type(error).__name__
         self._broker_connection_lost = True
         self._broker_connection_lost_error = (
@@ -1206,10 +1356,13 @@ class DirectTransport(Transport):
     async def _host_lookup_failure(self) -> str | None:
         """After a connect timeout: the 'does not resolve' reason when the
         broker's host name cannot be looked up (within a few seconds),
-        else None."""
-        host = urlsplit(str(self.rabbitmq_url)).hostname
+        else None. The host is not named when the URL holds an '@' after a
+        '/' (see _broker_host_hidden). The host is the one the client
+        library connects to (security.client_library_host)."""
+        host = client_library_host(str(self.rabbitmq_url))
         if not host:
             return None
+        hidden = self._broker_host_hidden()
         try:
             await asyncio.wait_for(
                 asyncio.get_running_loop().getaddrinfo(host, None),
@@ -1217,19 +1370,22 @@ class DirectTransport(Transport):
             )
         except TimeoutError:
             return (
-                f"the host name {host!r} did not resolve within "
-                f"{min(5.0, float(self.connect_timeout)):g}s (no answer from "
-                "the name server); check the host in KBM_LEDSAS_RABBITMQ_URL "
-                "and the DNS of the network the service runs in"
+                f"{_unresolved_host_subject(host, hidden)} did not resolve "
+                f"within {min(5.0, float(self.connect_timeout)):g}s (no answer "
+                f"from the name server); {_unresolved_host_advice(hidden)}"
             )
         except OSError as e:
-            return _unresolved_host_error(e, host)
+            return _unresolved_host_error(e, host, host_hidden=hidden)
         except Exception:  # pragma: no cover - never mask the real failure
             return None
         return None
 
     def _on_broker_reconnected(self, _sender: object, *_args: object) -> None:
         """Reconnect callback: one INFO once the connection is back."""
+        try:
+            self._note_protocol_connection(self.connection)
+        except Exception:  # pragma: no cover - a callback must not raise
+            pass
         if not self._broker_connection_lost:
             return
         self._broker_connection_lost = False
@@ -1450,6 +1606,9 @@ class DirectTransport(Transport):
                 guard.mark_unreachable(e)
             except Exception:
                 logger.error("Error closing connection", exc_info=True)
+        # The connection is closed: no record of it is this transport's to
+        # report any more.
+        unwatch_broker_outages(self)
 
         if guard.broker_unreachable:
             cause = guard.cause or BrokerNotReachable("connection to the broker already lost")
@@ -1488,7 +1647,7 @@ class DirectTransport(Transport):
                 )
                 args.append(settled)
             message += " Cause: %s."
-            args.append(_describe_cause(cause))
+            args.append(self._broker_text(_describe_cause(cause)))
             # One WARNING for a real shutdown. When stop() runs because
             # start() failed, start() already logged the failure as one
             # clean line; this is detail for it, so INFO.
@@ -1503,7 +1662,7 @@ class DirectTransport(Transport):
                     "settlements_unconfirmed": settled,
                     "shutdown_step_timeout_s": step_timeout,
                     "cause_error_class": (type(cause).__name__ if cause else None),
-                    "cause_error": _describe_error(cause) if cause else None,
+                    "cause_error": (self._broker_text(_describe_error(cause)) if cause else None),
                 },
             )
 
@@ -1620,7 +1779,7 @@ class DirectTransport(Transport):
         except (TimeoutError, aiormq.exceptions.AMQPError, ConnectionError):
             return None  # the channel is being reopened
         except Exception as e:  # noqa: BLE001 - never crash the watch
-            self._warn_consumer_check_once(_describe_cause(e))
+            self._warn_consumer_check_once(self._broker_text(_describe_cause(e)))
             return None
         if not isinstance(getattr(underlay, "consumers", None), dict):
             self._warn_consumer_check_once(
@@ -1747,7 +1906,7 @@ class DirectTransport(Transport):
                         logger.warning(
                             "Could not declare %s again (%s); retrying in %g s",
                             self._queue_name(),
-                            _describe_cause(e),
+                            self._broker_text(_describe_cause(e)),
                             delay,
                             extra={"queue": self._queue_name(), "error_class": type(e).__name__},
                         )
@@ -1829,7 +1988,7 @@ class DirectTransport(Transport):
                 logger.warning(
                     "Could not consume from %s again (%s); retrying in %g s",
                     queue_name,
-                    _describe_cause(e),
+                    self._broker_text(_describe_cause(e)),
                     delay,
                     extra={"queue": queue_name, "error_class": type(e).__name__},
                 )

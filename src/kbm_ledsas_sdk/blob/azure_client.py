@@ -7,6 +7,7 @@ streaming for multi-GB file transfers with minimal memory footprint.
 
 import base64
 import binascii
+import re
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable
 from urllib.parse import urlsplit
@@ -26,12 +27,15 @@ from azure.storage.blob.aio import BlobServiceClient, ExponentialRetry
 
 from kbm_ledsas_sdk.blob.operations import (
     BytesLike,
+    _check_progress_callback,
     _check_stream_chunk,
     _check_upload_path,
     _mark_non_retryable,
     _mark_retryable,
 )
 from kbm_ledsas_sdk.models.blob import BlobRef
+from kbm_ledsas_sdk.runtime.limits import UPLOAD_MAX_BYTES, over_limit_text
+from kbm_ledsas_sdk.runtime.limits import limit as size_limit
 from kbm_ledsas_sdk.utils.logging import masked_logger
 
 
@@ -88,6 +92,32 @@ _TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
 logger = masked_logger(__name__)
+
+
+def _warn_if_over_upload_limit(
+    size: int, container: str, path: str, streaming: bool = False
+) -> None:
+    """One WARNING when one blob's upload goes above the documented upload
+    limit (the blob is still stored; a future release refuses it, except a
+    streamed upload, which stays accepted: its WARNING promises no refusal)."""
+    if size <= UPLOAD_MAX_BYTES:
+        return
+    if streaming:
+        text = over_limit_text(
+            "The stream being uploaded", size, size_limit("upload_stream"), verb="has reached"
+        )
+    else:
+        text = over_limit_text("The blob being uploaded", size, size_limit("upload"))
+    logger.warning(
+        "%s",
+        text,
+        extra={
+            "container": container,
+            "path": path,
+            "size_bytes": size,
+            "limit_bytes": UPLOAD_MAX_BYTES,
+        },
+    )
 
 
 def is_transient_azure_error(exc: BaseException) -> bool:
@@ -194,6 +224,27 @@ _CONN_STRING_HINT = (
     "for the local storage emulator (Azurite), the development connection "
     "string the emulator documents (its well-known account and key)."
 )
+
+
+def _connection_string_cause(connection_string: str) -> str:
+    """A typical cause of a connection string the storage client refused,
+    as a sentence to append, or ``""``. The same two causes the broker URL
+    refusal names: surrounding or unmatched quotes, and an inline
+    ``# comment`` (after the last ``;`` too) that ``docker run --env-file``
+    passes through verbatim. The value is never quoted."""
+    stripped = connection_string.strip()
+    if stripped[:1] in ("'", '"') or stripped[-1:] in ("'", '"'):
+        return (
+            " It starts or ends with a quote character: quote the whole "
+            "value with one matching pair of quotes, or not at all."
+        )
+    if re.search(r"(?:\s|;)#", connection_string) or stripped.startswith("#"):
+        return (
+            " It looks like it carries an inline '# comment': docker run "
+            "--env-file passes the rest of the line through verbatim, so "
+            "put comments on their own line."
+        )
+    return ""
 
 
 def _connection_string_problem(connection_string: str, service_client) -> str | None:
@@ -368,7 +419,8 @@ class AzureBlobClient:
             reason = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
             raise ValueError(
                 f"KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage "
-                f"connection string ({reason[:200]}). {_CONN_STRING_HINT}"
+                f"connection string ({reason[:200]})."
+                f"{_connection_string_cause(connection_string)} {_CONN_STRING_HINT}"
             ) from None
         problem = _connection_string_problem(connection_string, self.service_client)
         if problem is not None:
@@ -572,6 +624,7 @@ class AzureBlobClient:
                 "overwrite": overwrite,
             },
         )
+        _warn_if_over_upload_limit(len(data), container, path_clean)
 
         try:
             # Get blob client
@@ -742,6 +795,9 @@ class AzureBlobClient:
             err = ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
             _mark_non_retryable(err, str(err))
             raise err
+        progress_callback = _check_progress_callback(
+            progress_callback, "download_stream", "AzureBlobClient"
+        )
 
         container = blob_ref.container
         path = blob_ref.path.lstrip("/")
@@ -941,6 +997,9 @@ class AzureBlobClient:
             >>> blob_ref = await client.upload_blob_stream("data", file_stream())
         """
         _check_upload_path(path)
+        progress_callback = _check_progress_callback(
+            progress_callback, "upload_stream", "AzureBlobClient"
+        )
 
         # Generate path if not provided (bare UUID, as in upload_blob).
         if not path:
@@ -985,7 +1044,13 @@ class AzureBlobClient:
                     except TypeError as chunk_error:
                         caller_errors.append(chunk_error)
                         raise
+                    before = bytes_uploaded
                     bytes_uploaded += len(chunk)
+                    if before <= UPLOAD_MAX_BYTES < bytes_uploaded:
+                        # Once per upload, when the stream first goes over.
+                        _warn_if_over_upload_limit(
+                            bytes_uploaded, container, path_clean, streaming=True
+                        )
                     if progress_callback:
                         try:
                             progress_callback(bytes_uploaded)

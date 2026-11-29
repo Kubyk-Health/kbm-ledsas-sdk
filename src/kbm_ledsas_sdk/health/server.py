@@ -123,6 +123,27 @@ def _bind_failure(host: str, port: int, error: OSError) -> str:
     )
 
 
+async def check_can_listen(host: str, port: int) -> None:
+    """Fail fast, before any command is received, when the health server
+    could not listen on ``host:port``: the address is opened the way the
+    server opens it and closed at once (no connection is accepted). The
+    service connects to the broker only after this, so a port that is in
+    use stops the start before a command is taken and given back (each
+    give-back counts toward the queue's delivery limit). Raises
+    :class:`HealthServerStartFailure` after one ERROR, with the same text
+    as the server's own start. Port 0 (disabled): nothing to check."""
+    if port == 0:
+        return
+    try:
+        probe = await asyncio.get_running_loop().create_server(asyncio.Protocol, host, port)
+    except OSError as e:
+        message = _bind_failure(host, port, e)
+        logger.error(message)
+        raise HealthServerStartFailure(message) from None
+    probe.close()
+    await probe.wait_closed()
+
+
 def _host_port(host: str, port: int) -> str:
     """``host:port`` as written in a URL: an IPv6 address in brackets
     (``[::1]:8090``), so the logged ``http://`` address can be used as is."""
@@ -158,6 +179,49 @@ class _HealthRequestHandler(web_protocol.RequestHandler):
     (see the module notes above)."""
 
     __slots__ = ()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """aiohttp's set-up of a new connection, with its TCP keep-alive
+        option set here instead, where a failure is expected: a probe client
+        that gave up (its timeout passed while the event loop was blocked)
+        has closed the connection before it is set up, and on some systems
+        (macOS) setting the option on such a socket fails with EINVAL.
+        aiohttp would let that error reach the event loop, which logs it as
+        an ERROR with a traceback for every such probe; here it is one DEBUG
+        line, and the connection then ends as one the client closed."""
+        keepalive = getattr(self, "_tcp_keepalive", None)
+        if keepalive is None:  # pragma: no cover - an aiohttp without the option
+            try:
+                super().connection_made(transport)
+            except OSError as e:
+                self._client_already_gone(transport, e)
+            return
+        self._tcp_keepalive = False
+        try:
+            super().connection_made(transport)
+        finally:
+            self._tcp_keepalive = keepalive
+        if not keepalive:
+            return
+        sock = transport.get_extra_info("socket")
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError as e:
+            self._client_already_gone(transport, e)
+
+    @staticmethod
+    def _client_already_gone(transport: asyncio.BaseTransport, error: OSError) -> None:
+        http_logger.debug(
+            "Health server: a connection closed by its client before it was "
+            "set up (%s); closing it",
+            getattr(error, "strerror", None) or type(error).__name__,
+        )
+        try:
+            transport.close()
+        except Exception:  # pragma: no cover - closing a closed transport
+            pass
 
     def handle_error(
         self,

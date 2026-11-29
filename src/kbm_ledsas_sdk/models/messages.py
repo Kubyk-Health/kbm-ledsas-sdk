@@ -30,7 +30,7 @@ def _check_envelope_type(message: Any, expected: str) -> None:
         )
 
 
-class Command(_ValidatedCopyModel):
+class Command(_ValidatedCopyModel, frozen=True):
     """
     Command message from the caller to the service.
 
@@ -72,7 +72,7 @@ class Command(_ValidatedCopyModel):
         return f"Command(name={self.envelope.name!r}, message_id={self.envelope.message_id!r})"
 
 
-class Response(_ValidatedCopyModel):
+class Response(_ValidatedCopyModel, frozen=True):
     """
     Response message from the service to the caller.
 
@@ -128,7 +128,7 @@ class Response(_ValidatedCopyModel):
         return f"Response(name={self.envelope.name!r}, has_error={has_error}, message_id={self.envelope.message_id!r})"
 
 
-class Status(_ValidatedCopyModel):
+class Status(_ValidatedCopyModel, frozen=True):
     """
     Status update message from the service to the caller.
 

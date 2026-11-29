@@ -7,10 +7,10 @@ consumes commands from RabbitMQ, runs the handler, and
 (optionally) publishes the response back to the caller.
 
 Quick Start:
-    A minimal service (the README's "Quick start" has the complete one,
-    with blob input and output in fixed containers and the
-    KBM_LEDSAS_ALLOWED_CONTAINERS allowlist; the SDK API reference,
-    https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md, has the full API):
+    A minimal service (the README's "Quickstart" has the complete one,
+    with blob input and output in fixed containers, and says when to set
+    the KBM_LEDSAS_ALLOWED_CONTAINERS allowlist; the SDK API reference,
+    https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md, has the full API):
 
     import logging
     import kbm_ledsas_sdk
@@ -61,7 +61,7 @@ The service also exposes liveness/readiness HTTP endpoints at
 ``http://127.0.0.1:${KBM_LEDSAS_HEALTH_PORT:-8090}/health`` and ``/ready``
 (loopback only by default; set ``KBM_LEDSAS_HEALTH_HOST=0.0.0.0`` to
 bind on all interfaces). See the SDK API reference
-(https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md) for the full API.
+(https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md) for the full API.
 """
 
 from . import errors, models
@@ -70,7 +70,7 @@ from .blob.operations import BlobOperations
 from .runtime.context import ExecutionContext
 from .utils.logging import json_log_formatter
 
-__version__ = "0.3.6"
+__version__ = "0.3.7"
 
 __all__ = [
     "ServiceApp",

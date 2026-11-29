@@ -49,10 +49,10 @@ def _checked_user_message(user_message: object) -> "str | None":
 
 
 class ArgumentTypeError(TypeError, ValueError):
-    """An argument of the wrong type given to an SDK registration call (a
-    command name that is not a string, a check timeout that is not a
-    number). A ``TypeError``, as Python raises for a wrong type, and also a
-    ``ValueError``, as these calls raised before, so either ``except``
+    """An argument of the wrong type given to an SDK call (a command name
+    that is not a string, a check timeout that is not a number, a blob
+    ``path`` that is not a string). A ``TypeError``, as Python raises for a wrong type, and also
+    a ``ValueError``, as these calls raised before, so either ``except``
     catches it."""
 
 
@@ -68,7 +68,7 @@ class ContainerNotAllowed(PermissionError):
 
     def __init__(self, message: str, container: str) -> None:
         super().__init__(_checked_text(type(self).__name__, "message", message))
-        self.container = _checked_text(type(self).__name__, "container", container)
+        self.container: str = _checked_text(type(self).__name__, "container", container)
 
     def __reduce__(self) -> "tuple[object, ...]":
         # Pickle / copy re-create it with both arguments (the default

@@ -32,7 +32,16 @@ class _TextValuedEnum(Protocol):
     (``class Stage(Enum): DONE = "done"``), as ``emit_status`` accepts it
     for ``stage`` and ``note``. A type checker infers ``value`` from the
     members, so an ``IntEnum`` member is a type error, as it is refused at
-    run time. For typing only: the run-time check is ``_status_text``."""
+    run time; ``name``, ``_name_`` and ``_value_`` (which every ``Enum``
+    member has) make an object that only has a ``value`` attribute a type
+    error too, as it is refused at run time. For typing only: the run-time
+    check is ``_status_text``."""
+
+    _name_: str
+    _value_: Any
+
+    @property
+    def name(self) -> str: ...
 
     @property
     def value(self) -> str: ...
@@ -58,7 +67,10 @@ def _status_text(field: str, value: object, allowed: str) -> str | None:
         return value
     if isinstance(value, enum.Enum) and isinstance(value.value, str):
         return value.value
-    err = TypeError(f"emit_status() takes {field} as {allowed}, got {type(value).__name__}")
+    err = TypeError(
+        f"emit_status() takes {field} as {allowed}, got {type(value).__name__} "
+        f"(an Enum member whose value is a str is accepted too)"
+    )
     _mark_non_retryable(err, str(err))
     raise err
 
@@ -213,7 +225,8 @@ class ExecutionContext:
         An ``Enum`` member whose value is a ``str`` is accepted for
         ``stage`` and ``note`` and sent as that value (a ``StrEnum`` member
         is a ``str``); an ``Enum`` whose values are not text, such as an
-        ``IntEnum``, is refused, and is a type error for a type checker.
+        ``IntEnum``, is refused, and is a type error for a type checker,
+        as is an object that only has a ``value`` attribute.
 
         Raises:
             TypeError: If ``stage`` is not a ``str``, ``note`` is neither

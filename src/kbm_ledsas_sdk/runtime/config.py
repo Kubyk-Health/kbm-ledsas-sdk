@@ -83,7 +83,7 @@ def _int_env(name: str, default: str) -> int:
     """
     raw = _env(name, default)
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         if raw == "":
             # Set but empty (``KBM_LEDSAS_PREFETCH=`` in a .env file): refused
@@ -93,7 +93,45 @@ def _int_env(name: str, default: str) -> int:
                 f"{name}={os.getenv(name, default)!r} is empty: unset it to use "
                 f"the default ({default}) or give a whole number"
             ) from None
-        raise ValueError(f"{name}={os.getenv(name, default)!r} is not a valid integer") from None
+        # An inline comment (``KBM_LEDSAS_PREFETCH=10 # per worker`` in an
+        # env file) is read as part of the value: name it.
+        hint = (
+            ": the value holds an inline '#' comment, which is read as part "
+            "of the value; put the comment on a line of its own"
+            if re.search(r"(?:^|\s)#", raw)
+            else ""
+        )
+        raise ValueError(
+            f"{name}={os.getenv(name, default)!r} is not a valid integer{hint}"
+        ) from None
+    if not _ASCII_WHOLE_NUMBER.fullmatch(raw):
+        # ``int()`` also reads digits of other scripts (``"٦٠"`` is 60),
+        # ``_`` separators and a leading ``+``. Still read, as before; one
+        # WARNING per setting says how to write it.
+        _warn_integer_form_once(name, value)
+    return value
+
+
+# The written form of a whole-number setting: ASCII digits, optional "-".
+_ASCII_WHOLE_NUMBER = re.compile(r"-?[0-9]+")
+_integer_form_warned: set = set()
+
+
+def _warn_integer_form_once(name: str, value: int) -> None:
+    """One WARNING per process and setting whose whole number is written
+    in a form other than ASCII digits (the value is read as ``value``)."""
+    if name in _integer_form_warned:
+        return
+    _integer_form_warned.add(name)
+    _logger.warning(
+        "%s is read as %d, but it is not written with the ASCII digits "
+        "0-9 only (digits of another script, a '_' or a '+'). Write it as "
+        "%d: a future release will refuse any other form.",
+        name,
+        value,
+        value,
+        extra={"setting": name},
+    )
 
 
 def _bool_env(name: str, default: str = "false") -> bool:

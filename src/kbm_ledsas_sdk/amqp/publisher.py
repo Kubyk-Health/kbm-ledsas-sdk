@@ -171,12 +171,15 @@ def _build_publisher_channel_class(base: Any) -> Any:
                 self._channel = None
                 raise
             # Reopened: reset the explicit-close marker the way the installed
-            # aio-pika keeps it (a future from 9.5, a bool before).
-            closed = self._closed
+            # aio-pika keeps it (a future from 9.5, a bool before). A marker
+            # of any other kind (or none) is left as the library keeps it:
+            # replacing it with a bool would break a library that reads it
+            # differently.
+            closed = getattr(self, "_closed", None)
             if isinstance(closed, asyncio.Future):
                 if closed.done():
                     self._closed = asyncio.get_running_loop().create_future()
-            else:
+            elif isinstance(closed, bool):
                 self._closed = False
 
         async def _on_close(self, closing: asyncio.Future) -> Any:
@@ -264,6 +267,14 @@ def _classify_publish_error(e: BaseException) -> tuple[bool, str | None]:
     if isinstance(e, ValueError) and "Max length exceeded" in str(e):
         return True, "exchange name exceeds AMQP 127-byte protocol limit"
     return False, None
+
+
+def _connection_lost(e: BaseException) -> bool:
+    """True when a publish failed because the broker connection was lost
+    (or the broker did not answer), as the consumer classifies it, except a
+    plain ``RuntimeError``: the client library's connection-error set holds
+    it, but here it is more likely a fault that needs its traceback."""
+    return type(e) is not RuntimeError and is_broker_unreachable(e)
 
 
 def _channel_closed(channel: Any) -> bool:
@@ -553,6 +564,17 @@ class AMQPPublisher:
                     exchange_name,
                     extra=_command_fields(response.envelope),
                 )
+            elif _connection_lost(e):
+                # The connection was lost while
+                # running (a broker restart): the transport reports it once,
+                # as one line without a traceback.
+                logger.debug(
+                    "publish_response: broker connection lost (%s); reply_to=%r "
+                    "(upper layer reports it)",
+                    type(e).__name__,
+                    exchange_name,
+                    extra=_command_fields(response.envelope),
+                )
             else:
                 logger.error(
                     "Failed to publish response message",
@@ -677,6 +699,17 @@ class AMQPPublisher:
                     "publish_status: %s; reply_to=%r "
                     "(upper layer will log; status is best-effort)",
                     reason,
+                    exchange_name,
+                    extra=_command_fields(status.envelope),
+                )
+            elif _connection_lost(e):
+                # The connection was lost while
+                # running (a broker restart): the transport reports it once,
+                # as one line without a traceback.
+                logger.debug(
+                    "publish_status: broker connection lost (%s); reply_to=%r "
+                    "(upper layer reports it)",
+                    type(e).__name__,
                     exchange_name,
                     extra=_command_fields(status.envelope),
                 )

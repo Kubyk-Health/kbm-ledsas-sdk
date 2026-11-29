@@ -40,13 +40,21 @@ import random
 import re
 import signal
 import sys
+import weakref
 from collections.abc import AsyncIterator, Callable, Coroutine
-from typing import Any, TypeVar, cast
+from types import FrameType, TracebackType
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import ValidationError
 
 from .health.checks import CheckResult, HealthCheckRegistry, _check_registration
-from .health.server import HealthServer, HealthServerStartFailure, _deployment_id, _host_port
+from .health.server import (
+    HealthServer,
+    HealthServerStartFailure,
+    _deployment_id,
+    _host_port,
+    check_can_listen,
+)
 from .models.messages import Command
 from .runtime.config import SDKConfig, _shown_setting, describe_config_errors, service_name_problem
 from .runtime.context import ExecutionContext
@@ -59,6 +67,7 @@ from .transport.factory import create_transport
 from .utils.logging import (
     SecretMaskFilter,
     _command_fields,
+    broker_record_reported,
     install_root_handler,
     masked_logger,
     setup_logging,
@@ -129,12 +138,22 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
 
     def filter(self, record: logging.LogRecord) -> bool:
         # Decide on the record as the library logged it, then remove
-        # credentials from the text of a record that is kept.
-        keep = self._keep(record)
-        if keep:
-            self._scrub_credentials(record)
-            self._MASK.filter(record)
-        return keep
+        # credentials from the text of a record that is kept. Runs inside
+        # the client library's own code (its reader callback, its reconnect
+        # loop): it never raises, and a record whose classification fails is
+        # kept (masked; the mask fails closed), never dropped.
+        try:
+            keep = self._keep(record)
+            if keep:
+                self._scrub_credentials(record)
+                self._MASK.filter(record)
+            return keep
+        except Exception:
+            try:
+                self._MASK.filter(record)
+            except Exception:  # pragma: no cover - the mask fails closed itself
+                pass
+            return True
 
     def _keep(self, record: logging.LogRecord) -> bool:
         # A routine broker restart or shutdown: aiormq logs the broker's
@@ -164,6 +183,19 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
         ):
             record.levelno = logging.WARNING
             record.levelname = logging.getLevelName(logging.WARNING)
+        # During a broker outage the SDK logs one WARNING (connection lost)
+        # and one INFO (reconnected). The client library's WARNINGs about
+        # the same events (the broker's close of the connection, a
+        # connection it found stuck by the heartbeat, each reconnect
+        # attempt) go to DEBUG while the SDK reports that outage,
+        # and are written only where the library's logger lets DEBUG
+        # through. Its ERRORs, and any record outside such an outage, keep
+        # their level.
+        if self._is_reported_outage_record(record):
+            record.levelno = logging.DEBUG
+            record.levelname = logging.getLevelName(logging.DEBUG)
+            if not logging.getLogger(record.name).isEnabledFor(logging.DEBUG):
+                return False
         # aiormq logs every failed connection attempt as
         # "error when creating transport: <error>" (no exc_info). At startup
         # the transport reports the same failure as one clean line, and
@@ -231,6 +263,84 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
             and cls._message_starts_with(record, "Cancelling cause reader exited abnormally")
             and isinstance(exc, (ConnectionError, OSError, asyncio.IncompleteReadError, EOFError))
         )
+
+    # The client library's records about an outage the SDK reports itself:
+    # (logger, message template prefix, event). Matched on the template, so
+    # the URL and the cause in the arguments do not matter.
+    _OUTAGE_RECORDS = (
+        ("aiormq.connection", "Unexpected connection close from remote", "close"),
+        # A heartbeat-detected outage: no frame within the heartbeat grace
+        # time, so the library closes the connection itself (the SDK logs
+        # the outage WARNING for that close).
+        ("aiormq.connection", "Server connection %r was stuck", "close"),
+        ("aio_pika.robust_connection", 'Connection attempt to "%s" failed', "reconnect"),
+        ("aio_pika.robust_connection", 'Connection attempt to "%s" cancelled', "reconnect"),
+    )
+
+    @classmethod
+    def _is_reported_outage_record(cls, record: logging.LogRecord) -> bool:
+        """A WARNING of the client library about a broker connection
+        event the SDK reports in its own records (see
+        ``broker_record_reported``). The broker's close of the connection is
+        a WARNING here already (aiormq 6.x logs it as an ERROR, relabelled
+        above)."""
+        if record.levelno != logging.WARNING or not isinstance(record.msg, str):
+            return False
+        if cls._is_reader_exit_record(record):
+            # aiormq 7.x: an abrupt loss (the broker killed, the TCP
+            # connection cut). The record names no connection: it is the one
+            # whose reader task ended (see _reader_exit_connection). A reader
+            # error that is not a lost connection (a malformed frame) is not
+            # an outage record and keeps its level and traceback.
+            exc = record.exc_info[1] if record.exc_info else None
+            if exc is None or not cls._is_reader_connection_loss(record, exc):
+                return False
+            connection = cls._reader_exit_connection(record)
+            return connection is not None and broker_record_reported("close", connection)
+        args = record.args if isinstance(record.args, tuple) else ()
+        if not args:
+            return False
+        for name, prefix, kind in cls._OUTAGE_RECORDS:
+            if record.name == name and record.msg.startswith(prefix):
+                return broker_record_reported(kind, args[0])
+        return False
+
+    _READER_EXIT = "Cancelling cause reader exited abnormally"
+
+    @classmethod
+    def _is_reader_exit_record(cls, record: logging.LogRecord) -> bool:
+        return (
+            record.name == "aiormq.connection"
+            and isinstance(record.msg, str)
+            and record.msg.startswith(cls._READER_EXIT)
+        )
+
+    @staticmethod
+    def _reader_exit_connection(record: logging.LogRecord) -> object:
+        """The protocol connection whose reader-exit record is being
+        logged: the ``self`` of the library function that logs it
+        (``record.funcName``), found on the call stack, which the filter
+        runs on. None when it is not there (the record is then kept)."""
+        func = getattr(record, "funcName", None)
+        if not func:
+            return None
+        frame: FrameType | None
+        try:
+            frame = sys._getframe(1)
+        except Exception:  # pragma: no cover - no frame support
+            return None
+        try:
+            for _ in range(40):
+                if frame is None:
+                    return None
+                code = frame.f_code
+                if code.co_name == func and frame.f_globals.get("__name__") == record.name:
+                    return frame.f_locals.get("self")
+                frame = frame.f_back
+            return None
+        finally:
+            # No reference cycle through the frames of the logging call.
+            del frame
 
     @staticmethod
     def _message_starts_with(record: logging.LogRecord, prefix: str) -> bool:
@@ -354,6 +464,15 @@ H = TypeVar("H", bound=HandlerFunc)
 C = TypeVar("C", bound=Callable[[], object])
 
 
+# The latest refused handler registration, reported as one line if it
+# reaches sys.excepthook (see ServiceApp._report_if_uncaught): a weak
+# reference to the app and the error's identity (id, type, message), so
+# neither the error nor its traceback frames are kept alive by it.
+_uncaught_registration: "tuple[weakref.ReferenceType[Any], int, type, str] | None" = None
+# The hook the SDK installed (None: none installed).
+_installed_hook: "Callable[..., None] | None" = None
+
+
 class ServiceApp:
     """
     Main application class for LEDSAS SDK services.
@@ -405,7 +524,14 @@ class ServiceApp:
         problem = service_name_problem(service_name)
         if problem is not None:
             error_class = TypeError if not isinstance(service_name, str) else ValueError
-            raise error_class(f"ServiceApp(service_name={_shown_setting(service_name)}): {problem}")
+            error = error_class(
+                f"ServiceApp(service_name={_shown_setting(service_name)}): {problem}"
+            )
+            # Reported like a refused registration if nothing catches it:
+            # one "Configuration error" line, no traceback (see
+            # _report_if_uncaught).
+            self._report_if_uncaught(error)
+            raise error
         self._service_name: str = service_name
         self.registry: HandlerRegistry = HandlerRegistry()
         self.config: SDKConfig | None = None
@@ -435,6 +561,10 @@ class ServiceApp:
         # second SIGTERM / SIGINT cancels the running handlers.
         self._active_tasks: set[asyncio.Task[Any]] = set()
         self._stop_signals = 0
+        # Commands whose running handler was cancelled during the shutdown
+        # (a second stop signal, or a broker that can no longer be reached):
+        # the drain's closing line counts them.
+        self._cancelled_at_shutdown = 0
         # The command tasks whose handler is running (inside
         # registry.execute). A second stop signal cancels only these: a task
         # whose handler has returned is sending its reply or settling its
@@ -442,6 +572,10 @@ class ServiceApp:
         # once shutdown has begun), so a command that was answered is never
         # given back and run again.
         self._tasks_in_handler: set[asyncio.Task[Any]] = set()
+        # The command tasks holding a worker slot (see _worker_slot): the
+        # drain's first line counts these as running, the other active
+        # tasks as given back unstarted.
+        self._tasks_with_worker: set[asyncio.Task[Any]] = set()
         # "<name> <message_id>" of each task in _tasks_in_handler, for the
         # record that names the handlers cancelled when the connection is
         # lost while stopping (_drain_active_tasks).
@@ -461,12 +595,15 @@ class ServiceApp:
         overrides it for the queue and the logs)."""
         return self._service_name
 
-    @service_name.setter
-    def service_name(self, value: object) -> None:
-        raise AttributeError(
-            "ServiceApp.service_name is read-only: pass the name to "
-            "ServiceApp(service_name=...), or set KBM_LEDSAS_SERVICE_NAME"
-        )
+    if not TYPE_CHECKING:
+        # Defined at run time only (for the message below): a type checker
+        # sees a read-only property and flags an assignment.
+        @service_name.setter
+        def service_name(self, value: object) -> None:
+            raise AttributeError(
+                "ServiceApp.service_name is read-only: pass the name to "
+                "ServiceApp(service_name=...), or set KBM_LEDSAS_SERVICE_NAME"
+            )
 
     @property
     def _stop_starting_commands(self) -> bool:
@@ -499,13 +636,95 @@ class ServiceApp:
         # Checked now, not when decorating: ``@app.handler`` without
         # parentheses (or a name that is not a string) would otherwise
         # return the inner decorator and register nothing.
-        _check_command_name_and_version(command_name, version)
+        try:
+            _check_command_name_and_version(command_name, version)
+        except (TypeError, ValueError) as e:
+            self._report_if_uncaught(e)
+            raise
 
         def decorator(func: H) -> H:
-            self.registry.register(command_name, version, func)
+            try:
+                self.registry.register(command_name, version, func)
+            except (TypeError, ValueError) as e:
+                self._report_if_uncaught(e)
+                raise
             return func
 
         return decorator
+
+    def _report_if_uncaught(self, error: BaseException) -> None:
+        """A refused registration (``@app.handler``, ``@app.liveness_check``,
+        ``@app.readiness_check``) or a refused ``ServiceApp(service_name=...)``
+        is raised where the module is imported, so nothing catches it and
+        Python would print a traceback through the decorator. If ``error`` is not caught, it is reported like a
+        configuration error at start instead: one ERROR line with its
+        message (the full traceback with ``KBM_LEDSAS_DEBUG=1``); the exit
+        code stays 1.
+
+        Only Python's default hook is replaced for that error: a hook the
+        application installed before (an error reporter, for example) is
+        called after the ERROR line, for this error too. Any other uncaught
+        exception goes to the hook that was installed before, unchanged.
+        One SDK hook per process (none is added when a later hook already
+        wraps it); it reports the latest refused registration only, once."""
+        global _uncaught_registration, _installed_hook
+        _uncaught_registration = (
+            weakref.ref(self),
+            id(error),
+            type(error),
+            str(error),
+        )
+        current = sys.excepthook
+        if _installed_hook is not None and (
+            current is _installed_hook or current is not sys.__excepthook__
+        ):
+            # Ours is installed, or a later hook was installed over it
+            # (it wraps ours or replaced it on purpose): leave the chain.
+            return
+        previous = current
+
+        def hook(
+            exc_type: "type[BaseException]",
+            value: BaseException,
+            traceback: "TracebackType | None",
+        ) -> None:
+            global _uncaught_registration, _installed_hook
+            pending = _uncaught_registration
+            app = pending[0]() if pending is not None else None
+            if (
+                pending is None
+                or app is None
+                or id(value) != pending[1]
+                or type(value) is not pending[2]
+                or str(value) != pending[3]
+            ):
+                previous(exc_type, value, traceback)
+                return
+            # Reported once: the identity is dropped and, if this hook is
+            # still the installed one, the one before it is put back.
+            _uncaught_registration = None
+            if sys.excepthook is hook:
+                sys.excepthook = previous
+                _installed_hook = None
+            try:
+                app._ensure_sdk_logging()
+                if _is_truthy(_read_env("KBM_LEDSAS_DEBUG")):
+                    logger.error(
+                        "Configuration error: %s",
+                        value,
+                        exc_info=(exc_type, value, traceback),
+                    )
+                else:
+                    logger.error("Configuration error: %s", value)
+            except Exception:  # pragma: no cover - never lose the error
+                previous(exc_type, value, traceback)
+                return
+            if previous is not sys.__excepthook__:
+                # The application's own hook sees the error too.
+                previous(exc_type, value, traceback)
+
+        _installed_hook = hook
+        sys.excepthook = hook
 
     def liveness_check(self, name: str, timeout: float | None = None) -> Callable[[C], C]:
         """
@@ -526,10 +745,18 @@ class ServiceApp:
             def event_loop_responsive():
                 return True  # reaching here proves the event loop runs
         """
-        _check_registration(name, timeout, "liveness_check")
+        try:
+            _check_registration(name, timeout, "liveness_check")
+        except (TypeError, ValueError) as e:
+            self._report_if_uncaught(e)
+            raise
 
         def decorator(func: C) -> C:
-            self.liveness_checks.register(name, func, timeout=timeout)
+            try:
+                self.liveness_checks.register(name, func, timeout=timeout)
+            except (TypeError, ValueError) as e:
+                self._report_if_uncaught(e)
+                raise
             return func
 
         return decorator
@@ -557,10 +784,18 @@ class ServiceApp:
             async def _():
                 return await db.ping()
         """
-        _check_registration(name, timeout, "readiness_check")
+        try:
+            _check_registration(name, timeout, "readiness_check")
+        except (TypeError, ValueError) as e:
+            self._report_if_uncaught(e)
+            raise
 
         def decorator(func: C) -> C:
-            self.readiness_checks.register(name, func, timeout=timeout)
+            try:
+                self.readiness_checks.register(name, func, timeout=timeout)
+            except (TypeError, ValueError) as e:
+                self._report_if_uncaught(e)
+                raise
             return func
 
         return decorator
@@ -683,10 +918,14 @@ class ServiceApp:
                 }
             )
             if exc_qualname in _expected_startup_errors:
+                # The exit line names the class by its short name
+                # (``TransportUnavailable``), not by the module path the
+                # SDK keeps the class in.
+                reason_class = type(e).__name__
                 logger.error(
                     "ServiceApp exiting (startup failure already "
                     "reported above). Reason class: %s",
-                    exc_qualname,
+                    reason_class,
                 )
                 exit_code = 1
             else:
@@ -704,7 +943,13 @@ class ServiceApp:
         log_format = (_read_env("KBM_LEDSAS_LOG_FORMAT") or "json").lower()
         if log_format not in ("json", "text"):
             log_format = "json"
-        service_name = (_read_env("KBM_LEDSAS_SERVICE_NAME") or "") or self.service_name
+        # A constructor that refused its service_name has none (see
+        # __init__): only KBM_LEDSAS_SERVICE_NAME can name the service then.
+        name = (_read_env("KBM_LEDSAS_SERVICE_NAME") or "") or getattr(self, "_service_name", "")
+        # Only a valid name is stamped on the records: an invalid
+        # KBM_LEDSAS_SERVICE_NAME is quoted (escaped) by the error itself,
+        # and the service never ran under it.
+        service_name = name if service_name_problem(name) is None else None
         try:
             setup_logging(log_level="INFO", log_format=log_format, service_name=service_name)
         except Exception:  # pragma: no cover - never block the error line
@@ -812,6 +1057,7 @@ class ServiceApp:
 
         # Create and start transport
         self.transport = create_transport(self.config)
+        self.registry.reply_size_warn_bytes = getattr(self.transport, "reply_size_warn_bytes", None)
         # The command names this service handles, before the transport
         # starts (an optional hook; the default does nothing).
         if isinstance(self.transport, Transport):
@@ -824,6 +1070,10 @@ class ServiceApp:
         if self._shutdown_event.is_set():
             self._log_stopped_before_start()
             return
+        # The health address is checked before the transport starts (and
+        # with it the consumer): a port the health server cannot listen on
+        # stops the start before a command is received.
+        await check_can_listen(self.config.health_host, self.config.health_port)
         if not await self._start_transport():
             return
         logger.info("Transport started successfully")
@@ -968,6 +1218,7 @@ class ServiceApp:
             len(running),
             extra={"cancelled_commands": len(running)},
         )
+        self._cancelled_at_shutdown += len(running)
         for task in running:
             task.cancel()
 
@@ -1010,10 +1261,13 @@ class ServiceApp:
         # A command the transport handed over at the moment shutdown was
         # requested: never started, so it is given back with the others.
         leftover: Command | None = None
+        # The pending wait for the next command (cancelled in the cleanup
+        # below if the loop itself is cancelled while it waits).
+        next_cmd: asyncio.Task[Command] | None = None
 
         try:
             while True:
-                next_cmd: asyncio.Task[Command] = asyncio.create_task(
+                next_cmd = asyncio.create_task(
                     cast("Coroutine[Any, Any, Command]", sub_iter.__anext__()),
                     name="sdk-next-command",
                 )
@@ -1062,6 +1316,16 @@ class ServiceApp:
                     await shutdown_wait
                 except asyncio.CancelledError:
                     pass
+            # The loop task itself was cancelled while it waited for the
+            # next command: cancel that wait too, as the stop path above
+            # does, so no pending task is left behind. asyncio.wait does not
+            # raise the task's own CancelledError (only a new cancellation
+            # of this task); its outcome is then retrieved.
+            if next_cmd is not None and not next_cmd.done():
+                next_cmd.cancel()
+                await asyncio.wait({next_cmd})
+            if next_cmd is not None and next_cmd.done() and not next_cmd.cancelled():
+                next_cmd.exception()
 
             # From here on no command that is still waiting for a worker is
             # started: it could neither reply nor be acknowledged reliably,
@@ -1085,9 +1349,40 @@ class ServiceApp:
 
             # Wait for active tasks to complete
             if active_tasks:
-                logger.info(f"Waiting for {len(active_tasks)} active tasks to complete...")
+                # Only the commands holding a worker are running; the others
+                # were waiting for one and are given back without running
+                # (named by the "Gave back" line below).
+                running_now = sum(1 for t in active_tasks if t in self._tasks_with_worker)
+                unstarted_now = len(active_tasks) - running_now
+                if unstarted_now:
+                    logger.info(
+                        "Waiting for %d running command(s) to complete; %d "
+                        "not started are given back...",
+                        running_now,
+                        unstarted_now,
+                        extra={
+                            "running_commands": running_now,
+                            "unstarted_commands": unstarted_now,
+                        },
+                    )
+                else:
+                    logger.info(
+                        "Waiting for %d running command(s) to complete...",
+                        running_now,
+                        extra={"running_commands": running_now},
+                    )
                 await self._drain_active_tasks(set(active_tasks))
-                logger.info("All active tasks completed")
+                if self._cancelled_at_shutdown:
+                    # Not "completed": the cancelled ones were given back
+                    # without a reply (their own record said so).
+                    logger.info(
+                        "All active tasks ended; %d of them cancelled and "
+                        "given back without a reply",
+                        self._cancelled_at_shutdown,
+                        extra={"cancelled_commands": self._cancelled_at_shutdown},
+                    )
+                else:
+                    logger.info("All active tasks completed")
             if self._released_unstarted:
                 shown = self._released_unstarted[:20]
                 more = len(self._released_unstarted) - len(shown)
@@ -1153,6 +1448,7 @@ class ServiceApp:
                 f" (and {more} more)" if more > 0 else "",
                 extra={"cancelled_commands": len(running)},
             )
+            self._cancelled_at_shutdown += len(running)
             for task in running:
                 task.cancel()
 
@@ -1240,9 +1536,14 @@ class ServiceApp:
         frees a worker (which can take up to KBM_LEDSAS_HANDLER_TIMEOUT).
         """
         acquired = await self._wait_for_worker(semaphore)
+        task = asyncio.current_task() if acquired else None
+        if task is not None:
+            self._tasks_with_worker.add(task)
         try:
             yield acquired
         finally:
+            if task is not None:
+                self._tasks_with_worker.discard(task)
             if acquired:
                 semaphore.release()
 

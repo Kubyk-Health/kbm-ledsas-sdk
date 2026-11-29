@@ -239,6 +239,50 @@ def warn_prefetch_below_concurrency(config: SDKConfig) -> None:
     )
 
 
+_PAYLOAD_SETTING = "KBM_LEDSAS_MAX_PAYLOAD_BYTES"
+
+
+def warn_payload_setting_above_message_limit(config: SDKConfig) -> None:
+    """One WARNING when ``KBM_LEDSAS_MAX_PAYLOAD_BYTES`` is set to a value
+    above the documented limit of one command (10 MiB, see
+    :mod:`runtime.limits`) or to 0 (no SDK limit). A future release lets
+    the setting only lower the limit and refuses to start with such a
+    value. The default (16 MiB, left unset) is not warned on: a future
+    release's default is the documented limit."""
+    from ..runtime import limits
+    from ..runtime.config import SDKConfig
+
+    value = _setting(config, "max_payload_bytes")
+    if value is None:
+        return
+    default = SDKConfig.model_fields["max_payload_bytes"].default
+    explicit = (os.environ.get(_PAYLOAD_SETTING) or "").strip() != ""
+    if not explicit and value == default:
+        return
+    if value != 0 and value <= limits.MESSAGE_MAX_BYTES:
+        return
+    if value == 0:
+        shown = "0 (no SDK limit)"
+    elif value % (1 << 20) == 0:
+        shown = f"{value} ({_mib(value)})"
+    else:  # not a whole MiB: a rounded size would read as the limit itself
+        shown = f"{value} bytes"
+    logger.warning(
+        "%s=%s lets in commands above the documented limit of one command, "
+        "%s (envelope and payload together): %s at start. Set it to %d or "
+        "less, or leave it unset, and send large data in a blob",
+        _PAYLOAD_SETTING,
+        shown,
+        _mib(limits.MESSAGE_MAX_BYTES),
+        limits.FUTURE_REFUSAL,
+        limits.MESSAGE_MAX_BYTES,
+        extra={
+            "max_payload_bytes": value,
+            "message_limit_bytes": limits.MESSAGE_MAX_BYTES,
+        },
+    )
+
+
 # Credential-free examples: the error text is logged through the SDK's
 # secret masker, which would turn a user:password example into "***".
 _MISSING_RABBITMQ_URL = (
@@ -251,7 +295,7 @@ _MISSING_BLOB_CONN_STRING = (
 )
 _SEE_ENV_VARS = (
     'See "Environment Variables" in the SDK API reference '
-    "(https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md#environment-variables)."
+    "(https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md#environment-variables)."
 )
 
 
@@ -276,12 +320,15 @@ def build_transport(config: SDKConfig) -> Transport:
     that can exceed the container's memory limit, see
     :func:`warn_memory_bound`, about a handler timeout longer than the
     broker's default consumer_timeout, see
-    :func:`warn_long_handler_timeout`, and about a prefetch that caps the
-    concurrency, see :func:`warn_prefetch_below_concurrency`)."""
+    :func:`warn_long_handler_timeout`, about a prefetch that caps the
+    concurrency, see :func:`warn_prefetch_below_concurrency`, and about a
+    ``KBM_LEDSAS_MAX_PAYLOAD_BYTES`` above the documented command limit,
+    see :func:`warn_payload_setting_above_message_limit`)."""
     warn_unknown_settings()
     warn_memory_bound(config)
     warn_long_handler_timeout(config)
     warn_prefetch_below_concurrency(config)
+    warn_payload_setting_above_message_limit(config)
     missing = missing_connection_settings(config)
     if missing:
         raise ValueError(" ".join(missing))

@@ -28,7 +28,7 @@ _ISO_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
 _M = TypeVar("_M", bound="_ValidatedCopyModel")
 
 
-class _ValidatedCopyModel(BaseModel):
+class _ValidatedCopyModel(BaseModel, frozen=True):
     """A model whose copies are checked like a new one: pydantic's
     ``model_copy(update=...)`` (and ``copy.replace()`` and the deprecated
     ``copy(update=...)``, which use it) would set the updated fields
@@ -75,7 +75,7 @@ class _ValidatedCopyModel(BaseModel):
         return self.model_copy(update=changes)
 
 
-class Envelope(_ValidatedCopyModel):
+class Envelope(_ValidatedCopyModel, frozen=True):
     """
     Fixed envelope for all LEDSAS messages.
 

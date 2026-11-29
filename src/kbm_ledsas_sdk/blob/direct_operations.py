@@ -14,6 +14,7 @@ from kbm_ledsas_sdk.blob.azure_client import DEFAULT_CHUNK_SIZE, AzureBlobClient
 from kbm_ledsas_sdk.blob.operations import (
     BlobOperations,
     BytesLike,
+    JSONUploadValue,
     JSONValue,
     _check_container,
     _check_overwrite,
@@ -46,12 +47,13 @@ def _refuse_blob_json(
     worth retrying.
 
     The blob's content is the problem, so every retry would fail the same
-    way: one concise ERROR line (no traceback) and a marker that makes the
-    SDK treat the error as Permanent if the handler lets it propagate. The
+    way: one concise WARNING line (no traceback) and a marker that makes the
+    SDK treat the error as Permanent if the handler lets it propagate (the
+    handler layer then logs the failure's one ERROR). The
     exception's type is unchanged. ``valid_json`` is True for content that is
     valid JSON Python's parser cannot read (too deep, too long a number).
     """
-    logger.error(
+    logger.warning(
         "Failed to parse blob as JSON: %s",
         detail,
         extra={"uri": blob_ref.uri, "error": detail},
@@ -215,7 +217,7 @@ class DirectBlobOperations(BlobOperations):
             overwrite: If True, replace an existing blob at ``path``.
                 Default False; set True for the idempotency-key replay
                 pattern (see it in the SDK API reference,
-                https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.6/docs/SDK_API_REFERENCE.md).
+                https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md).
 
         Returns:
             BlobRef of the uploaded blob (its URI carries ?versionId= when
@@ -258,7 +260,7 @@ class DirectBlobOperations(BlobOperations):
     async def upload_json(
         self,
         container: str,
-        obj: JSONValue,
+        obj: JSONUploadValue,
         path: str | None = None,
         overwrite: bool = False,
     ) -> BlobRef:
@@ -421,9 +423,9 @@ class DirectBlobOperations(BlobOperations):
             text = data.decode("utf-8")
         except UnicodeDecodeError as e:
             # Content problem, like non-JSON content in download_json: one
-            # ERROR line (no traceback) and the non-retryable marker. The
+            # WARNING line (no traceback) and the non-retryable marker. The
             # exception type is unchanged.
-            logger.error(
+            logger.warning(
                 "Failed to decode blob as UTF-8 text: %s",
                 e,
                 extra={"uri": blob_ref.uri, "error": str(e)},

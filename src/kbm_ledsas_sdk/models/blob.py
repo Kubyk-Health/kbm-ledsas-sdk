@@ -221,7 +221,32 @@ def _error_without_input(exc: ValidationError) -> ValidationError:
         )
 
 
-class BlobRef(BaseModel):
+_bytes_uri_warned = False
+# Said once per process when a BlobRef URI is given as bytes or bytearray
+# (BlobRef.from_uri(b"..."), BlobRef(uri=b"..."), model_validate): it is
+# decoded as UTF-8 text, and a future release refuses it. No value.
+BYTES_URI_WARNING_TEXT = (
+    "BlobRef: the URI was given as bytes or bytearray; it is decoded as "
+    "UTF-8 text. A future release of the SDK refuses it (a validation "
+    "error); pass a str."
+)
+
+
+def _warn_bytes_uri() -> None:
+    """One WARNING per process for a URI given as bytes (see
+    BYTES_URI_WARNING_TEXT)."""
+    global _bytes_uri_warned
+    if _bytes_uri_warned:
+        return
+    _bytes_uri_warned = True
+    # Imported here: the logging utilities are not needed by the model
+    # otherwise.
+    from ..utils.logging import masked_logger
+
+    masked_logger(__name__).warning(BYTES_URI_WARNING_TEXT)
+
+
+class BlobRef(BaseModel, frozen=True):
     """
     Reference to an Azure Blob Storage object.
 
@@ -288,6 +313,9 @@ class BlobRef(BaseModel):
         revalidate_instances="always",
     )
 
+    # bytes and bytearray are decoded into the URI (as UTF-8, by pydantic),
+    # with one WARNING per process: a future release refuses them (see
+    # _only_uri).
     uri: str = Field(
         ...,
         description="Azure Blob Storage URI in azblob://<container>/<path> format",
@@ -307,6 +335,8 @@ class BlobRef(BaseModel):
                     f"azblob://<container>/<path>?versionId=<version>"
                 )
             uri = data.get("uri")
+            if isinstance(uri, (bytes, bytearray)):
+                _warn_bytes_uri()
             if isinstance(uri, str):
                 # pydantic's own string check refuses a lone surrogate
                 # before validate_uri_format runs, with a message that
