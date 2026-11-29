@@ -85,21 +85,21 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   it to `10485760` or less, or leave it unset, and send large data in a blob.
 - **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
   leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
-- **A broker URL with an `@` after the first `/`, `?` or `#`** that follows `amqp://` /
-  `amqps://` (what a user name or password with an unencoded `@`, `/`, `?` or `#` looks like, and
-  what an unencoded `@` in the virtual host or in a query value looks like) gets one WARNING per
-  process at start (`KBM_LEDSAS_RABBITMQ_URL holds an '@' after a '/', '?' or '#'. ...`), which
-  names no part of the URL. It is used as in 0.3.6: the AMQP client library reads it as before.
-  No log record or error message names a host that may be part of the password, and each part of
-  the password between its `@`, `/`, `?` and `#` that is two characters or longer is masked where
-  an SDK text quotes it (a two-character part only where no letter or digit is next to it), as is
-  the whole password when it is six characters or longer. Every
-  decision the SDK takes about the broker's host uses the host the client library connects to: an
-  `amqp://` URL of this shape to a host that is not on this machine is refused at start, as in
-  0.3.6, now without naming the host. **Action:** encode the user name and password with
-  `urllib.parse.quote(value, safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:`
-  in a user name as `%3A`), write an `@` in the virtual host or in a query value as `%40`, and do
-  not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
+- **A broker URL with an `@` after the first `/`, `?` or `#`** that follows `amqp://` / `amqps://`
+  (what a user name or password with an unencoded `@`, `/`, `?` or `#` looks like, and what an
+  unencoded `@` in the virtual host or in a query value looks like) gets one WARNING per process at
+  start (`KBM_LEDSAS_RABBITMQ_URL holds an '@' after a '/', '?' or '#'. ...`), which names no part
+  of the URL. It is used as in 0.3.6: the AMQP client library reads it as before. No log record or
+  error message names a host that may be part of the password, and each part of the password between
+  its `@`, `/`, `?` and `#` that is two characters or longer is masked where an SDK text quotes it
+  (as written; a two-character part only where no letter or digit is next to it), as is the whole
+  password, also percent-encoded or decoded, when it is six characters or longer. Every decision the
+  SDK takes about the broker's host uses the host the client library connects to: an `amqp://` URL
+  of this shape to a host that is not on this machine is refused at start, as in 0.3.6, now without
+  naming the host. **Action:** encode the user name and password with `urllib.parse.quote(value,
+  safe='')` (`@` as `%40`, `/` as `%2F`, `?` as `%3F`, `#` as `%23`, `:` in a user name as `%3A`),
+  write an `@` in the virtual host or in a query value as `%40`, and do not set
+  `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
 - **An unencoded quote, angle bracket, square bracket or control character in the broker user name
   or password** (`"` as `%22`, `'` as `%27`, `<` as `%3C`, `>` as `%3E`, `[` as `%5B`, `]` as `%5D`,
   an ASCII control character as `%00`-`%1F` or `%7F`) gets one WARNING per process at start
