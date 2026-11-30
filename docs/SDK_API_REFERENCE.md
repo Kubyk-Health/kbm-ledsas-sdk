@@ -1841,10 +1841,12 @@ each one when it raises it. The same class raised by your own code
 (`TypeError`, `ValueError`, `errors.ArgumentTypeError`, ...) is an uncaught
 exception like any other: retried, then replied as `UnexpectedError`.
 For your own validation of a command, raise `errors.Permanent` (with a
-`user_message` for the caller). Three kinds are `Permanent` whoever
+`user_message` for the caller). Four kinds are `Permanent` whoever
 raises them: the validation error of an invalid blob URI given to
-`BlobRef`, `errors.ContainerNotAllowed`, and a storage HTTP 4xx (other
-than 408 and 429) from the storage client library.
+`BlobRef`, the validation error of an assignment to a field of an SDK
+model (`Envelope`, `BlobRef`, ...: they are read-only),
+`errors.ContainerNotAllowed`, and a storage HTTP 4xx (other than 408 and
+429) from the storage client library.
 
 **Secrets in these records are masked.** Exception text may quote a
 credential. Every record the SDK writes masks the secrets listed below, in
@@ -2455,10 +2457,11 @@ still surface.
 **The configuration does not print its credentials.** `repr()` of the
 broker URL and storage connection string the SDK holds shows
 `'**redacted**'` (also in `vars()` and `rich` views of `SDKConfig` and the
-SDK's own transport attributes); `str()` and comparisons give the value,
-and so does a JSON dump of a dict of the settings (`json.dumps(dict(config))`,
-`json.dumps(vars(config))`): never log the settings object or a dict of it
-(rule 4 of "Logging rule for your service").
+SDK's own transport attributes); `str()` and comparisons give the value.
+Only `repr()` is redacted: a JSON dump of `vars(config)` or `dict(config)`
+(`json.dumps(vars(config))`, `json.dumps(dict(config))`) writes the values,
+so never log the settings object or a dict of it (rule 4 of "Logging rule
+for your service").
 The client-library objects the transport holds keep the credentials: do
 not dump them (`rich.inspect(all=True)`, crash reporters that serialise
 locals).

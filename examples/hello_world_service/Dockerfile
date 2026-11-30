@@ -4,9 +4,10 @@
 # version; to freeze one image, pin it by digest (...-current@sha256:<digest>).
 # The digest the tag names now:
 #   docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'
-# A dependency bot (Renovate, Dependabot) can propose a new pinned digest when
-# a security rebuild is published: review it like any upgrade ("Base image" in
-# README.md).
+# A dependency bot (Renovate, Dependabot) can propose a new digest for such a
+# line. Check what yours proposes for this tag scheme before you rely on it (it
+# may also offer the tag of a newer SDK version), and review each change like
+# any upgrade ("Base image" in README.md).
 # To move the service to another SDK release, change the version in the tag,
 # and the digest too if you pinned one (with a digest, the tag is ignored).
 FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current

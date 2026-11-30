@@ -266,10 +266,18 @@ PIN_DOCS = [
 
 @pytest.mark.parametrize("rel", PIN_DOCS + ["examples/hello_world_service/Dockerfile"])
 def test_the_docs_show_how_to_pin_the_base_image_yourself(rel):
-    text = flat(read(rel).replace("\\\n", " ").replace("#   ", ""))
+    raw = read(rel).replace("\\\n", " ").replace("#   ", "")
+    text = flat(raw)
     assert INSPECT in text, rel
     if rel != "COMPATIBILITY.md":
         assert "Renovate" in text and "Dependabot" in text, rel
+    # This repository's dependabot.yml has no docker entry: how a bot treats the base
+    # image's tags is not shown here, so every mention of a bot carries the same hedge.
+    if "Renovate" in text or "Dependabot" in text:
+        hedge = flat(re.sub(r"^\s*#", " ", raw, flags=re.M)).lower()
+        assert "check what yours proposes for this tag scheme before you rely on it" in hedge, rel
+        assert "may also offer the tag of a newer sdk version" in hedge, rel
+        assert "review each change like any upgrade" in hedge, rel
     if rel.endswith("README.md"):
         assert f"FROM {BASE}:0.3.7-current@sha256:<digest>" in text, rel
 

@@ -181,8 +181,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   (`...:0.3.7-current@sha256:<digest>`). With a digest pin, an upgrade changes the digest too:
   Docker uses the digest and ignores the tag. `docker buildx imagetools inspect
   ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'` prints the
-  digest the tag names now, and a dependency bot (Renovate, Dependabot) can propose a new pinned
-  digest; review it like any upgrade. See "Pin the base image by digest yourself" in the [README](README.md#container-base-image).
+  digest the tag names now. A dependency bot (Renovate, Dependabot) can propose a new digest: check
+  what yours proposes for this tag scheme before you rely on it (it may also offer the tag of a
+  newer SDK version), and review each change like any upgrade. See "Pin the base image by digest yourself" in the [README](README.md#container-base-image).
 - The base image keeps setuptools, wheel and Python's bundled `ensurepip`: removing pip in your
   image removes only the installer the build uses. Do not create a virtual environment or run
   `ensurepip` in the image (that brings back old pip and setuptools releases with known
