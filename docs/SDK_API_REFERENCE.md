@@ -843,7 +843,9 @@ with the service running, as
 import asyncio, json, logging, os, re, sys, uuid
 from urllib.parse import urlsplit
 import aio_pika
+from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
 from pamqp import decode
+from pamqp.common import FieldTable
 
 # The AMQP client library logs its own copy of a connection error; the
 # recipe reports it in one line below.
@@ -855,19 +857,20 @@ def install_tolerant_decoders() -> None:
     # decoder refuses such a message and drops the connection, so the
     # recipe decodes them as the service does: each byte that is not UTF-8
     # is kept (surrogateescape), and the body can be replayed.
-    short_str, field_table = decode.METHODS["shortstr"], decode.METHODS["table"]
+    short_str, field_table = decode.short_str, decode.field_table
 
-    def tolerant_short_str(value):
+    def tolerant_short_str(value: bytes) -> tuple[int, str]:
         try:
             return short_str(value)
         except UnicodeDecodeError:
             return value[0] + 1, bytes(value[1:value[0] + 1]).decode("utf-8", "surrogateescape")
 
-    def tolerant_field_table(value):
+    def tolerant_field_table(value: bytes) -> tuple[int, FieldTable]:
         try:
             return field_table(value)
         except UnicodeDecodeError:
-            end, offset, data = 4 + int.from_bytes(value[0:4], "big"), 4, {}
+            data: FieldTable = {}
+            end, offset = 4 + int.from_bytes(value[0:4], "big"), 4
             while offset < end:
                 key_end = offset + 1 + value[offset]
                 key = bytes(value[offset + 1:key_end]).decode("utf-8", "surrogateescape")
@@ -894,9 +897,9 @@ REMOVE_UNREADABLE = False
 # this reply_to instead: "" sends no reply; or name a reply exchange you own.
 MISSING_REPLY_TO = ""
 
-def too_deep(value, limit=256) -> bool:
+def too_deep(value: object, limit: int = 256) -> bool:
     # The service dead-letters a body nested more than 256 levels on arrival.
-    stack = [(value, 1)]
+    stack: list[tuple[object, int]] = [(value, 1)]
     while stack:
         item, depth = stack.pop()
         if isinstance(item, (dict, list)):
@@ -906,7 +909,7 @@ def too_deep(value, limit=256) -> bool:
                          for child in (item.values() if isinstance(item, dict) else item))
     return False
 
-async def exchange_exists(connection, name: str) -> bool:
+async def exchange_exists(connection: AbstractConnection, name: str) -> bool:
     # On a channel of its own: a missing exchange closes the channel it is
     # checked on.
     channel = await connection.channel()
@@ -986,11 +989,12 @@ async def replay(url: str) -> None:
         # Only the messages in the queue now: a replayed command that fails
         # again is dead-lettered again, behind them, and this run does not
         # take it a second time.
-        waiting = dlq.declaration_result.message_count
+        waiting = dlq.declaration_result.message_count or 0
         replayed = 0
-        unreadable = []  # held (not acknowledged) until the end of the run
-        exists = {}  # reply_to exchange name -> whether it exists
-        gone = set()  # the reply_to exchanges that no longer exist
+        # held (not acknowledged) until the end of the run
+        unreadable: list[AbstractIncomingMessage] = []
+        exists: dict[str, bool] = {}  # reply_to exchange name -> whether it exists
+        gone: set[str] = set()  # the reply_to exchanges that no longer exist
         rerouted = 0
         for _ in range(waiting):
             message = await dlq.get(fail=False)

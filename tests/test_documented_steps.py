@@ -8,8 +8,10 @@
   image; no digest of an image that is not yet published is written down.
 - What the base image holds (Alpine's ``apk``, BusyBox's ``wget`` and ``nc``; the SDK from the
   release's wheel file) and why ``pydantic`` starts at 2.8.2.
-- The README's ``my_service.py`` and the API reference's complete programs pass
-  ``mypy --strict`` (skipped without mypy unless ``LEDSAS_REQUIRE_MYPY=1``).
+- Every complete program of the README and the API reference passes ``mypy --strict``
+  (skipped without mypy unless ``LEDSAS_REQUIRE_MYPY=1``): a block the text names a file for
+  ("Save this as `x.py`"), or one that starts with its imports and ends with ``app.run()`` or
+  ``asyncio.run(...)``, as the API reference defines its complete programs.
 - API reference claims checked against the code: the start error for unset connection
   settings, the body of a health check that returns a falsy value, the replay-safe
   ``upload_stream`` example.
@@ -353,27 +355,53 @@ HAVE_MYPY = (
 )
 
 
+SAVE_AS = re.compile(r"Save (?:this|it) as `([\w.-]+\.py)`")
+PROGRAM_END = re.compile(r"(?:app\.run\(\)|asyncio\.run\(.*\))\s*(?:#.*)?")
+
+
 def documented_programs() -> dict[str, str]:
-    quickstart = blocks(section(README, "Quickstart"), "python")[0]
-    ref = blocks(API_REF, "python")
-    complete = [b for b in ref if 'ServiceApp(service_name="complete-example")' in b]
-    health = [b for b in ref if 'ServiceApp(service_name="health-demo")' in b]
-    assert len(complete) == 1 and len(health) == 1
-    return {
-        "my_service.py": quickstart,
-        "complete_example.py": complete[0],
-        "health_demo.py": health[0],
-    }
+    """Every complete program of the README and the API reference, by the documents' own
+    definitions, keyed ``<document>:<line>:<file name>``."""
+    out = {}
+    for doc, text in (("README.md", README), ("docs/SDK_API_REFERENCE.md", API_REF)):
+        prev = 0
+        for m in re.finditer(r"^```(\w*)[^\n]*\n(.*?)^```[ \t]*$", text, re.M | re.S):
+            prose, lang, body = text[prev : m.start()], m.group(1), m.group(2)
+            prev = m.end()
+            if lang != "python":
+                continue
+            line = text.count("\n", 0, m.start()) + 1
+            named = SAVE_AS.findall(prose)
+            code = [ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            complete = (
+                bool(code)
+                and re.match(r"(?:import|from)\s", code[0]) is not None
+                and PROGRAM_END.fullmatch(code[-1].strip()) is not None
+            )
+            if named or complete:
+                out[f"{doc}:{line}:{named[-1] if named else 'program.py'}"] = body
+    return out
 
 
-@pytest.mark.parametrize("name", ["my_service.py", "complete_example.py", "health_demo.py"])
+PROGRAMS = documented_programs()
+
+
+def test_the_documented_programs_are_found():
+    names = sorted(key.rsplit(":", 1)[1] for key in PROGRAMS)
+    for name in ("my_service.py", "send_command.py", "replay_dlq.py"):
+        assert name in names, names
+    # the API reference's sender, complete example and custom-checks program
+    assert names.count("program.py") >= 3, names
+
+
+@pytest.mark.parametrize("name", sorted(PROGRAMS))
 def test_documented_programs_pass_mypy_strict(tmp_path, name):
     if not HAVE_MYPY:
         if os.environ.get("LEDSAS_REQUIRE_MYPY") == "1":
             pytest.fail("mypy is not installed (pip install -e '.[dev]')")
         pytest.skip("mypy not installed (pip install -e '.[dev]')")
-    path = tmp_path / name
-    path.write_text(documented_programs()[name], encoding="utf-8")
+    path = tmp_path / f"program_{name.split(':')[1]}.py"
+    path.write_text(PROGRAMS[name], encoding="utf-8")
     proc = subprocess.run(
         [
             sys.executable,
