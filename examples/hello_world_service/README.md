@@ -85,7 +85,7 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
 ```
 
 - **`KBM_LEDSAS_ALLOW_INSECURE_AMQP=1`** acknowledges cleartext `amqp://` to a host other than
-  loopback; use it only on a local Docker network, and `amqps://` everywhere else.
+  `localhost`, `127.0.0.1` or `::1`; use it only on a local Docker network, and `amqps://` everywhere else.
 - **`KBM_LEDSAS_HEALTH_HOST=0.0.0.0`** makes the health endpoints reachable through `-p`.
 - **Give it time to stop:** set `--stop-timeout` (as above), `docker stop -t`, Compose
   `stop_grace_period` or Kubernetes `terminationGracePeriodSeconds` above your longest handler

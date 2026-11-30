@@ -42,7 +42,7 @@ those resolved on the release day within the ranges above; the closure you insta
 |----------------|--------|----------------------|-----------------------------------|
 | **0.3.7**      | 3.11–3.13 | `1.0` | Drop-in from 0.3.6 for the public API and the wire, except the `pydantic` minimum (2.8.2): no public method removed; some log records change level or text, and new WARNINGs name values a future release refuses; see [UPGRADING.md](UPGRADING.md#upgrading-to-037-from-036) |
 | 0.3.6          | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
-| 0.3.5          | — | — | Not released; number skipped, no changes |
+| 0.3.5          | — | — | Not released; number skipped. Its changes are part of 0.3.6 |
 | 0.3.4          | — | — | Not released; number skipped, no changes |
 | 0.3.3          | 3.11–3.13 | `1.0` | Drop-in from 0.3.2, except for misconfigured reply routing |
 | 0.3.2          | 3.11–3.13 | `1.0` | First public release |

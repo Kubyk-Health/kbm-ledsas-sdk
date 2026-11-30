@@ -458,7 +458,7 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 | `KBM_LEDSAS_HEALTH_PORT` | Health server port (`0` off) | `8090` |
 | `KBM_LEDSAS_HEALTH_VERBOSE` | `true`: health bodies name the service, version and each check (for development) | `false` |
 | `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | Largest command body accepted and reply sent, in bytes (`0` off) | `16777216` |
-| `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `1`: cleartext `amqp://` to a host other than loopback, and `no_verify_ssl`, give a WARNING instead of stopping the start | `0` |
+| `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `1`: cleartext `amqp://` to a host other than `localhost`, `127.0.0.1` or `::1`, and `no_verify_ssl`, give a WARNING instead of stopping the start | `0` |
 | `KBM_LEDSAS_DEPLOYMENT_ID` | `deployment_id` in `/health` and `/ready`; wins over its older alias `KBM_LASTCOMMITID`. The SDK sets neither | *(optional)* |
 | `KBM_LASTCOMMITID` | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank | *(optional)* |
 

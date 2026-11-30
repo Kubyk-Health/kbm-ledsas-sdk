@@ -122,6 +122,29 @@ or text. The
   frame) keeps its WARNING and traceback. The 0.3.6 entry said one WARNING and one INFO; 0.3.6 also
   wrote those library WARNINGs. An alert rule or log search on those library lines stops matching.
   **Action:** alert on the SDK's `Lost the connection to the AMQP broker` WARNING.
+- **A storage connection string that starts or ends with an unmatched quote gets one WARNING; a
+  future release refuses it at start.** `KBM_LEDSAS_BLOB_CONN_STRING` with a quote at its start or
+  end that is not part of a matching pair gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING
+  starts or ends with a quote character that is not part of a matching pair: ...`), which names no
+  part of the value. Earlier releases started with it silently, and every storage call then
+  failed. **Action:** quote the whole value with one matching pair of quotes, or not at all.
+- **A blob URI or upload path that ends with whitespace gets one WARNING; a future release refuses
+  it.** `azblob://data/report.json ` or `path="report "` is accepted as before (the blob name keeps
+  it), with one WARNING per process (`A blob URI or upload path ends with whitespace; ...`), which
+  names no value. Leading whitespace is already refused. **Action:** remove it.
+- **A handler result shaped like an error reply gets one WARNING.** A returned `"error"` value with
+  the keys `code`, `message` and `retryable` is sent as a successful result, as before, with one
+  WARNING per process for each command name and version (`Handler for <name> v<version> returned a
+  result whose "error" value has the keys code, message and retryable, ...`): a caller that tells
+  an error reply from a result by that shape takes it for a failure. **Action:** raise
+  `errors.Permanent` or `errors.Retryable` to reply an error, or name the key otherwise.
+- **The test double `MockBlobOperations` checks the upload arguments as `ctx.blob` does; what
+  `ctx.blob` refuses but the test double accepted gets one WARNING, and a future release refuses
+  it.** A `path` that is not a string, an `overwrite` that is not a bool and `data` that is not
+  bytes are still accepted, with one WARNING per call and argument that names the argument and
+  never its value (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
+  (...)`). **Action:** fix the test that triggers the
+  WARNING.
 
 ### Added
 
@@ -142,6 +165,14 @@ or text. The
   "Logging"): six rules that keep patient health information, secrets and whole objects out of
   your service's logs, the SDK records that carry exception text and blob URIs, and how to tell us
   if a log held such data.
+- One WARNING (once per process for each command name) when a handler times out while threads it
+  started with `asyncio.to_thread` or `loop.run_in_executor` still run, with their count (field
+  `running_threads`): such threads cannot be cancelled, so a retry may run while they do. When the
+  service stops with such threads running, it logs `Waiting for N worker thread(s) ...` before it
+  waits for them.
+- One INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set: commands up to 16 MiB are
+  accepted (the default), and a future release lowers the default to the documented limit of one
+  command, 10 MiB (`set it to 10485760 to apply that limit now`). The default is unchanged.
 
 ### Changed
 
@@ -218,6 +249,33 @@ or text. The
 - Typing: `ServiceApp.service_name` and the fields of `BlobRef`, `Envelope`, `Command`, `Response`
   and `Status` are read-only for type checkers too (they already were at run time); `upload_json`
   accepts dicts with non-`str` keys, as `json.dumps` writes them.
+- One argument type error for every SDK call: a wrong-typed argument raises
+  `errors.ArgumentTypeError` everywhere (the `ctx.blob` uploads' `data`, `overwrite`, `container`,
+  `path`, `stream` and its chunks, `upload_json`'s root, `upload_text`'s text, `download_stream`'s
+  `chunk_size`, `blob_ref`, `ctx.emit_status`'s `stage`, `progress` and `note`, a health check that
+  is not callable, `ServiceApp(service_name=...)`). It is a `TypeError` and a `ValueError`, so an
+  `except TypeError` (or, for `chunk_size`, `except ValueError`) written for an earlier release
+  still catches it. A value of the right type that is out of range is still a `ValueError`.
+- The cleartext refusal no longer calls a loopback address other than `localhost`, `127.0.0.1` or
+  `::1` (such as `127.0.0.2`) "non-loopback": `amqp:// to host '127.0.0.2' would transmit
+  credentials in cleartext: only localhost, 127.0.0.1 and ::1 are exempt from this check. ...`
+  (with `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1`: `amqp:// to host 127.0.0.2 (only localhost, 127.0.0.1
+  and ::1 are exempt from the cleartext check) — ...`). The refusal itself is unchanged, and so is
+  the text for any other host.
+- A broker URL in quotes followed by an inline `# comment` in an env file
+  (`KBM_LEDSAS_RABBITMQ_URL="amqp://..." # broker` read by `docker run --env-file`) is refused with
+  a message that names the comment (`It looks like it carries an inline '# comment' after the
+  closing quote: ...`) instead of the quote hint.
+- Typing: `ExecutionContext.emit_status` names a public type, `stage: str | TextValuedEnum` and
+  `note: str | TextValuedEnum | None`, importable as
+  `kbm_ledsas_sdk.runtime.context.TextValuedEnum`; `pyright --verifytypes kbm_ledsas_sdk
+  --ignoreexternal` reports 100% type completeness (the module loggers and a few attributes are
+  annotated).
+- The test double `MockBlobOperations` raises its argument errors before anything is stored, and
+  raises what `ctx.blob` raises for `upload_text` text that is not a `str`, an `upload_stream`
+  source that is not an async iterable or a chunk that is not bytes, and a `download_stream`
+  `chunk_size` that is not a positive integer; a path with one leading `/` is accepted, as by
+  `ctx.blob`.
 
 ### Fixed
 
@@ -314,6 +372,11 @@ or text. The
   the event loop runs the command again from its first attempt; a readiness probe sees a broker
   that stops answering only after the heartbeat timeout; never log the settings object or a dict
   of it.
+- Docs: the API reference says which error constructors refuse a message that is not a `str`
+  (`Retryable`, `Permanent`, `DeadlineExceeded`, `SDKError`, and `ContainerNotAllowed` also for its
+  `container`; `ArgumentTypeError` takes its arguments as `TypeError` does), and that `user_message`,
+  `stage` and `note` reach the caller as written, control and bidirectional characters included: a
+  caller that displays them must escape them itself.
 
 ### Security
 
@@ -340,6 +403,23 @@ or text. The
   before connecting, with how to percent-encode it, name the broker only by host and port, and
   name only the class of a storage error. They print the reply's text with control characters
   escaped. **Action:** if you copied one of them, copy it again.
+- A broker URL with an `@` after its first `/`, `?` or `#` (an `@` in a query value, the virtual
+  host or the fragment, or a password with an unencoded `/`, `?` or `#`) is logged as
+  `amqp://***:***@<host withheld>`: the text after the last `@` is no longer shown either, because
+  it may be part of a query value, the virtual host or the password rather than the host. Earlier
+  releases showed it in the host position, so a query value such as `?connection_name=team@<text>`
+  was logged and reported as the host. The URL is still used as the AMQP client library reads it,
+  with the WARNING of the first upgrade note. **Action:** none; write an `@` in the virtual host or
+  the query as `%40`.
+- The SDK's log formatters no longer write the connection settings in clear: `json_log_formatter()`
+  and both `KBM_LEDSAS_LOG_FORMAT` formats write the broker URL and the storage connection string of
+  the configuration as `**redacted**` when a record carries them as a field (`extra={"config":
+  dict(config)}`), inside a nested value, as a message argument or as the message itself, and the
+  broker password and the storage account key as `***` in every text of the record (the message,
+  every field, an exception's text and the traceback). Code that reads the values gets the
+  real ones, as before. **Action:** do not pass `dict(config)` or `vars(config)` to `json.dumps` or
+  another serializer: they hold the real values; use `config.model_dump()` (it redacts both
+  settings) or `repr(config)`.
 
 ## [0.3.6] - 2026-10-20
 
@@ -516,7 +596,7 @@ changes and input that was never valid is now refused: read the upgrade notes an
 
 ## [0.3.5]
 
-Not released; number skipped, no changes.
+Not released; number skipped. Its changes are part of 0.3.6.
 
 ## [0.3.4]
 

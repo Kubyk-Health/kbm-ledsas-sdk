@@ -100,9 +100,9 @@ How every value is read:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `TypeError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
+| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
 | `KBM_LEDSAS_RABBITMQ_URL` | Required | RabbitMQ connection URL (see "Transport security") |
-| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
+| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair (`DefaultEndpointsProtocol=...;"`) gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
 | `KBM_LEDSAS_ALLOWED_CONTAINERS` | _(unset)_ | Comma-separated containers `ctx.blob` may use (`input,results`); see "Container allowlist". Unset, empty or blank: no restriction. |
 | `KBM_LEDSAS_CONTAINER` | `dev` | Informational: logged at startup as `default_container`. The `ctx.blob.upload_*` methods always take an explicit `container` and never read it. To use it as your output container, read it yourself: `os.getenv` returns the raw value: under `docker run --env-file` a quoted value keeps its quotes, so remove surrounding whitespace and one matched pair of quotes as the SDK does: `v = os.getenv("KBM_LEDSAS_CONTAINER", "").strip(); v = v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v; container = v or "dev"`. |
 | `KBM_LEDSAS_PREFETCH` | `10` | AMQP prefetch count (`1` to `1000`): commands received and held at once (see "Memory"). Handlers running at once are at most `min(KBM_LEDSAS_PREFETCH, KBM_LEDSAS_CONCURRENCY)`; below `KBM_LEDSAS_CONCURRENCY` the SDK logs one WARNING at start (`KBM_LEDSAS_PREFETCH=1 is below KBM_LEDSAS_CONCURRENCY=4: ... at most 1 handler(s) run at once ...`). |
@@ -115,8 +115,8 @@ How every value is read:
 | `KBM_LEDSAS_HEALTH_PORT` | `8090` | HTTP port for `/health` and `/ready` (`0` disables; at most `65535`). A port in use stops the service at start (see "Behavior under failure"). |
 | `KBM_LEDSAS_HEALTH_HOST` | `127.0.0.1` | Health server bind address: an IPv4 or IPv6 address or a host name. Write an IPv6 address without brackets (`::`, `::1`). Anything else (`999.1.1.1`, `[::]`) stops the start with one `Configuration error` line. `0.0.0.0` is what a container orchestrator's HTTP probes need; the SDK then logs one INFO line that the port is reachable from the network (a WARNING if `KBM_LEDSAS_HEALTH_VERBOSE` is also on). |
 | `KBM_LEDSAS_HEALTH_VERBOSE` | `false` | If `true`, health responses include SDK version, service name and per-check status (fingerprintable; for development). |
-| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. Set above `10485760` (10 MiB, the documented limit of one command, envelope and payload together) or to `0`, it gets one WARNING at start (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of one command, 10 MiB ...`): a future release lets this setting only lower that limit and refuses to start with such a value. Left unset, it is not warned on. |
-| `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `0` | If `1` (or `true`), downgrade the refusal of cleartext `amqp://` to a non-loopback host, and of `no_verify_ssl`, to a WARNING (see "Transport security"). |
+| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. Set above `10485760` (10 MiB, the documented limit of one command, envelope and payload together) or to `0`, it gets one WARNING at start (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of one command, 10 MiB ...`): a future release lets this setting only lower that limit and refuses to start with such a value. Left unset, it is not warned on; one INFO at start says what applies (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A future release lowers the default to the documented limit of one command, 10 MiB (envelope and payload together); set it to 10485760 to apply that limit now`). |
+| `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `0` | If `1` (or `true`), downgrade the refusal of cleartext `amqp://` to a host other than `localhost`, `127.0.0.1` or `::1`, and of `no_verify_ssl`, to a WARNING (see "Transport security"). |
 | `KBM_LEDSAS_TENANT` | _(unset)_ | Optional tenant for topology names (see "AMQP Topology"). Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. |
 | `KBM_LEDSAS_DEBUG` | `0` | If `1` (or `true`), print the full traceback of a configuration error at start instead of the one-line message. |
 | `KBM_LEDSAS_CONNECT_TIMEOUT` | `15` | Seconds one connection attempt to the broker may take (`1` to `300`), at start and on every reconnect. The SDK first logs `Connecting to the AMQP broker at amqp://***:***@<host>:<port>/ (timeout 15s, heartbeat 60s)` (the URL's user name and password, every value of its query string and its fragment are masked: `amqps://***:***@host:5671/vhost?heartbeat=***`). A broker that does not answer fails the start within this time (`Could not connect to the AMQP broker at ...: no answer within 15s (KBM_LEDSAS_CONNECT_TIMEOUT) ...`, then the closing ERROR line `ServiceApp exiting (startup failure already reported above). Reason class: ...` and exit code 1) instead of after the operating system's 75 s to 2+ minutes. |
@@ -150,7 +150,10 @@ on their own line.
 Each refusal below stops the start with one `Configuration error` line
 that never repeats the URL's user name or password. The cleartext
 refusal names the host (`amqp:// to non-loopback host 'broker.example'
-would transmit credentials in cleartext. ...`), except for a URL whose
+would transmit credentials in cleartext. ...`; for a loopback address
+other than `localhost`, `127.0.0.1` and `::1`, such as `127.0.0.2`: `amqp://
+to host '127.0.0.2' would transmit credentials in cleartext: only
+localhost, 127.0.0.1 and ::1 are exempt from this check. ...`), except for a URL whose
 host cannot be told apart from its credentials: its refusals name no part
 of the URL (see "Credentials in the URL must be percent-encoded" below). A
 refused `?cafile=`, `?certfile=` or `?keyfile=` names the path it was
@@ -231,7 +234,10 @@ given.
   uses the host the client library connects to. In every log record and
   error message that quotes a broker URL, everything between `amqp://` /
   `amqps://` and the last `@` is masked, even when the text around it
-  holds quotes or angle brackets.
+  holds quotes or angle brackets, and, when an `@` follows the first `/`,
+  `?` or `#`, nothing after it is shown either: the URL is written
+  `amqp://***:***@<host withheld>` (the text after the last `@` may be part
+  of a query value, the virtual host or the password, not the host).
 - **A backslash in the user name, password or host** stops the start when
   the installed AMQP client library refuses such a URL (the one this
   release resolves does): one `Configuration error: KBM_LEDSAS_RABBITMQ_URL
@@ -245,7 +251,10 @@ given.
   or whitespace is refused (`Configuration error: KBM_LEDSAS_RABBITMQ_URL
   ...`). The message names the usual causes: an unmatched quote, and an
   inline `# comment`, which `docker run --env-file` passes through
-  verbatim (put comments on their own line).
+  verbatim (put comments on their own line). A value in quotes followed by
+  an inline comment (`KBM_LEDSAS_RABBITMQ_URL="amqp://..." # broker` in an
+  env file) names the comment: `It looks like it carries an inline '#
+  comment' after the closing quote: ...`.
 
 ---
 
@@ -393,7 +402,7 @@ handler's result, which may have an `error` key of its own:
 `{"valid": false, "error": "field x missing"}` is a success. In Python:
 `error = payload.get("error")`, then the reply failed when
 `isinstance(error, dict) and {"code", "message", "retryable"} <=
-error.keys()`. Do not return an `error` value of that shape, or the caller takes your result for a failure. Raise instead (see "Error Handling").
+error.keys()`. Do not return an `error` value of that shape, or the caller takes your result for a failure. Raise instead (see "Error Handling"). Such a result is still sent as a success, with one WARNING per process for each command name and version (`Handler for <name> v<version> returned a result whose "error" value has the keys code, message and retryable, the shape of the SDK's error reply: ...`).
 
 **Invalid envelopes are dead-lettered without a reply.** A command whose
 envelope fails validation (a `deadline` before `sent_at`, an invalid
@@ -1380,7 +1389,7 @@ async def handle(ctx, req: dict) -> dict:
 
 ### Methods
 
-#### `async emit_status(stage: str | Enum, progress: float, note: str | Enum | None = None) -> None`
+#### `async emit_status(stage: str | TextValuedEnum, progress: float, note: str | TextValuedEnum | None = None) -> None`
 
 Report progress to the caller: a status message to the `reply_to`
 exchange with routing key `status` (none without `reply_to`).
@@ -1398,18 +1407,23 @@ on.
 - `note` (str, optional): Human-readable status message
 
 The configured secrets (see "Secrets in these records are masked") are masked in `stage` and
-`note`; other text is sent as written.
+`note`; other text is sent as written, control and bidirectional
+characters included (the SDK's own log records escape them, the message
+to the caller does not): a caller that displays `stage` or `note` must
+escape them itself.
 
 An `Enum` member whose value is a `str` (`class Stage(Enum): DOWNLOADING
 = "downloading"`) is accepted for `stage` and `note` and sent as that
-value. A type checker reports an `IntEnum` member (or any `Enum` with
+value. Its type in the signature, `TextValuedEnum`, is importable for your
+own annotations: `from kbm_ledsas_sdk.runtime.context import
+TextValuedEnum`. A type checker reports an `IntEnum` member (or any `Enum` with
 values that are not text) as an error, as the call refuses it.
 
 **Raises** (before anything is published; uncaught, replied as
 `Permanent`, not retried):
-- `TypeError` if `stage` is not a `str`, or `note` is neither `None` nor a `str`
+- `errors.ArgumentTypeError` (a `TypeError`) if `stage` is not a `str`, or `note` is neither `None` nor a `str`
   (`emit_status() takes stage as a str, got int`; pass `str(n)` for a number).
-- `ValueError` if `progress` is outside `[0.0, 1.0]`; `TypeError` if it
+- `ValueError` if `progress` is outside `[0.0, 1.0]`; `errors.ArgumentTypeError` if it
   is not a number (`True` and `False` too).
 - `ValueError` if `stage` or `note` holds a lone surrogate (see
   "Payload": **Text**).
@@ -1461,7 +1475,10 @@ container before anything is sent (see "Container allowlist").
   separate segments with `/`); no empty segment (`a//b`, or more than one
   leading `/`); no `.` or `..` segment; no `/` at the end (`dir/`). Any
   other character (letters, digits, `/`, `-`, `_`, `.`, spaces, `%`,
-  non-ASCII letters) is accepted. An invalid path raises `ValueError`
+  non-ASCII letters) is accepted. A path that ends with whitespace is
+  kept as written, with one WARNING per process (`A blob URI or upload path
+  ends with whitespace; ...`); a future release refuses it, as it refuses
+  leading whitespace. An invalid path raises `ValueError`
   **before anything is written**; a `path` that is not a string raises
   `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError`
   (an `except ValueError` still catches it).
@@ -1470,7 +1487,7 @@ container before anything is sent (see "Container allowlist").
   for the idempotency-key replay pattern (see "Examples — `message_id` vs
   `idempotency_key` for output paths" above). Any value
   but `True` or `False` (`"false"`, `"no"`, `0`, `None`) raises
-  `TypeError`: `overwrite` is not `True` or `False` (`overwrite must be
+  `errors.ArgumentTypeError`, a `TypeError` (`overwrite must be
   True or False, got str`). Nothing is written (convert text first, e.g.
   `overwrite=value.lower() == "true"`).
 
@@ -1632,7 +1649,7 @@ large files.
 **Raises:**
 - `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`):
   a `path` that is not a string, before anything is sent to storage.
-- `TypeError`: a chunk of another type
+- `errors.ArgumentTypeError` (a `TypeError`): a chunk of another type
   (`upload_stream() got a chunk of type str; the stream must yield bytes`).
   A `str` chunk is refused too. The upload stops and the blob is not
   written; `Permanent` when uncaught.
@@ -1680,8 +1697,10 @@ coroutine: read the iterator it returns with `async for` (no `await`).
   download_stream is not callable ...`) before anything is read from
   storage; a future release refuses it with a `TypeError`.
 
-**Raises:** the download errors; `ValueError` if `chunk_size` is not a
-positive integer. Argument errors are raised at the first iteration.
+**Raises:** the download errors; `errors.ArgumentTypeError` (a
+`TypeError` that is also a `ValueError`) if `chunk_size` is not an `int`
+(`True` and `1.5` too), `ValueError` if it is below 1. Argument errors are
+raised at the first iteration.
 
 **Example:**
 ```python
@@ -1707,7 +1726,8 @@ not what the SDK's own calls raise:
 
 | Raised by `ctx.blob` / `ctx.emit_status` | Exception class | If your handler does not catch it |
 |---|---|---|
-| An invalid argument (wrong type, a `progress` outside `[0.0, 1.0]`, an invalid container or path, text with a lone surrogate, ...) | `TypeError` or `ValueError` | `Permanent`, not retried |
+| An argument of the wrong type (a `path` or `container` that is not a `str`, an `overwrite` that is not a bool, `data` that is not bytes, a `chunk_size` that is not an `int`, ...) | `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`) | `Permanent`, not retried |
+| An invalid value of the right type (a `progress` outside `[0.0, 1.0]`, an invalid container or path, text with a lone surrogate, ...) | `ValueError` | `Permanent`, not retried |
 | An invalid blob URI | `pydantic.ValidationError` (a `ValueError`) | `Permanent`, not retried |
 | Content `download_json` / `download_text` cannot decode, or JSON whose root is not an object or an array (`download_json`) | `json.JSONDecodeError`, `UnicodeDecodeError`, `ValueError` (all `ValueError`), `RecursionError` | `Permanent`, not retried |
 | `upload_json` given something other than a dict or a list | `TypeError` | `Permanent`, not retried |
@@ -1862,6 +1882,7 @@ traceback and in its stack.
 |--------|----------|
 | the user name and password of a URL of any scheme (everything before the `@` that ends them, also with an unencoded `#`, `?` or `/` in the password) | `amqp://***:***@host`, `https://***:***@host` |
 | every query value and the fragment of a broker URL (`amqps://host/?password=***`) | `amqps://***:***@host:5671/?heartbeat=***` |
+| a broker URL with an `@` after its first `/`, `?` or `#` (an `@` in a query value, the virtual host or the fragment; a password with an unencoded `/`, `?` or `#`): the text after its last `@` too, which may not be the host | `amqp://***:***@<host withheld>` |
 | `AccountKey=` / `account_key=`, `SharedAccessSignature=`, `SharedAccessKey=`, `Password=` / `Pwd=` values, quoted or not | `AccountKey="***"`, `'account_key': '***'` |
 | a `Bearer` token | `Authorization: Bearer ***` |
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
@@ -1879,7 +1900,9 @@ records the SDK writes when you configure no logging (see "When you
 configure no logging yourself"). An error reply's internal message (sent
 when no `user_message` is set and `KBM_LEDSAS_GENERIC_ERRORS` is off) is
 masked the same way. The configured secrets are masked in a
-`user_message` too; other text in it is sent as written. A handler's
+`user_message` too; other text in it is sent as written, control and
+bidirectional characters included: a caller that displays an error
+reply's `message` must escape them itself. A handler's
 result is sent as returned.
 
 ### `errors.Retryable`
@@ -1990,16 +2013,22 @@ errors.ContainerNotAllowed(message: str, container: str)
   `Processing failed` with `KBM_LEDSAS_GENERIC_ERRORS=true`); the allowed
   list is never sent to the caller.
 
-Wrong-typed arguments to `@app.handler`, `@app.liveness_check` and
-`@app.readiness_check` (a command name that is not a string, a timeout
-that is not a number) raise `errors.ArgumentTypeError`, a `TypeError`
-that is also a `ValueError`, so an existing `except ValueError` still
-catches it.
+One rule for wrong-typed arguments: every SDK call (the `ctx.blob` calls,
+`ctx.emit_status`, `@app.handler`, `@app.liveness_check`,
+`@app.readiness_check` and `ServiceApp(service_name=...)`) refuses an
+argument of the wrong type (a command name that is not a string, a timeout
+that is not a number, a check that is not callable, an `overwrite` that is
+not a bool, ...): they raise `errors.ArgumentTypeError`, a `TypeError` that
+is also a `ValueError`, so an existing `except TypeError` or `except
+ValueError` still catches it. A value of the right type that is out of
+range raises `ValueError`.
 
-Every error constructor refuses a `message` (and `ContainerNotAllowed` a
-`container`) that is not a `str` with a `TypeError`
+`errors.Retryable`, `errors.Permanent`, `errors.DeadlineExceeded` (and
+`errors.SDKError`) refuse a `message`, and `errors.ContainerNotAllowed` a
+`message` or a `container`, that is not a `str` with a `TypeError`
 (`Permanent: message must be a str, got int`); raised in a handler, it is
-replied as `Permanent` and not retried.
+replied as `Permanent` and not retried. `errors.ArgumentTypeError` takes
+its arguments as `TypeError` does.
 
 ---
 
@@ -2058,10 +2087,16 @@ small.
 Cancelling a handler stops only its coroutine. Work it started with
 `asyncio.to_thread(...)` or in an executor **keeps running** after the
 timeout: it uses CPU and memory for a result nobody receives, holds an
-executor thread, and the retry starts a second copy beside it. At
-shutdown the process exits only once such threads have finished (after
-`ServiceApp shutdown complete`). A subprocess also keeps running unless the handler
-stops it. For work that can outlast `KBM_LEDSAS_HANDLER_TIMEOUT`, make it
+executor thread, and the retry starts a second copy beside it. When a
+handler times out while such threads still run, the SDK logs one WARNING
+(once per process for each command name) with their count (`N thread(s)
+of the default executor still running after a handler timeout: work
+started with asyncio.to_thread or loop.run_in_executor cannot be cancelled,
+...`, field `running_threads`). At shutdown the process exits only once such
+threads have finished: with any still running, the SDK logs `Waiting for N
+worker thread(s) started with asyncio.to_thread or loop.run_in_executor
+...` (field `running_threads`) before `ServiceApp shutdown complete`. A
+subprocess also keeps running unless the handler stops it. For work that can outlast `KBM_LEDSAS_HANDLER_TIMEOUT`, make it
 stoppable:
 
 - **A flag the worker checks.** Pass a `threading.Event`, check it between
@@ -2457,11 +2492,17 @@ still surface.
 **The configuration does not print its credentials.** `repr()` of the
 broker URL and storage connection string the SDK holds shows
 `'**redacted**'` (also in `vars()` and `rich` views of `SDKConfig` and the
-SDK's own transport attributes); `str()` and comparisons give the value.
-Only `repr()` is redacted: a JSON dump of `vars(config)` or `dict(config)`
-(`json.dumps(vars(config))`, `json.dumps(dict(config))`) writes the values,
-so never log the settings object or a dict of it (rule 4 of "Logging rule
-for your service").
+SDK's own transport attributes), and so does `config.model_dump()`. The
+SDK's log formatters (`json_log_formatter()` and both `KBM_LEDSAS_LOG_FORMAT`
+formats) write the two settings as `**redacted**` too, in a record's fields
+(`extra={"config": dict(config)}`), in nested values, in message arguments
+and as the message itself, and write the broker password and the storage
+account key as `***` in every text of the record (the message, every
+field, an exception's text and the traceback). `str()` and comparisons give the value,
+and so does a JSON dump of `vars(config)` or `dict(config)`
+(`json.dumps(vars(config))`, `json.dumps(dict(config))`) in your own code:
+never log the settings object or a dict of it through another formatter
+or serializer (rule 4 of "Logging rule for your service").
 The client-library objects the transport holds keep the credentials: do
 not dump them (`rich.inspect(all=True)`, crash reporters that serialise
 locals).
@@ -2855,6 +2896,12 @@ rejects:
   ending in `/` (`azblob://data/dir/`);
 - any constructor argument but `uri`: `BlobRef(uri=..., version_id="v1")`
   raises. To pin a version, put it in the URI (`?versionId=<id>`).
+
+A blob name that ends with whitespace (`azblob://data/report.json `) is
+accepted and keeps it, with one WARNING per process (`A blob URI or upload
+path ends with whitespace; it is kept as part of the blob name ...`), which
+names no value; a future release refuses it, as it refuses leading
+whitespace. The same holds for an upload `path`.
 
 Messages never quote the query, fragment or user info of the rejected
 value (they show `scheme://host/path?<redacted>`); `str(error)`,

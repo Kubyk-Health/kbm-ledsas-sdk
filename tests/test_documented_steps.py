@@ -429,3 +429,53 @@ def test_the_upload_stream_example_is_replay_safe():
         assert (
             'path=f"large_files/{ctx.idempotency_key}.bin"' in block and "overwrite=True" in block
         )
+
+
+# --------------------------------------------------------------------------- #
+# The skipped numbers: each has its own line
+# --------------------------------------------------------------------------- #
+SKIP_LINES = {
+    "0.3.4": "Not released; number skipped, no changes.",
+    "0.3.5": "Not released; number skipped. Its changes are part of 0.3.6.",
+}
+
+
+@pytest.mark.parametrize("version", sorted(SKIP_LINES))
+def test_each_skipped_number_has_its_own_line(version):
+    changelog = read("CHANGELOG.md")
+    m = re.search(rf"^## \[{re.escape(version)}\]\n(.*?)(?=^## \[)", changelog, re.M | re.S)
+    assert m and m.group(1).strip() == SKIP_LINES[version], (version, m and m.group(1))
+    row = re.search(rf"^\| {re.escape(version)} +\|.*$", read("COMPATIBILITY.md"), re.M)
+    assert row and row.group(0).rstrip().endswith(f"| {SKIP_LINES[version][:-1]} |"), row
+
+
+# --------------------------------------------------------------------------- #
+# Upgrade guide: values that get a WARNING now and are refused later
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "line",
+    [
+        "**A storage connection string that starts or ends with an unmatched quote** gets one WARNING at start",
+        "**A blob URI or upload path that ends with whitespace**",
+        "**The test double `MockBlobOperations` given an argument `ctx.blob` refuses**",
+        "handler returns a result shaped like an error reply",
+        "**Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`**",
+        "`amqp://***:***@<host withheld>`",
+        "**The SDK's log formatters write the connection settings as `**redacted**`**",
+        "kbm_ledsas_sdk.runtime.context import TextValuedEnum`",
+    ],
+)
+def test_the_upgrade_guide_names_the_new_warnings_and_changes(line):
+    assert line in flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7")), line
+
+
+def test_the_upcoming_refusals_stay_warnings_in_this_release():
+    warnings = flat(
+        section(
+            section(read("UPGRADING.md"), "Upgrading to 0.3.7"),
+            "WARNINGs for values a future release refuses",
+            level=3,
+        )
+    )
+    for line in ("unmatched quote", "ends with whitespace", "MockBlobOperations"):
+        assert line in warnings, line

@@ -70,6 +70,35 @@ refuse (this release still accepts it). Each change is listed below with what to
   command(s) to complete...`, or `Waiting for N running command(s) to complete; M not started are
   given back...` (fields `running_commands`, `unstarted_commands`), instead of `Waiting for N
   active tasks to complete...`. **Action:** match `Waiting for` and read `running_commands`.
+- **A broker URL with an `@` after its first `/`, `?` or `#` is written
+  `amqp://***:***@<host withheld>`** in every SDK log record and error message (the `Connecting to
+  the AMQP broker at ...` INFO, a connection ERROR): the text after its last `@` may be part of a
+  query value, the virtual host or the password, so it is no longer shown in the host position.
+  **Action:** a log search on the broker host of such a URL stops matching; write an `@` in the
+  virtual host or the query as `%40`, and the host is shown again.
+- **The SDK's log formatters write the connection settings as `**redacted**`**
+  (`json_log_formatter()` and both `KBM_LEDSAS_LOG_FORMAT` formats), in a record's fields
+  (`extra={"config": dict(config)}`), nested values, message arguments and the message itself, and
+  the broker password and the storage account key as `***` in every text of the record. Code that reads the settings
+  gets the real values, as before. **Action:** never pass `dict(config)` or `vars(config)` to
+  `json.dumps` or another serializer of your own: they hold the real values; use
+  `config.model_dump()` (it redacts both) or `repr(config)`.
+- **The cleartext refusal names a loopback address other than `localhost`, `127.0.0.1` or `::1`
+  correctly:** `amqp:// to host '127.0.0.2' would transmit credentials in cleartext: only
+  localhost, 127.0.0.1 and ::1 are exempt from this check. ...` (was `... to non-loopback host
+  ...`), and its acknowledgment with `KBM_LEDSAS_ALLOW_INSECURE_AMQP=1` reads `amqp:// to host
+  127.0.0.2 (only localhost, 127.0.0.1 and ::1 are exempt from the cleartext check) — ...`. The
+  refusal itself is unchanged.
+- **A quoted broker URL followed by an inline `# comment`** in an env file is refused, as before,
+  with a message that names the comment (`It looks like it carries an inline '# comment' after the
+  closing quote: ...`) instead of the quote hint.
+- **New records:** one INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set
+  (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A
+  future release lowers the default to the documented limit of one command, 10 MiB ...`); one
+  WARNING (once per process for each command name) when a handler times out while threads it
+  started with `asyncio.to_thread` or `loop.run_in_executor` still run (`N thread(s) of the default
+  executor still running after a handler timeout: ...`, field `running_threads`), and `Waiting for
+  N worker thread(s) ...` at shutdown while such threads run.
 
 ### WARNINGs for values a future release refuses
 
@@ -92,7 +121,8 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   unencoded `@` in the virtual host or in a query value looks like) gets one WARNING per process at
   start (`KBM_LEDSAS_RABBITMQ_URL holds an '@' after a '/', '?' or '#'. ...`), which names no part
   of the URL. It is used as in 0.3.6: the AMQP client library reads it as before. No log record or
-  error message names a host that may be part of the password, and each part of the password between
+  error message names a host that may be part of the password (such a URL is written
+  `amqp://***:***@<host withheld>`), and each part of the password between
   its `@`, `/`, `?` and `#` that is two characters or longer is masked where an SDK text quotes it
   (as written; a two-character part only where no letter or digit is next to it), as is the whole
   password, also percent-encoded or decoded, when it is six characters or longer. Every decision the
@@ -114,8 +144,26 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   with a `TypeError`. **Action:** pass a callable or `None`.
 - **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
   decoded as before, with one WARNING per process. **Action:** pass a `str`.
+- **A storage connection string that starts or ends with an unmatched quote** gets one WARNING at
+  start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a
+  matching pair: ...`), which names no part of the value; earlier releases started silently, and
+  every storage call then failed. **Action:** quote the whole value with one matching pair of
+  quotes, or not at all.
+- **A blob URI or upload path that ends with whitespace** (`azblob://data/report.json `,
+  `path="report "`) keeps it in the blob name, as before, with one WARNING per process (`A blob URI
+  or upload path ends with whitespace; ...`). Leading whitespace is already refused. **Action:**
+  remove it.
+- **The test double `MockBlobOperations` given an argument `ctx.blob` refuses** (a `path` that is
+  not a string, an `overwrite` that is not a bool, `data` that is not bytes) accepts it, as before,
+  with one WARNING per call and argument that names the argument, never its value
+  (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses (...)`). **Action:** fix the test that triggers the WARNING.
 - Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message
   property differs from `envelope.reply_to`. The reply goes to `envelope.reply_to`, as before.
+- Not a future refusal, but new: one WARNING per process for each command name and version whose
+  handler returns a result shaped like an error reply (an `"error"` value with the keys `code`,
+  `message` and `retryable`). It is sent as a successful result, as before, but a caller that tells
+  an error reply from a result by that shape takes it for a failure. **Action:** raise
+  `errors.Permanent` or `errors.Retryable` to reply an error, or name the key otherwise.
 
 ### Configuration
 
@@ -157,15 +205,23 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 
 ### Blob calls
 
-- **A blob `path` that is not a string** raises `errors.ArgumentTypeError` (a `TypeError` that is
-  also a `ValueError`; an `except ValueError` still catches it), before anything is sent to
-  storage. An exception inside a valid `progress_callback` is still logged and ignored (a
+- **Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`** (a `TypeError`
+  that is also a `ValueError`, so an `except TypeError` or `except ValueError` written for 0.3.6
+  still catches it), before anything is sent to storage: a blob `path`, `container`, `overwrite`,
+  upload `data`, `upload_stream` source and chunks, `upload_json` root, `upload_text` text,
+  `download_stream` `chunk_size` (was a plain `ValueError`), `blob_ref`, `ctx.emit_status`'s
+  `stage` / `progress` / `note`, a health check that is not callable, and
+  `ServiceApp(service_name=...)`. A value of the right type that is out of range is still a
+  `ValueError`. **Action:** catch `errors.ArgumentTypeError` in new code. An exception inside a valid `progress_callback` is still logged and ignored (a
   `progress_callback` that is not callable: see "WARNINGs for values a future release refuses").
 - **The test double `MockBlobOperations`** downloads an upload by its plain
   `azblob://<container>/<path>` URI too (the latest upload to that path); each upload is still
   stored under one key of `mock.blobs`, its versioned URI, so `len(mock.blobs)` counts as before.
   An upload with `overwrite=False` is refused only when a blob with that exact path is stored
-  (0.3.6 also refused `a` once `ab` was stored).
+  (0.3.6 also refused `a` once `ab` was stored). Its upload argument errors are now raised before
+  anything is stored, and it raises what `ctx.blob` raises for `upload_text` text that is not a
+  `str`, an `upload_stream` source or chunk of another type and a `download_stream` `chunk_size`
+  that is not a positive integer; a path with one leading `/` is accepted, as by `ctx.blob`.
 
 ### Type checking
 
@@ -173,6 +229,10 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   `Status` are read-only for type checkers too.** They already were at run time, so an assignment
   that a type checker now reports already failed when it ran. **Action:** build a changed copy
   with `model_copy(update={...})`.
+- **`ExecutionContext.emit_status` names a public type:** `stage: str | TextValuedEnum`, `note:
+  str | TextValuedEnum | None` (an `Enum` member whose value is a `str`): `from
+  kbm_ledsas_sdk.runtime.context import TextValuedEnum` for your own annotations. The package reports
+  100% type completeness (`pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`).
 
 ### Containers
 
