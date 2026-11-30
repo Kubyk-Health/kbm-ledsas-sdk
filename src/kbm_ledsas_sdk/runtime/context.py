@@ -31,8 +31,9 @@ from ..utils.logging import mask_configured_secrets, masked_logger
 class TextValuedEnum(Protocol):
     """The type of an ``Enum`` member whose value is a ``str``
     (``class Stage(Enum): DONE = "done"``), as ``emit_status`` accepts it
-    for ``stage`` and ``note`` (importable as
-    ``kbm_ledsas_sdk.runtime.context.TextValuedEnum`` for an annotation).
+    for ``stage`` and ``note`` (importable as ``kbm_ledsas_sdk.TextValuedEnum``
+    for an annotation; ``kbm_ledsas_sdk.runtime.context.TextValuedEnum``,
+    the path of earlier releases, keeps working).
     A type checker infers ``value`` from the
     members, so an ``IntEnum`` member is a type error, as it is refused at
     run time; ``name``, ``_name_`` and ``_value_`` (which every ``Enum``

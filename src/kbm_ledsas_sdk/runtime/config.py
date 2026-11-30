@@ -24,10 +24,12 @@ from pydantic import (
 
 from kbm_ledsas_sdk.blob.operations import parse_allowed_containers
 from kbm_ledsas_sdk.runtime.security import (
+    INLINE_COMMENT_HINT,
     _is_truthy,
     _read_env,
     check_topology_name_budget,
     check_transport_security,
+    inline_comment_hint,
     parse_bool_env,
     redacted,
 )
@@ -96,12 +98,7 @@ def _int_env(name: str, default: str) -> int:
             ) from None
         # An inline comment (``KBM_LEDSAS_PREFETCH=10 # per worker`` in an
         # env file) is read as part of the value: name it.
-        hint = (
-            ": the value holds an inline '#' comment, which is read as part "
-            "of the value; put the comment on a line of its own"
-            if re.search(r"(?:^|\s)#", raw)
-            else ""
-        )
+        hint = inline_comment_hint(raw)
         raise ValueError(
             f"{name}={os.getenv(name, default)!r} is not a valid integer{hint}"
         ) from None
@@ -301,6 +298,11 @@ def describe_config_errors(error: ValidationError) -> str:
                 label = var
             else:
                 label = f"{var}={_shown_setting(raw)}"
+        if var is not None and field not in _SECRET_FIELDS and INLINE_COMMENT_HINT not in msg:
+            # An inline "# comment" read into the value: say so for
+            # every refused setting, not only the whole numbers.
+            if inline_comment_hint(_read_env(var)):
+                msg = f"{msg} ({INLINE_COMMENT_HINT})"
         if msg:
             parts.append(f"{label}: {msg}" if label else msg)
     return "; ".join(parts) if parts else str(error)

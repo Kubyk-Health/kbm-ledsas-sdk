@@ -6,10 +6,61 @@ Handles parsing and validation of azblob:// URIs with optional version IDs.
 
 import re
 import unicodedata
-from typing import Any, ClassVar
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
 from urllib.parse import parse_qsl, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# The deprecation marker type checkers read (mypy's "deprecated" error code,
+# pyright's reportDeprecated). At run time it only records the message in
+# ``__deprecated__``: it never emits a DeprecationWarning, so a caller that
+# runs with ``-W error`` (or pytest's filterwarnings = error) is not broken by
+# a call that earlier releases accepted silently. The deprecated method logs
+# one WARNING per process itself instead.
+if TYPE_CHECKING:
+    from typing_extensions import deprecated
+else:
+
+    def deprecated(
+        message: str,
+        /,
+        *,
+        category: "type[Warning] | None" = None,
+        stacklevel: int = 1,
+    ) -> "Callable[[_F], _F]":
+        def mark(func: _F) -> _F:
+            func.__deprecated__ = message  # type: ignore[attr-defined]
+            return func
+
+        return mark
+
+
+# The deprecation message of BlobRef.copy() (a deprecated pydantic alias):
+# the marker's text.
+COPY_DEPRECATED_TEXT = (
+    "BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...}) instead"
+)
+# Said once per process by the first BlobRef.copy() call. No value.
+COPY_DEPRECATED_WARNING_TEXT = (
+    "BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...}) "
+    "instead. A future release of the SDK removes it."
+)
+_copy_deprecated_warned = False
+
+
+def _warn_copy_deprecated() -> None:
+    """One WARNING per process (``COPY_DEPRECATED_WARNING_TEXT``)."""
+    global _copy_deprecated_warned
+    if _copy_deprecated_warned:
+        return
+    _copy_deprecated_warned = True
+    from ..utils.logging import masked_logger
+
+    masked_logger(__name__).warning(COPY_DEPRECATED_WARNING_TEXT)
+
 
 # Azure container names: 3 to 63 characters, lowercase letters, digits and
 # single hyphens, starting and ending with a letter or digit, plus the
@@ -250,12 +301,12 @@ _trailing_whitespace_warned = False
 # Said once per process for a blob URI or an upload path that ends with
 # whitespace (a space, a no-break space, ...: a control character is
 # refused). It is kept as part of the blob name, as in earlier releases; a
-# future release refuses it, as a leading one is refused. No value.
+# future release refuses it (a leading one: see
+# LEADING_WHITESPACE_WARNING_TEXT). No value.
 TRAILING_WHITESPACE_WARNING_TEXT = (
     "A blob URI or upload path ends with whitespace; it is kept as part of "
     "the blob name (a trailing space is easy to miss in a copied value). A "
-    "future release of the SDK refuses it, as it refuses leading "
-    "whitespace; remove it."
+    "future release of the SDK refuses it; remove it."
 )
 
 
@@ -269,6 +320,77 @@ def warn_trailing_whitespace(value: str) -> None:
     from ..utils.logging import masked_logger
 
     masked_logger(__name__).warning(TRAILING_WHITESPACE_WARNING_TEXT)
+
+
+_leading_whitespace_warned = False
+# Said once per process for an upload path or a blob URI whose blob name
+# starts with whitespace (a space, a no-break space, ...: a control
+# character is refused). It is kept as part of the blob name, as in earlier
+# releases; a future release refuses it. No value. (A blob URI that itself
+# starts with whitespace is refused: it does not start with azblob://.)
+LEADING_WHITESPACE_WARNING_TEXT = (
+    "A blob upload path or blob name starts with whitespace; it is kept as "
+    "part of the blob name (a leading space is easy to miss in a copied "
+    "value). A future release of the SDK refuses it; remove it."
+)
+
+
+def warn_leading_whitespace(name: str) -> None:
+    """One WARNING per process (``LEADING_WHITESPACE_WARNING_TEXT``) when
+    ``name`` (a blob name: an upload path without its one leading ``/``,
+    or the name in a blob URI) starts with whitespace."""
+    global _leading_whitespace_warned
+    if _leading_whitespace_warned or not name or not name[0].isspace():
+        return
+    _leading_whitespace_warned = True
+    from ..utils.logging import masked_logger
+
+    masked_logger(__name__).warning(LEADING_WHITESPACE_WARNING_TEXT)
+
+
+# A percent-encoded '.', '/' or '\' (%2e, %2f, %5c, either letter case).
+_ENCODED_DOT_OR_SEPARATOR = re.compile(r"%(?:2[eEfF]|5[cC])")
+_encoded_segment_warned = False
+# Said once per process for an upload path or a blob URI whose blob name
+# holds a percent-encoded path separator (%2F, %5C) or a segment that is
+# '.' or '..' once percent-decoded (%2e%2e). The blob name is literal: the
+# storage client sends '%' itself encoded, so storage holds the name as
+# written and nothing outside the container is reached; but code that
+# percent-decodes the name before using it as a local path would read a
+# separator or a '..' segment. Accepted, as in earlier releases; a future
+# release refuses it. No value.
+ENCODED_SEGMENT_WARNING_TEXT = (
+    "A blob upload path or blob name holds a percent-encoded path separator "
+    "(%2F, %5C) or '.' / '..' segment (%2e%2e); the blob name is literal (it "
+    "is not percent-decoded), so storage holds it as written. Never "
+    "percent-decode a blob name before using it as a local file path. A "
+    "future release of the SDK refuses it."
+)
+
+
+def _has_encoded_dot_segment_or_separator(name: str) -> bool:
+    """True when ``name`` (a blob name) holds ``%2F`` / ``%5C``, or a
+    segment that percent-decodes to ``.`` or ``..``."""
+    if not _ENCODED_DOT_OR_SEPARATOR.search(name):
+        return False
+    if re.search(r"%(?:2[fF]|5[cC])", name):
+        return True
+    from urllib.parse import unquote
+
+    return any("%" in seg and unquote(seg) in (".", "..") for seg in name.split("/"))
+
+
+def warn_encoded_segment(name: str) -> None:
+    """One WARNING per process (``ENCODED_SEGMENT_WARNING_TEXT``) when
+    ``name`` (a blob name) holds a percent-encoded separator or dot
+    segment (see :func:`_has_encoded_dot_segment_or_separator`)."""
+    global _encoded_segment_warned
+    if _encoded_segment_warned or not _has_encoded_dot_segment_or_separator(name):
+        return
+    _encoded_segment_warned = True
+    from ..utils.logging import masked_logger
+
+    masked_logger(__name__).warning(ENCODED_SEGMENT_WARNING_TEXT)
 
 
 class BlobRef(BaseModel, frozen=True):
@@ -413,6 +535,11 @@ class BlobRef(BaseModel, frozen=True):
             data.update(dict(update))
         return type(self).model_validate(data)
 
+    # The message is written out: type checkers read only a literal one.
+    @deprecated(
+        "BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...}) instead",
+        category=None,
+    )
     def copy(
         self,
         *,
@@ -422,7 +549,10 @@ class BlobRef(BaseModel, frozen=True):
         deep: bool = False,
     ) -> "BlobRef":
         """Deprecated pydantic alias of :meth:`model_copy` (``include`` and
-        ``exclude`` cannot drop the only field)."""
+        ``exclude`` cannot drop the only field): type checkers report it as
+        deprecated, and the first call logs one WARNING per process (no
+        ``DeprecationWarning``). Use :meth:`model_copy` instead."""
+        _warn_copy_deprecated()
         if include is not None or exclude is not None:
             raise TypeError("BlobRef.copy() takes no include / exclude (uri is its only field)")
         return self.model_copy(update=update, deep=deep)
@@ -585,9 +715,13 @@ class BlobRef(BaseModel, frozen=True):
         if name_problem is not None:
             raise ValueError(f"URI blob name {name_problem} (got: {_shown_uri(v)})")
 
-        # A blob name that ends with whitespace (before any ?versionId=):
-        # accepted, as in earlier releases, with one WARNING per process.
+        # A blob name that ends or starts with whitespace (before any
+        # ?versionId=), or holds a percent-encoded separator or dot
+        # segment: accepted, as in earlier releases, with one WARNING per
+        # process each.
         warn_trailing_whitespace(parsed.path)
+        warn_leading_whitespace(parsed.path[1:])
+        warn_encoded_segment(parsed.path[1:])
         return v
 
     @classmethod

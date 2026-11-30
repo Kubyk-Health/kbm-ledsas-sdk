@@ -278,6 +278,33 @@ def _warn_unmatched_quote(connection_string: str) -> None:
     logger.warning(UNMATCHED_QUOTE_WARNING_TEXT)
 
 
+# Said once per process for a connection string the storage client accepted
+# with an inline "# comment" in a setting it does not check (EndpointSuffix,
+# AccountName, ...: a comment after an AccountKey or a BlobEndpoint is
+# refused at start): ``docker run --env-file`` passes the rest of the line
+# through verbatim, so the comment is part of that setting. Earlier releases
+# started with it; a future release refuses it at start. Names no part of
+# the value.
+INLINE_COMMENT_WARNING_TEXT = (
+    "KBM_LEDSAS_BLOB_CONN_STRING looks like it carries an inline '# comment' "
+    "(a space then '#'): docker run --env-file passes the rest of the line "
+    "through verbatim, so the comment is read into one of its settings and "
+    "storage calls are likely to fail. A future release of the SDK refuses it "
+    "at start. Put comments on their own line."
+)
+_inline_comment_warned = False
+
+
+def _warn_inline_comment(connection_string: str) -> None:
+    """One WARNING per process (``INLINE_COMMENT_WARNING_TEXT``) when the
+    connection string holds whitespace followed by ``#``."""
+    global _inline_comment_warned
+    if _inline_comment_warned or not re.search(r"\s#", connection_string.strip()):
+        return
+    _inline_comment_warned = True
+    logger.warning(INLINE_COMMENT_WARNING_TEXT)
+
+
 def _connection_string_problem(connection_string: str, service_client) -> str | None:
     """What makes a connection string the storage client accepted unusable,
     or None. Checked at start, because the client itself only fails on
@@ -462,6 +489,7 @@ class AzureBlobClient:
         # Used as earlier releases used it, with one WARNING (a future
         # release refuses it at start).
         _warn_unmatched_quote(connection_string)
+        _warn_inline_comment(connection_string)
         cleartext_host = _cleartext_storage_host(self.service_client)
         if cleartext_host is not None:
             logger.warning(

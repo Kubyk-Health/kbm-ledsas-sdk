@@ -10,6 +10,7 @@ import inspect
 import logging
 import re
 import socket
+import ssl
 from collections.abc import AsyncIterator
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -253,6 +254,32 @@ def _setup_refusal_hint(reason: str) -> str:
     if kind == "queue" and name.startswith("dlq.queue."):
         hint += " with the current settings (7-day message TTL, 100,000-message cap)"
     return hint + "."
+
+
+def _tls_verification_failed(error: BaseException) -> bool:
+    """True when the broker's TLS certificate could not be verified (an
+    ``ssl.SSLCertVerificationError`` anywhere in the error's chain: a
+    certificate from a private certificate authority, a self-signed one, or
+    a host name the certificate does not carry)."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+# What to check after a TLS verification failure at connect: the
+# certificate authority the service trusts, not the host / port / vhost.
+TLS_VERIFY_FAILED_HINT = (
+    "The broker's TLS certificate could not be verified: for a certificate "
+    "issued by a private certificate authority (or a self-signed one), name "
+    "that authority's certificate in KBM_LEDSAS_RABBITMQ_URL with "
+    "?cafile=<path> (read inside the service's container), and use a host "
+    "name the certificate carries."
+)
 
 
 def _describe_cause(error: BaseException | None) -> str:
@@ -647,13 +674,18 @@ class DirectTransport(Transport):
                         )
                     else:
                         reason = _describe_connect_error(e)
+                    if _tls_verification_failed(e):
+                        advice = TLS_VERIFY_FAILED_HINT
+                    else:
+                        advice = (
+                            "Check KBM_LEDSAS_RABBITMQ_URL (host, port, virtual "
+                            "host) and that the broker is running."
+                        )
                     raise TransportUnavailable(
                         self._broker_text(
                             "Could not connect to the AMQP broker at "
                             f"{_scrub_url_credentials(self.rabbitmq_url)}: "
-                            f"{reason}. Check "
-                            "KBM_LEDSAS_RABBITMQ_URL (host, port, virtual host) and "
-                            "that the broker is running."
+                            f"{reason}. {advice}"
                         )
                     ) from e
             if library_refused_url is not None:

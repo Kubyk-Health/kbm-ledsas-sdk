@@ -105,6 +105,28 @@ def _read_env(name: str, default: str | None = None) -> str | None:
     return _strip_surrounding_quotes(raw.strip()).strip()
 
 
+# An inline "# comment" in a setting's value: a '#' at the start or after
+# whitespace (``KBM_LEDSAS_LOG_LEVEL=INFO  # default`` in an env file read
+# by ``docker run --env-file``, which passes the rest of the line through
+# verbatim).
+_INLINE_COMMENT_IN_VALUE = re.compile(r"(?:^|\s)#")
+# Appended to the refusal of a setting whose value looks like it carries
+# one (the same words for every setting).
+INLINE_COMMENT_HINT = (
+    "the value holds an inline '#' comment, which is read as part of the "
+    "value; put the comment on a line of its own"
+)
+
+
+def inline_comment_hint(raw: object) -> str:
+    """``": " + INLINE_COMMENT_HINT`` when ``raw`` (a setting's value)
+    looks like it carries an inline ``# comment``, else ``""``. The value
+    itself is never part of the text."""
+    if isinstance(raw, str) and _INLINE_COMMENT_IN_VALUE.search(raw):
+        return f": {INLINE_COMMENT_HINT}"
+    return ""
+
+
 # The accepted boolean spellings, as (true, false) pairs: the parser and
 # its error message are both built from this one table.
 _BOOL_SPELLINGS = (
@@ -145,6 +167,7 @@ def parse_bool_env(name: str, default: bool = False) -> bool:
     raise ValueError(
         f"{name}={raw[:40]!r} is not a boolean (use true or false; "
         f"{_OTHER_BOOL_SPELLINGS} are accepted too, in any letter case)"
+        f"{inline_comment_hint(raw)}"
     )
 
 

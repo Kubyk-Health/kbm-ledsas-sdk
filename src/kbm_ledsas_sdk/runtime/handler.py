@@ -51,6 +51,7 @@ from ..models.errors import (
     DeadlineExceeded,
     Permanent,
     Retryable,
+    SDKError,
 )
 from ..models.messages import Command, Response
 
@@ -1645,13 +1646,22 @@ class HandlerRegistry:
         attempt: int | None = None,
     ) -> HandlerOutcome:
         """Log an uncaught handler failure and build its retryable
-        ``UnexpectedError`` reply (the caller sees the generic message)."""
+        ``UnexpectedError`` reply. The caller sees the generic message,
+        except for an ``errors.SDKError`` that is not one of the classes
+        that steer retries (a bare ``SDKError``, a subclass of the
+        handler's own) and carries a ``user_message``: as for every SDK
+        error, that message always wins when set."""
         self._log_unexpected_error(error, envelope, internal_msg, final_attempt, attempt)
+        message = GENERIC_ERROR_MESSAGES["UnexpectedError"]
+        if isinstance(error, SDKError):
+            user_message = _safe_user_message(error)
+            if user_message is not None:
+                message = self._get_error_message("UnexpectedError", message, user_message)
         return self._error_outcome(
             envelope,
             {
                 "code": "UnexpectedError",
-                "message": GENERIC_ERROR_MESSAGES["UnexpectedError"],
+                "message": message,
                 "retryable": True,
             },
             error_class=type(error).__name__,

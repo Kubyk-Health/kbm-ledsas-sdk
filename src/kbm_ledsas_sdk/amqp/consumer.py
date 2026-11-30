@@ -455,6 +455,54 @@ def _refuse_non_command_envelope(data: Any) -> None:
     raise _RejectOnArrivalError
 
 
+# Said (one WARNING per command) for a command body that is not standard
+# JSON (RFC 8259) but that earlier releases processed: an object with a
+# duplicate key (only its last value is kept, so a component that keeps the
+# first one reads another command) or a NaN / Infinity number. The command
+# is processed as before; a future release dead-letters it on arrival. The
+# text names no key and no value.
+NON_STANDARD_JSON_WARNING_TEXT = (
+    "The command received is not standard JSON: %s. It is processed as "
+    "earlier releases processed it; a future release of the SDK refuses it "
+    "(dead-lettered on arrival). Send unique keys and finite numbers."
+)
+_DUPLICATE_KEY_TEXT = "an object holds a duplicate key (only its last value is kept)"
+_NON_FINITE_TEXT = "it holds NaN or Infinity, which JSON does not have"
+
+
+class _NonStandardJson:
+    """The ``json.loads`` hooks that note what makes a body non-standard
+    JSON, parsing it exactly as the plain call does (the last value of a
+    duplicate key is kept; NaN / Infinity become floats). The duplicate
+    check costs one Python call per object: about 30% on a body of
+    ordinary records, up to about 2.5x on a body made of empty objects
+    (where the nesting walk below already costs more)."""
+
+    __slots__ = ("duplicate_key", "non_finite")
+
+    def __init__(self) -> None:
+        self.duplicate_key = False
+        self.non_finite = False
+
+    def object_pairs(self, pairs: "list[tuple[str, Any]]") -> "dict[str, Any]":
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            self.duplicate_key = True
+        return obj
+
+    def constant(self, name: str) -> float:
+        self.non_finite = True
+        return float(name)
+
+    def problems(self) -> "list[str]":
+        found = []
+        if self.duplicate_key:
+            found.append(_DUPLICATE_KEY_TEXT)
+        if self.non_finite:
+            found.append(_NON_FINITE_TEXT)
+        return found
+
+
 def _delivery_fields(message: Any) -> dict[str, Any]:
     """Log fields that identify a delivery whose body cannot be used.
 
@@ -1017,8 +1065,13 @@ class AMQPConsumer:
             read_started = time.perf_counter()
             try:
                 body = message.body.decode("utf-8")
+                non_standard = _NonStandardJson()
                 try:
-                    data = json.loads(body)
+                    data = json.loads(
+                        body,
+                        object_pairs_hook=non_standard.object_pairs,
+                        parse_constant=non_standard.constant,
+                    )
                 except RecursionError:
                     # json.loads recurses on nested arrays/objects and, with
                     # the interpreter's default limits, gives up only far
@@ -1050,6 +1103,14 @@ class AMQPConsumer:
                 command = Command.model_validate(data)
             finally:
                 self._note_body_read(time.perf_counter() - read_started, len(message.body))
+            problems = non_standard.problems()
+            if problems:
+                # Processed as earlier releases did, with one WARNING.
+                logger.warning(
+                    NON_STANDARD_JSON_WARNING_TEXT,
+                    "; ".join(problems),
+                    extra={**_delivery_fields(message), **_command_fields(command.envelope)},
+                )
 
             message_id = command.envelope.message_id
             _warn_amqp_reply_to_once(message, command)

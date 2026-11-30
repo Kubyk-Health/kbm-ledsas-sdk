@@ -67,7 +67,7 @@ bind on all interfaces). See the SDK API reference
 from . import errors, models
 from .app import ServiceApp
 from .blob.operations import BlobOperations
-from .runtime.context import ExecutionContext
+from .runtime.context import ExecutionContext, TextValuedEnum
 from .utils.logging import json_log_formatter
 
 __version__ = "0.3.7"
@@ -75,6 +75,7 @@ __version__ = "0.3.7"
 __all__ = [
     "ServiceApp",
     "ExecutionContext",
+    "TextValuedEnum",
     "BlobOperations",
     "models",
     "errors",

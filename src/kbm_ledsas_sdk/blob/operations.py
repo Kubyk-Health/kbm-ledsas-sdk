@@ -21,6 +21,8 @@ from ..models.blob import (
     blob_name_problem,
     container_name_problem,
     refused_character,
+    warn_encoded_segment,
+    warn_leading_whitespace,
     warn_trailing_whitespace,
 )
 from ..models.errors import ArgumentTypeError, ContainerNotAllowed
@@ -199,8 +201,12 @@ def _check_upload_path(path: str | None) -> None:
         if problem is None:
             problem = blob_name_problem(name)
     if problem is None:
-        # Accepted, as in earlier releases, with one WARNING per process.
+        # Accepted, as in earlier releases, with one WARNING per process
+        # each: trailing or leading whitespace, a percent-encoded separator
+        # or dot segment.
         warn_trailing_whitespace(path)
+        warn_leading_whitespace(name)
+        warn_encoded_segment(name)
     if problem is not None:
         err = ValueError(
             f"Invalid blob path: the path {problem}. A blob path is at most "
@@ -835,9 +841,12 @@ def parse_allowed_containers(raw: str | None) -> "frozenset[str] | None":
             )
         problem = container_name_problem(name)
         if problem is not None:
+            # An inline "# comment" read into the value.
+            from ..runtime.security import inline_comment_hint
+
             raise ValueError(
                 f"{ALLOWED_CONTAINERS_ENV}: {name[:80]!r} is not a valid container "
-                f"name ({problem})"
+                f"name ({problem}){inline_comment_hint(raw)}"
             )
         names.append(name)
     return frozenset(names)

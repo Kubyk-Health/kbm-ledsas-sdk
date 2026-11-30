@@ -278,8 +278,10 @@ def _for_output(
     itself when nothing changes. A field holding a container that contains
     itself is written as its ``repr()``, as the formatters write such a field
     (it has no JSON form), with the configured secrets masked. A part deeper
-    than ``_MASK_MAX_DEPTH`` levels, or past ``_MASK_MAX_ITEMS`` items in
-    all, becomes a placeholder (fails closed, as the record masking does)."""
+    than ``_MASK_MAX_DEPTH`` levels becomes a placeholder, and once
+    ``_MASK_MAX_ITEMS`` items in all are walked the walk stops: the rest of
+    each open container becomes ONE placeholder (fails closed, as the record
+    masking does, and the output stays bounded by the input)."""
     if budget is None:
         try:
             return _for_output(value, depth, _MaskBudget(), active)
@@ -327,6 +329,11 @@ def _container_for_output(value: Any, depth: int, budget: "_MaskBudget", active:
         out = {}
         changed = False
         for key, item in list(value.items()):
+            if budget.left <= 0:
+                # The budget is spent: one placeholder for the rest.
+                out[_WITHHELD_NESTED] = _WITHHELD_NESTED
+                changed = True
+                break
             new_key = _for_output(key, depth + 1, budget, active)
             new_item = _for_output(item, depth + 1, budget, active)
             changed = changed or new_key is not key or new_item is not item
@@ -334,8 +341,12 @@ def _container_for_output(value: Any, depth: int, budget: "_MaskBudget", active:
         return out if changed else value
     if isinstance(value, (list, tuple, set, frozenset)):
         items = list(value)
-        new_items = [_for_output(item, depth + 1, budget, active) for item in items]
-        if all(new is old for new, old in zip(new_items, items)):  # noqa: B905
+        new_items = _walk_items(
+            items, lambda item: _for_output(item, depth + 1, budget, active), budget
+        )
+        if len(new_items) == len(items) and all(
+            new is old for new, old in zip(new_items, items, strict=True)
+        ):
             return value
         if isinstance(value, frozenset):
             return frozenset(new_items)
@@ -1051,14 +1062,30 @@ class _MaskBudget:
         self.left = _MASK_MAX_ITEMS
 
 
+def _walk_items(items: "list[Any]", walk: Any, budget: _MaskBudget) -> "list[Any]":
+    """``walk(item)`` for each of ``items`` while the budget lasts. Once it
+    is spent the walk stops: the items not walked are written as ONE
+    placeholder, so a field's output stays bounded by its input (not one
+    placeholder per item left)."""
+    out: list[Any] = []
+    for item in items:
+        if budget.left <= 0:
+            out.append(_WITHHELD_NESTED)
+            break
+        out.append(walk(item))
+    return out
+
+
 def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
     """``value`` with every text inside it masked (see redact_secrets): a
     string itself, the keys and values of a dict and the items of a list,
     tuple or set (nested ones too, as a copy: the caller's object is never
     changed), and the text another object is written as (its repr, which
     the formatters write in its place). A part deeper than
-    ``_MASK_MAX_DEPTH`` levels, or past ``_MASK_MAX_ITEMS`` items in all,
-    becomes a placeholder (also a structure that contains itself)."""
+    ``_MASK_MAX_DEPTH`` levels becomes a placeholder (also a structure that
+    contains itself); once ``_MASK_MAX_ITEMS`` items in all are walked the
+    walk stops and the rest of each open container becomes ONE placeholder
+    (not one per item left: the output stays bounded by the input)."""
     budget.left -= 1
     if budget.left < 0 or depth > _MASK_MAX_DEPTH:
         return _WITHHELD_NESTED
@@ -1070,6 +1097,11 @@ def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
         masked_dict = {}
         changed = False
         for key, item in list(value.items()):
+            if budget.left <= 0:
+                # The budget is spent: one placeholder for the rest.
+                masked_dict[_WITHHELD_NESTED] = _WITHHELD_NESTED
+                changed = True
+                break
             new_key = _mask_value(key, depth + 1, budget) if isinstance(key, str) else key
             new_item = _mask_value(item, depth + 1, budget)
             changed = changed or new_key is not key or new_item is not item
@@ -1077,8 +1109,10 @@ def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
         return masked_dict if changed else value
     if isinstance(value, (list, tuple, set, frozenset)):
         items = list(value)
-        new_items = [_mask_value(item, depth + 1, budget) for item in items]
-        if all(new is old for new, old in zip(new_items, items)):  # noqa: B905
+        new_items = _walk_items(items, lambda item: _mask_value(item, depth + 1, budget), budget)
+        if len(new_items) == len(items) and all(
+            new is old for new, old in zip(new_items, items, strict=True)
+        ):
             return value
         # A copy of the built-in type (a subclass, such as a namedtuple, is
         # written as a list or set either way).
