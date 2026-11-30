@@ -1090,9 +1090,29 @@ def test_example_readme_states_what_the_base_image_ships():
     assert "stays in the image" not in text and "may still carry" not in text
     assert "ships without" not in text and "nothing can install" not in text
     assert "The base image keeps `setuptools`, `wheel` and Python's bundled `ensurepip`" in text
-    assert "old releases with known vulnerabilities" in text
+    # 0.3.7: the bundle holds the image's own pip and setuptools, not old releases
+    assert "the same pip and setuptools releases the image installs" in text
+    assert (
+        "brings back pip 24.0" not in text and "old releases with known vulnerabilities" not in text
+    )
+    assert "a pip of its own" in text
     assert "must not create a virtual environment or run `ensurepip`" in text
     assert "Install everything at build time" in text
+
+
+@pytest.mark.parametrize("rel", ["README.md", "UPGRADING.md"])
+def test_the_base_image_bundle_is_described_as_it_is_in_0_3_7(rel):
+    # The 0.3.7 image's ensurepip holds the pip and setuptools it installs; a virtual
+    # environment still gets a pip of its own, which the pip-removal step does not take out.
+    text = " ".join(read(rel).split())
+    if rel == "UPGRADING.md":
+        text = text.split("## Upgrading to 0.3.6", 1)[0]
+    assert "the same pip and setuptools releases the image installs" in text, rel
+    assert "pip 26.3 and setuptools 84.2.1" in text, rel
+    assert not re.search(
+        r"whose pip and setuptools are old releases|brings back old pip", text
+    ), rel
+    assert re.search(r"virtual environment[^.]{0,80}its own pip|a pip of its own", text), rel
 
 
 @pytest.mark.parametrize(

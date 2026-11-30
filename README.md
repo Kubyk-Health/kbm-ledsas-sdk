@@ -386,9 +386,10 @@ CMD ["python", "my_service.py"]
 ```
 
 - Keep every `pip` command above the step that removes pip, and install into the base image's
-  Python, not a virtual environment. The base image keeps `setuptools`, `wheel` and Python's
-  bundled `ensurepip`, whose pip and setuptools are old releases with known vulnerabilities:
-  never create a virtual environment or run `ensurepip` in the image. Like any Alpine image, it
+  Python, not a virtual environment: a virtual environment gets its own pip, which that step does
+  not remove, so its check fails the build. The base image keeps `setuptools`, `wheel` and Python's
+  bundled `ensurepip`, which holds the same pip and setuptools releases the image installs
+  (pip 26.3 and setuptools 84.2.1 in 0.3.7). Like any Alpine image, it
   also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and
   `nc` among them.
 - Never list `kbm-ledsas-sdk` in your `requirements.txt`: the image pins its SDK version.

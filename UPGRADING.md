@@ -245,9 +245,11 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   what yours proposes for this tag scheme before you rely on it (it may also offer the tag of a
   newer SDK version), and review each change like any upgrade. See "Pin the base image by digest yourself" in the [README](README.md#container-base-image).
 - The base image keeps setuptools, wheel and Python's bundled `ensurepip`: removing pip in your
-  image removes only the installer the build uses. Do not create a virtual environment or run
-  `ensurepip` in the image (that brings back old pip and setuptools releases with known
-  vulnerabilities); install everything at build time.
+  image removes only the installed copy the build uses. In 0.3.7, `ensurepip` holds the same pip
+  and setuptools releases the image installs (pip 26.3 and setuptools 84.2.1; the 0.3.6 image
+  bundled pip 24.0 and setuptools 79.0.1, old releases with known vulnerabilities). Still do not
+  create a virtual environment or run `ensurepip` in the image: a virtual environment gets a pip of
+  its own, which the step that removes pip does not take out. Install everything at build time.
 
 ## Upgrading to 0.3.6 (from 0.3.3)
 
