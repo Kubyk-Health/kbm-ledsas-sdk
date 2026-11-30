@@ -122,16 +122,40 @@ or text. The
   frame) keeps its WARNING and traceback. The 0.3.6 entry said one WARNING and one INFO; 0.3.6 also
   wrote those library WARNINGs. An alert rule or log search on those library lines stops matching.
   **Action:** alert on the SDK's `Lost the connection to the AMQP broker` WARNING.
-- **A storage connection string that starts or ends with an unmatched quote gets one WARNING; a
-  future release refuses it at start.** `KBM_LEDSAS_BLOB_CONN_STRING` with a quote at its start or
-  end that is not part of a matching pair gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING
-  starts or ends with a quote character that is not part of a matching pair: ...`), which names no
-  part of the value. Earlier releases started with it silently, and every storage call then
-  failed. **Action:** quote the whole value with one matching pair of quotes, or not at all.
+- **A storage connection string with an unmatched quote that the storage client still reads gets
+  one WARNING; a future release refuses it at start.** `KBM_LEDSAS_BLOB_CONN_STRING` with a quote
+  at its start or end that is not part of a matching pair, read into its first or last setting
+  (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), gets one
+  WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not
+  part of a matching pair: ...`), which names no part of the value. Earlier releases started with
+  it silently, and every storage call then failed. A value the storage client cannot read with the
+  quote (a quote after the last `;`, as in `...;"`, a quote after the `AccountKey`, or one in front
+  of a first setting the string needs, as in `"BlobEndpoint=...`) stops the start, as before; the
+  message now names the quote, except after the `AccountKey`, where it names the key. **Action:**
+  quote the whole value with one matching pair of quotes, or not at all.
 - **A blob URI or upload path that ends with whitespace gets one WARNING; a future release refuses
   it.** `azblob://data/report.json ` or `path="report "` is accepted as before (the blob name keeps
   it), with one WARNING per process (`A blob URI or upload path ends with whitespace; ...`), which
-  names no value. Leading whitespace is already refused. **Action:** remove it.
+  names no value. A URI that starts with whitespace is already refused; an upload path or blob name
+  that starts with whitespace gets the WARNING of the next note. **Action:** remove it.
+- **More values a future release refuses get one WARNING now.** Each is used as before, with one
+  WARNING that names no value: an upload path or blob name that starts with whitespace (`A blob
+  upload path or blob name starts with whitespace; ...`); an upload path or blob name that holds
+  `%2F`, `%5C` or a `%2e%2e` / `%2e` segment (`A blob upload path or blob name holds a
+  percent-encoded path separator ...`: the name is literal and is stored as written, so never
+  percent-decode `BlobRef.path` before using it as a local file path); a command body with a
+  duplicate key or `NaN` / `Infinity` (`The command received is not standard JSON: ...`, one per
+  command; a future release dead-letters it on arrival); a `KBM_LEDSAS_BLOB_CONN_STRING` with a
+  space then `#` in a setting the storage client still reads (`KBM_LEDSAS_BLOB_CONN_STRING looks
+  like it carries an inline '# comment' ...`; a comment after the `AccountKey` or in the
+  `BlobEndpoint` stops the start, as before). The path and name WARNINGs come once per process,
+  the connection-string WARNING once at start. **Action:** remove the whitespace, the encoded
+  separators and the comment; send standard JSON (unique keys, finite numbers).
+- **`BlobRef.copy()` (deprecated) is flagged by type checkers and logs one WARNING per process.**
+  The first call logs `BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...})
+  instead. ...`; it still works as before and emits no `DeprecationWarning`, so `-W error` and
+  test settings that turn warnings into errors are not affected. A later release removes it.
+  **Action:** call `ref.model_copy(update={"uri": ...})`.
 - **A handler result shaped like an error reply gets one WARNING.** A returned `"error"` value with
   the keys `code`, `message` and `retryable` is sent as a successful result, as before, with one
   WARNING per process for each command name and version (`Handler for <name> v<version> returned a
@@ -267,7 +291,8 @@ or text. The
   a message that names the comment (`It looks like it carries an inline '# comment' after the
   closing quote: ...`) instead of the quote hint.
 - Typing: `ExecutionContext.emit_status` names a public type, `stage: str | TextValuedEnum` and
-  `note: str | TextValuedEnum | None`, importable as
+  `note: str | TextValuedEnum | None`, importable from the package (`from kbm_ledsas_sdk import
+  TextValuedEnum`) and also importable as
   `kbm_ledsas_sdk.runtime.context.TextValuedEnum`; `pyright --verifytypes kbm_ledsas_sdk
   --ignoreexternal` reports 100% type completeness (the module loggers and a few attributes are
   annotated).
@@ -277,8 +302,27 @@ or text. The
   `chunk_size` that is not a positive integer; a path with one leading `/` is accepted, as by
   `ctx.blob`.
 
+- A setting refused at start whose value holds a `#` after a space (a log level, a boolean, a
+  service name, the tenant, `KBM_LEDSAS_ALLOWED_CONTAINERS`, ...) now says so in its message:
+  `... (the value holds an inline '#' comment, which is read as part of the value; put the comment
+  on a line of its own)`, as the integer settings already did.
+- A broker whose TLS certificate the service cannot verify (a private certificate authority, a
+  self-signed certificate, a host name the certificate does not carry) stops the start with advice
+  that names the certificate setting instead of the host, port and virtual host: `... The broker's
+  TLS certificate could not be verified: ... name that authority's certificate in
+  KBM_LEDSAS_RABBITMQ_URL with ?cafile=<path> ...`.
+
 ### Fixed
 
+- `errors.SDKError(..., user_message=...)` (and a subclass of your own) raised by a handler now
+  replies its `user_message`, as the reference says; it was replaced by the generic
+  `UnexpectedError` text. It is still retried like any uncaught exception.
+- A large list or dict logged through `extra=` no longer grows the record: past the masking limit
+  (10 000 items of a field) the rest is written as one `<withheld: ...>` item (a 1 MB field made a
+  13 MB record).
+- A stop of the health server while a probe connection was being accepted could print `Exception
+  ignored ... TypeError` at exit on Python 3.12 and later (seen after a second stop signal); the
+  health server now closes every connection before it stops.
 - macOS: a health probe that gave up while the event loop was blocked (its client timed out and
   closed the connection) no longer leaves an asyncio `Exception in callback
   RequestHandler.connection_made()` ERROR with a traceback. It is one DEBUG line, and the
@@ -365,20 +409,33 @@ or text. The
   the README names the tools every Alpine image has (`apk`, BusyBox `wget` and `nc`).
 - Docs: the API reference's `upload_stream` example is keyed on `ctx.idempotency_key` with
   `overwrite=True`, so a retried command no longer fails with `ResourceExistsError`; the README's
-  `my_service.py` and the API reference's complete programs pass `mypy --strict`; a health check
-  that returns a falsy value shows a plain `unhealthy` (only a check that raised or timed out
-  carries a reason); the start error for unset connection settings is quoted as written; the SDK's
-  own argument refusals are `Permanent`, the same exception raised by your code is retried; the
-  health endpoints start once the broker connection is up (a liveness probe needs an initial delay
-  above `KBM_LEDSAS_CONNECT_TIMEOUT`); a process a container orchestrator restarts while a handler blocks
-  the event loop runs the command again from its first attempt; a readiness probe sees a broker
-  that stops answering only after the heartbeat timeout; never log the settings object or a dict
-  of it.
+  `my_service.py` and `send_command.py` and the API reference's complete programs, `replay_dlq.py`
+  included, pass `mypy --strict`; a health check that returns a falsy value shows a plain
+  `unhealthy` (only a check that raised or timed out carries a reason); the start error for unset
+  connection settings is quoted as written; the SDK's own argument refusals are `Permanent`, the
+  same exception raised by your code is retried; the health endpoints start once the broker
+  connection is up (a liveness probe needs an initial delay above `KBM_LEDSAS_CONNECT_TIMEOUT`); a
+  process a container orchestrator restarts while a handler blocks the event loop runs the command
+  again from its first attempt; a readiness probe sees a broker that stops answering only after the
+  heartbeat timeout; never log the settings object or a dict of it.
 - Docs: the API reference says which error constructors refuse a message that is not a `str`
   (`Retryable`, `Permanent`, `DeadlineExceeded`, `SDKError`, and `ContainerNotAllowed` also for its
   `container`; `ArgumentTypeError` takes its arguments as `TypeError` does), and that `user_message`,
   `stage` and `note` reach the caller as written, control and bidirectional characters included: a
   caller that displays them must escape them itself.
+
+- Docs: the API reference has a "Size limits" section: the reply (256 KiB), command (10 MiB) and
+  upload (256 MiB) limits and the WARNING each one gets, quoted as written; the
+  `KBM_LEDSAS_BLOB_CONN_STRING` row says which unmatched quotes get the WARNING and which stop the
+  start; an f-string, `%s` or `str.format()` of a connection setting holds its value, like a JSON
+  dump of the settings; the start record is the one log record that carries `deployment_id`; a
+  dead letter carries no SDK failure reason, so keep the service's log as long as the dead-letter
+  queue keeps messages; the time storage that stops resolving takes depends on the resolver; the
+  "tell us" paragraph of the logging rule says when it applies.
+- The example's `Dockerfile` sets `KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576`, as its `.env.example`
+  does, so an image started without the env file accepts commands up to 1 MiB, not 16 MiB; `-e`
+  overrides it. The release SBOM names the supplier of the SDK and of each dependency, and the
+  Python version and platform its hashes were resolved for.
 
 ### Security
 

@@ -495,14 +495,14 @@ def test_each_skipped_number_has_its_own_line():
 @pytest.mark.parametrize(
     "line",
     [
-        "**A storage connection string that starts or ends with an unmatched quote** gets one WARNING at start",
+        "**A storage connection string with an unmatched quote that the storage client still reads**",
         "**A blob URI or upload path that ends with whitespace**",
         "**The test double `MockBlobOperations` given an argument `ctx.blob` refuses**",
         "handler returns a result shaped like an error reply",
         "**Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`**",
         "`amqp://***:***@<host withheld>`",
         "**The SDK's log formatters write the connection settings as `**redacted**`**",
-        "kbm_ledsas_sdk.runtime.context import TextValuedEnum`",
+        "`from kbm_ledsas_sdk import TextValuedEnum` for your own annotations",
     ],
 )
 def test_the_upgrade_guide_names_the_new_warnings_and_changes(line):
@@ -519,3 +519,96 @@ def test_the_upcoming_refusals_stay_warnings_in_this_release():
     )
     for line in ("unmatched quote", "ends with whitespace", "MockBlobOperations"):
         assert line in warnings, line
+
+
+# --------------------------------------------------------------------------- #
+# Upgrade guide and README: blob path encodings, command bodies, quotes and inline comments
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "line",
+    [
+        "**An upload path or blob name that starts with whitespace**",
+        "**An upload path or blob name that holds `%2F`, `%5C` or a `%2e%2e` / `%2e` segment**",
+        "never percent-decode `BlobRef.path` before using it as a local file path",
+        "**A command body with a duplicate key or `NaN` / `Infinity`**",
+        "`The command received is not standard JSON: ...`",
+        "**A `KBM_LEDSAS_BLOB_CONN_STRING` with an inline `# comment`**",
+        "**`BlobRef.copy()` (deprecated)** works as before; type checkers now flag it",
+    ],
+)
+def test_the_upgrade_guide_names_the_new_upcoming_refusals(line):
+    warnings = flat(
+        section(
+            section(read("UPGRADING.md"), "Upgrading to 0.3.7"),
+            "WARNINGs for values a future release refuses",
+            level=3,
+        )
+    )
+    assert line in warnings, line
+
+
+def test_the_upgrade_guide_says_which_unmatched_quote_stops_the_start():
+    text = flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7"))
+    assert '`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`' in text
+    assert (
+        "One the storage client cannot read with the quote (a quote after the last `;`, as in "
+        '`...;"`, a quote after the `AccountKey`, or one in front of a first setting the string '
+        'needs, as in `"BlobEndpoint=...`) stops the start, as in 0.3.6;'
+    ) in text
+    assert "Leading whitespace is already refused" not in text
+
+
+KEY = (
+    "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/" "K1SZFPTOtr/KBHBeksoGMGw=="
+)  # the storage emulator's published development key
+AZURE = (
+    "DefaultEndpointsProtocol=https;AccountName=devstoreaccount1;"
+    f"AccountKey={KEY};EndpointSuffix=core.windows.net"
+)
+
+
+@pytest.mark.parametrize(
+    "value, starts",
+    [
+        ('"' + AZURE, True),
+        (AZURE + '"', True),
+        (AZURE + ';"', False),
+        ('"BlobEndpoint=https://a.blob.core.windows.net;SharedAccessSignature=sv=1&sig=abc', False),
+    ],
+    ids=["leading", "trailing on the last value", "after the last ;", "in front of BlobEndpoint"],
+)
+def test_an_unmatched_quote_does_what_the_upgrade_guide_says(value, starts, caplog):
+    import logging
+
+    from kbm_ledsas_sdk.blob import azure_client
+
+    azure_client._unmatched_quote_warned = False
+    if starts:
+        with caplog.at_level(logging.WARNING):
+            azure_client.AzureBlobClient(value)
+        assert azure_client.UNMATCHED_QUOTE_WARNING_TEXT in caplog.text
+    else:
+        with pytest.raises(ValueError, match="It starts or ends with a quote character"):
+            azure_client.AzureBlobClient(value)
+
+
+def test_the_upgrade_guide_says_formatting_a_setting_writes_its_value():
+    text = flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7"))
+    assert (
+        "Only `repr()` of a setting is redacted: an f-string, a `%s` or `str.format()` of "
+        "`config.rabbitmq_url` (or of the storage connection string) writes its value"
+    ) in text
+
+
+def test_the_upgrade_guide_names_the_reply_and_message_changes():
+    text = flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7"))
+    assert "raised by a handler now replies its `user_message`,** as the API reference says" in text
+    assert "(the value holds an inline '#' comment, which is read as part of the value;" in text
+    assert "The broker's TLS certificate could not be verified: ..." in text
+
+
+def test_the_readme_says_which_log_record_carries_the_deployment_id():
+    row = next(
+        line for line in README.splitlines() if line.startswith("| `KBM_LEDSAS_DEPLOYMENT_ID`")
+    )
+    assert "and on the start log record (`Starting <service> service`; other records do not" in row

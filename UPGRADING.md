@@ -82,7 +82,10 @@ refuse (this release still accepts it). Each change is listed below with what to
   the broker password and the storage account key as `***` in every text of the record. Code that reads the settings
   gets the real values, as before. **Action:** never pass `dict(config)` or `vars(config)` to
   `json.dumps` or another serializer of your own: they hold the real values; use
-  `config.model_dump()` (it redacts both) or `repr(config)`.
+  `config.model_dump()` (it redacts both) or `repr(config)`. Only `repr()` of a setting is
+  redacted: an f-string, a `%s` or `str.format()` of `config.rabbitmq_url` (or of the storage
+  connection string) writes its value, which only the SDK's formatters mask: do not put the two
+  values into text of your own.
 - **The cleartext refusal names a loopback address other than `localhost`, `127.0.0.1` or `::1`
   correctly:** `amqp:// to host '127.0.0.2' would transmit credentials in cleartext: only
   localhost, 127.0.0.1 and ::1 are exempt from this check. ...` (was `... to non-loopback host
@@ -144,15 +147,43 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   with a `TypeError`. **Action:** pass a callable or `None`.
 - **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
   decoded as before, with one WARNING per process. **Action:** pass a `str`.
-- **A storage connection string that starts or ends with an unmatched quote** gets one WARNING at
-  start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a
-  matching pair: ...`), which names no part of the value; earlier releases started silently, and
-  every storage call then failed. **Action:** quote the whole value with one matching pair of
-  quotes, or not at all.
+- **A storage connection string with an unmatched quote that the storage client still reads**
+  (the quote is read into the first or the last setting: `"DefaultEndpointsProtocol=https;...` or
+  `...;EndpointSuffix=core.windows.net"`) gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING
+  starts or ends with a quote character that is not part of a matching pair: ...`), which names no
+  part of the value; earlier releases started silently, and every storage call then failed. One
+  the storage client cannot read with the quote (a quote after the last `;`, as in `...;"`, a
+  quote after the `AccountKey`, or one in front of a first setting the string needs, as in
+  `"BlobEndpoint=...`) stops the start, as in 0.3.6; the message now names the quote, except after
+  the `AccountKey`, where it names the key. **Action:** quote the whole value with one matching
+  pair of quotes, or not at all.
 - **A blob URI or upload path that ends with whitespace** (`azblob://data/report.json `,
   `path="report "`) keeps it in the blob name, as before, with one WARNING per process (`A blob URI
-  or upload path ends with whitespace; ...`). Leading whitespace is already refused. **Action:**
+  or upload path ends with whitespace; ...`). A URI that starts with whitespace is already refused;
+  an upload path or blob name that starts with whitespace gets the WARNING below. **Action:**
   remove it.
+- **An upload path or blob name that starts with whitespace** (`path=" report"`,
+  `azblob://data/ report.json`) keeps it, as before, with one WARNING per process (`A blob upload
+  path or blob name starts with whitespace; ...`). **Action:** remove it.
+- **An upload path or blob name that holds `%2F`, `%5C` or a `%2e%2e` / `%2e` segment** is stored
+  as written, as before (a blob name is literal: it is not percent-decoded), with one WARNING per
+  process (`A blob upload path or blob name holds a percent-encoded path separator ...`).
+  **Action:** never percent-decode `BlobRef.path` before using it as a local file path, and do not
+  write such names.
+- **A command body with a duplicate key or `NaN` / `Infinity`** is processed as before (the last
+  of two equal keys wins), with one WARNING per command (`The command received is not standard
+  JSON: ...`), which names no key and no value; a future release dead-letters it on arrival.
+  **Action:** send standard JSON (unique keys, finite numbers).
+- **A `KBM_LEDSAS_BLOB_CONN_STRING` with an inline `# comment`** (a space then `#`) in a setting
+  the storage client still reads (`...;EndpointSuffix=core.windows.net # prod`) starts as before,
+  with one WARNING (`KBM_LEDSAS_BLOB_CONN_STRING looks like it carries an inline '# comment'
+  ...`); a comment after the `AccountKey` or in the `BlobEndpoint` stops the start, as in 0.3.6.
+  **Action:** put comments on their own line.
+- **`BlobRef.copy()` (deprecated)** works as before; type checkers now flag it (`deprecated`), and
+  its first call logs one WARNING per process (`BlobRef.copy() is deprecated: use
+  ref.model_copy(update={'uri': ...}) instead. ...`). It emits no `DeprecationWarning`, so `-W
+  error` is not affected; a later release removes it. **Action:** call
+  `ref.model_copy(update={"uri": ...})`.
 - **The test double `MockBlobOperations` given an argument `ctx.blob` refuses** (a `path` that is
   not a string, an `overwrite` that is not a bool, `data` that is not bytes) accepts it, as before,
   with one WARNING per call and argument that names the argument, never its value
@@ -202,6 +233,23 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 - **The health address is checked before the service connects to the broker,** so a health port in
   use now stops the start before any command is received (it stopped it before too, but only
   after connecting).
+- **A setting refused at start whose value holds a `#` after a space** (a log level, a boolean, a
+  service name, the tenant, `KBM_LEDSAS_ALLOWED_CONTAINERS`, ...) is refused as before, and its
+  message now says so: `... (the value holds an inline '#' comment, which is read as part of the
+  value; put the comment on a line of its own)`. **Action:** put comments on their own line.
+- **A broker TLS certificate the service cannot verify** stops the start as before, now with advice
+  that names `?cafile=<path>` instead of the host, port and virtual host (`... The broker's TLS
+  certificate could not be verified: ...`). **Action:** name the certificate authority's
+  certificate with `?cafile=<path>` in `KBM_LEDSAS_RABBITMQ_URL`, and use a host name the
+  certificate carries.
+
+### Error replies
+
+- **`errors.SDKError(..., user_message=...)` (and a subclass of your own) raised by a handler now
+  replies its `user_message`,** as the API reference says; 0.3.6 replied the generic
+  `UnexpectedError` text. It is still retried like any uncaught exception, and without a
+  `user_message` the caller still gets the generic text. **Action:** none, unless a caller relied
+  on the generic text for such an error.
 
 ### Blob calls
 
@@ -230,8 +278,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   that a type checker now reports already failed when it ran. **Action:** build a changed copy
   with `model_copy(update={...})`.
 - **`ExecutionContext.emit_status` names a public type:** `stage: str | TextValuedEnum`, `note:
-  str | TextValuedEnum | None` (an `Enum` member whose value is a `str`): `from
-  kbm_ledsas_sdk.runtime.context import TextValuedEnum` for your own annotations. The package reports
+  str | TextValuedEnum | None` (an `Enum` member whose value is a `str`): `from kbm_ledsas_sdk
+  import TextValuedEnum` for your own annotations (`kbm_ledsas_sdk.runtime.context` works too).
+  `BlobRef.copy()` is marked deprecated for type checkers (see above). The package reports
   100% type completeness (`pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`).
 
 ### Containers

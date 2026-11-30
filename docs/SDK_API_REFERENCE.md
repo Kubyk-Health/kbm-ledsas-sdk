@@ -17,6 +17,8 @@ Public, supported API:
 - `from kbm_ledsas_sdk import json_log_formatter` (see "Logging note")
 - `from kbm_ledsas_sdk import BlobOperations` (the type of `ctx.blob`, for
   type hints)
+- `from kbm_ledsas_sdk import TextValuedEnum` (the type of `emit_status`'s
+  `stage` and `note`, for type hints)
 - `from kbm_ledsas_sdk.models import BlobRef, Command, Response, Status, Envelope`.
   They are frozen: assigning a field (`ctx.envelope.reply_to = "..."`) raises
   `pydantic.ValidationError`; use
@@ -102,7 +104,7 @@ How every value is read:
 |----------|---------|-------------|
 | `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
 | `KBM_LEDSAS_RABBITMQ_URL` | Required | RabbitMQ connection URL (see "Transport security") |
-| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair (`DefaultEndpointsProtocol=...;"`) gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
+| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair is read in one of two ways. Where the storage client reads the quote into the first or the last setting (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), it gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. Where the storage client cannot read it (a quote after the last `;`, as in `DefaultEndpointsProtocol=...;"`, or one in front of a first setting the string needs, as in `"BlobEndpoint=...`), the start stops with the `Configuration error` above, which then adds `It starts or ends with a quote character: quote the whole value with one matching pair of quotes, or not at all.`; a quote after the `AccountKey` stops it as an `AccountKey` that is not valid base64. The previous release stopped the start in these cases too, without the quote hint. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
 | `KBM_LEDSAS_ALLOWED_CONTAINERS` | _(unset)_ | Comma-separated containers `ctx.blob` may use (`input,results`); see "Container allowlist". Unset, empty or blank: no restriction. |
 | `KBM_LEDSAS_CONTAINER` | `dev` | Informational: logged at startup as `default_container`. The `ctx.blob.upload_*` methods always take an explicit `container` and never read it. To use it as your output container, read it yourself: `os.getenv` returns the raw value: under `docker run --env-file` a quoted value keeps its quotes, so remove surrounding whitespace and one matched pair of quotes as the SDK does: `v = os.getenv("KBM_LEDSAS_CONTAINER", "").strip(); v = v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v; container = v or "dev"`. |
 | `KBM_LEDSAS_PREFETCH` | `10` | AMQP prefetch count (`1` to `1000`): commands received and held at once (see "Memory"). Handlers running at once are at most `min(KBM_LEDSAS_PREFETCH, KBM_LEDSAS_CONCURRENCY)`; below `KBM_LEDSAS_CONCURRENCY` the SDK logs one WARNING at start (`KBM_LEDSAS_PREFETCH=1 is below KBM_LEDSAS_CONCURRENCY=4: ... at most 1 handler(s) run at once ...`). |
@@ -115,13 +117,13 @@ How every value is read:
 | `KBM_LEDSAS_HEALTH_PORT` | `8090` | HTTP port for `/health` and `/ready` (`0` disables; at most `65535`). A port in use stops the service at start (see "Behavior under failure"). |
 | `KBM_LEDSAS_HEALTH_HOST` | `127.0.0.1` | Health server bind address: an IPv4 or IPv6 address or a host name. Write an IPv6 address without brackets (`::`, `::1`). Anything else (`999.1.1.1`, `[::]`) stops the start with one `Configuration error` line. `0.0.0.0` is what a container orchestrator's HTTP probes need; the SDK then logs one INFO line that the port is reachable from the network (a WARNING if `KBM_LEDSAS_HEALTH_VERBOSE` is also on). |
 | `KBM_LEDSAS_HEALTH_VERBOSE` | `false` | If `true`, health responses include SDK version, service name and per-check status (fingerprintable; for development). |
-| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. Set above `10485760` (10 MiB, the documented limit of one command, envelope and payload together) or to `0`, it gets one WARNING at start (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of one command, 10 MiB ...`): a future release lets this setting only lower that limit and refuses to start with such a value. Left unset, it is not warned on; one INFO at start says what applies (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A future release lowers the default to the documented limit of one command, 10 MiB (envelope and payload together); set it to 10485760 to apply that limit now`). |
+| `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | `16777216` (16 MiB) | Largest inbound message body (a larger one: one WARNING, DLQ) and largest serialized reply (a larger result gets one `Permanent` reply, `returned a result too large to send as a reply (... bytes serialized; the limit is ... bytes, KBM_LEDSAS_MAX_PAYLOAD_BYTES)`). A command without `reply_to` gets no reply, so its result is not size-checked. It is not serialized either: only its type is checked (see "Return value"). `0` disables both; max `268435456` (256 MiB). The broker's `max_message_size` (16 MiB by default on RabbitMQ 4.x) applies first: a larger message is refused at publish with `PRECONDITION_FAILED` and never reaches the SDK. Set above `10485760` (10 MiB, the documented limit of one command, envelope and payload together) or to `0`, it gets one WARNING at start (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of one command, 10 MiB ...`): a future release lets this setting only lower that limit and refuses to start with such a value. Left unset, it is not warned on; one INFO at start says what applies (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A future release lowers the default to the documented limit of one command, 10 MiB (envelope and payload together); set it to 10485760 to apply that limit now`). Within this setting, a reply above 256 KiB and a command above 10 MiB get one WARNING each (see "Size limits"). |
 | `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `0` | If `1` (or `true`), downgrade the refusal of cleartext `amqp://` to a host other than `localhost`, `127.0.0.1` or `::1`, and of `no_verify_ssl`, to a WARNING (see "Transport security"). |
 | `KBM_LEDSAS_TENANT` | _(unset)_ | Optional tenant for topology names (see "AMQP Topology"). Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. |
 | `KBM_LEDSAS_DEBUG` | `0` | If `1` (or `true`), print the full traceback of a configuration error at start instead of the one-line message. |
 | `KBM_LEDSAS_CONNECT_TIMEOUT` | `15` | Seconds one connection attempt to the broker may take (`1` to `300`), at start and on every reconnect. The SDK first logs `Connecting to the AMQP broker at amqp://***:***@<host>:<port>/ (timeout 15s, heartbeat 60s)` (the URL's user name and password, every value of its query string and its fragment are masked: `amqps://***:***@host:5671/vhost?heartbeat=***`). A broker that does not answer fails the start within this time (`Could not connect to the AMQP broker at ...: no answer within 15s (KBM_LEDSAS_CONNECT_TIMEOUT) ...`, then the closing ERROR line `ServiceApp exiting (startup failure already reported above). Reason class: ...` and exit code 1) instead of after the operating system's 75 s to 2+ minutes. |
 | `KBM_LEDSAS_HEARTBEAT` | `60` | AMQP heartbeat interval in seconds that the SDK asks the broker for (`0` to `600`; `0` turns heartbeats off, and with it the detection of a broker that stops answering). The default `60` is the interval earlier releases already used. A dead broker or network path is detected after `3 × (interval + 1)` seconds (183 s at the default 60) plus up to half an interval, and the SDK reconnects (see "Broker outages are SDK log events"). Until then `/ready` keeps answering `200`: a broker that stops answering without closing the connection (a paused container, a network path that drops packets) takes a readiness probe that long to see. Where failover time matters, lower the interval (at `15`, about 48 to 56 s). A handler that blocks the event loop longer than about two heartbeat intervals loses the connection, and the redelivery counts toward `KBM_LEDSAS_MAX_RETRIES` (see "Blocking code is not timed out"): run blocking work with `asyncio.to_thread(...)` rather than raising the heartbeat. A `?heartbeat=` in `KBM_LEDSAS_RABBITMQ_URL` wins over this setting (only in lowercase: the AMQP client library ignores another spelling such as `?HEARTBEAT=`, and the SDK then adds its own); its value must be a whole number from `0` to `600`, else `Configuration error: KBM_LEDSAS_RABBITMQ_URL: ?heartbeat='abc' is not a whole number of seconds between 0 and 600 (0 turns heartbeats off, so a broker that stops answering is not detected)`. |
-| `KBM_LEDSAS_DEPLOYMENT_ID` | _(unset)_ | Your build or deployment identifier (for example the commit id), reported as `deployment_id` by `/health` and `/ready` (see "Deployment id"). The SDK does not set it. Surrounding whitespace and one matched pair of surrounding quotes are removed, and a blank value counts as unset. |
+| `KBM_LEDSAS_DEPLOYMENT_ID` | _(unset)_ | Your build or deployment identifier (for example the commit id), reported as `deployment_id` by `/health` and `/ready` and on the start record of the log (see "Deployment id"). The SDK does not set it. Surrounding whitespace and one matched pair of surrounding quotes are removed, and a blank value counts as unset. |
 | `KBM_LASTCOMMITID` | _(unset)_ | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank; prefer `KBM_LEDSAS_DEPLOYMENT_ID`. |
 
 **Inline comments.** A value of `KBM_LEDSAS_DEPLOYMENT_ID` (or its older
@@ -129,7 +131,16 @@ alias `KBM_LASTCOMMITID`) or `KBM_LEDSAS_CONTAINER` with a space then `#`
 in it is kept as it is, with one WARNING at start (`KBM_LEDSAS_DEPLOYMENT_ID
 looks like it carries an inline '# comment' (a space then '#'): ...`):
 `docker run --env-file` passes the rest of the line through. Put comments
-on their own line.
+on their own line. A setting the SDK refuses at start (a log level, a
+boolean, a service name, ...) whose value holds a `#` after a space says so
+in its message (`... (the value holds an inline '#' comment, which is read
+as part of the value; put the comment on a line of its own)`). A
+`KBM_LEDSAS_BLOB_CONN_STRING` with a space then `#` in a setting the
+storage client still reads (`...;EndpointSuffix=core.windows.net #
+prod`) starts with one WARNING (`KBM_LEDSAS_BLOB_CONN_STRING looks like it
+carries an inline '# comment' ...`); a future release refuses it at
+start. A comment after the `AccountKey` or in the `BlobEndpoint` stops the
+start, as in earlier releases.
 
 ### Handler Timeout
 
@@ -176,7 +187,10 @@ given.
   verification stays on. For a private
   certificate authority keep verification on and name its certificate:
   `amqps://user:password@broker:5671/?cafile=/etc/ssl/broker-ca.pem`;
-  `?certfile=<path>&keyfile=<path>` give a client certificate. The paths
+  `?certfile=<path>&keyfile=<path>` give a client certificate. A broker
+  certificate the service cannot verify stops the start with `Could not
+  connect to the AMQP broker at ...: ... The broker's TLS certificate could
+  not be verified: ... ?cafile=<path> ...`. The paths
   are read inside the service's container; like every query value, they
   are masked in log records. A path that names no file (or a file the
   service cannot read; for `?capath=`, no directory) stops the start with
@@ -431,7 +445,10 @@ on 3.11 for 16 MiB of only empty or nested arrays and objects (hardware
 dependent). Large data belongs in a blob. The parser accepts `NaN`, `Infinity` and `-Infinity` (float
 `nan` / `inf` in the handler, `null` in a reply), and the last of two
 equal keys wins (only it counts toward the limit); send standard JSON
-(RFC 8259). Two cases follow the Python version's own parser (about
+(RFC 8259). Each such command is processed as before and gets one WARNING
+(`The command received is not standard JSON: ...`, with its delivery and
+command ids, never a key or a value); a future release dead-letters it on
+arrival. Two cases follow the Python version's own parser (about
 1000 levels on 3.11, far deeper on 3.13): a repeated key whose
 discarded value is nested past that point can be dead-lettered on 3.11
 and processed on 3.13, and a body nested past it that is also invalid
@@ -734,7 +751,8 @@ rules above do not apply, and the command is acknowledged. **With
 `reply_to`** the result is checked and serialized on the service's event
 loop before the reply is sent, so a large result holds the loop
 (health probes and other handlers wait): put large data in blob storage
-and return its reference.
+and return its reference. A result above 256 KiB gets one WARNING (see
+"Size limits").
 
 A return value that is not a dict, or (with `reply_to`) a dict with a
 refused key or value, is a handler bug: one ERROR, a `Permanent` reply,
@@ -753,6 +771,26 @@ reason in the brackets, which depends on its version (for example
 `(Maximum serialization depth exceeded)`). A request `payload` can
 be 255 levels deep, so a handler that returns it, or wraps it, can reach
 this limit.
+
+### Size limits
+
+A service stays within these documented limits. Going above one is not
+refused in this release: the reply is sent, the command is processed and
+the blob is stored, with one WARNING for each oversized reply, command or
+upload, which names the sizes, never the data. A future release refuses
+the first three; a streamed upload stays accepted.
+
+| Limit | What it applies to | The WARNING above it |
+|-------|--------------------|----------------------|
+| 256 KiB (262144 bytes) | the serialized result a handler returns, sent as the reply (with `reply_to`) | `The reply of <name> is <n> bytes, above the documented reply limit of 262144 bytes (256 KiB). It is accepted in this release, but a future release will refuse it: store the result in blob storage and return its reference.` |
+| 10 MiB (10485760 bytes) | one command received, envelope and payload together | `The command received is <n> bytes, above the documented message limit of 10485760 bytes (10 MiB). It is accepted in this release, but a future release will refuse it: send a blob reference in the command instead of the data.` |
+| 256 MiB (268435456 bytes) | one blob stored with `upload_bytes`, `upload_json` or `upload_text` | `The blob being uploaded is <n> bytes, above the documented upload limit of 268435456 bytes (256 MiB). It is accepted in this release, but a future release will refuse it: split the data across several blobs.` |
+| 256 MiB (268435456 bytes) | one blob stored with `upload_stream` | once, when the stream first goes over: `The stream being uploaded has reached <n> bytes, above the documented upload limit of 268435456 bytes (256 MiB). It is still stored: where you can, split the data across several blobs or keep each blob under 256 MiB.` |
+
+`KBM_LEDSAS_MAX_PAYLOAD_BYTES` (16 MiB by default) is a separate, hard
+limit on the same reply and command: a reply above it is refused with a
+`Permanent` reply, and a command above it is dead-lettered (see
+"Environment Variables"). Keep large data in blobs and pass a reference.
 
 ### AMQP Topology
 
@@ -818,8 +856,11 @@ holding the reason carries it (for example ERROR `Permanent error in handler` wi
 `error_message`, WARNING `Deadline already exceeded`, ERROR `Max retries
 (3) exceeded, sending to DLQ`). Every attempt and replay keeps the
 `correlation_id`; each delivery's `Received command` record pairs its
-`message_id` with it. A command refused on arrival never runs and has one
-record:
+`message_id` with it. The message itself carries no SDK failure reason and
+no count of the SDK's attempts, so keep the service's log at least as long as its
+dead-letter queue keeps messages (7 days): once the log is gone, the reason
+for a dead letter cannot be found. A command refused on arrival never runs
+and has one record:
 
 | Refused because | The record carries |
 |-----------------|--------------------|
@@ -1419,8 +1460,8 @@ escape them itself.
 An `Enum` member whose value is a `str` (`class Stage(Enum): DOWNLOADING
 = "downloading"`) is accepted for `stage` and `note` and sent as that
 value. Its type in the signature, `TextValuedEnum`, is importable for your
-own annotations: `from kbm_ledsas_sdk.runtime.context import
-TextValuedEnum`. A type checker reports an `IntEnum` member (or any `Enum` with
+own annotations: `from kbm_ledsas_sdk import TextValuedEnum` (the path of
+earlier releases, `kbm_ledsas_sdk.runtime.context`, still works). A type checker reports an `IntEnum` member (or any `Enum` with
 values that are not text) as an error, as the call refuses it.
 
 **Raises** (before anything is published; uncaught, replied as
@@ -1481,8 +1522,13 @@ container before anything is sent (see "Container allowlist").
   other character (letters, digits, `/`, `-`, `_`, `.`, spaces, `%`,
   non-ASCII letters) is accepted. A path that ends with whitespace is
   kept as written, with one WARNING per process (`A blob URI or upload path
-  ends with whitespace; ...`); a future release refuses it, as it refuses
-  leading whitespace. An invalid path raises `ValueError`
+  ends with whitespace; ...`); a path that starts with whitespace too (`A
+  blob upload path or blob name starts with whitespace; ...`); a future
+  release refuses both. A path that holds `%2F`, `%5C` or a `%2e%2e` /
+  `%2e` segment is stored as written (the name is not percent-decoded),
+  with one WARNING per process (`A blob upload path or blob name holds a
+  percent-encoded path separator ...`); a future release refuses it. An
+  invalid path raises `ValueError`
   **before anything is written**; a `path` that is not a string raises
   `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError`
   (an `except ValueError` still catches it).
@@ -1497,7 +1543,8 @@ container before anything is sent (see "Container allowlist").
 
 Uncaught, every `TypeError` / `ValueError` above is replied as
 `Permanent` (not retried). Each upload returns a `BlobRef` (its `uri`;
-`version_id` when the container has versioning enabled).
+`version_id` when the container has versioning enabled). An upload above
+256 MiB is stored, with one WARNING (see "Size limits").
 
 **Raises, every `download_*` method:**
 - `ValueError` (a pydantic `ValidationError`): `blob_ref` is not a valid
@@ -1724,8 +1771,9 @@ or `errors.DeadlineExceeded`, the subclasses of `errors.SDKError`. Every
 `errors.SDKError` has a `user_message` attribute (the caller-facing
 message, or `None`); a bare `DeadlineExceeded()` has the message
 `Processing deadline exceeded`. A bare `errors.SDKError` (or a subclass of
-your own) is handled like any uncaught exception: retried, then replied as
-`UnexpectedError`. `except errors.SDKError` catches only these classes,
+your own) is retried like any uncaught exception, then replied as
+`UnexpectedError`, with its `user_message` when set (else the generic
+message). `except errors.SDKError` catches only these classes,
 not what the SDK's own calls raise:
 
 | Raised by `ctx.blob` / `ctx.emit_status` | Exception class | If your handler does not catch it |
@@ -1775,7 +1823,10 @@ dead-lettered. A storage host name that stops resolving (a stopped
 storage container on a Docker network, for example) takes longer still:
 each attempt also waits for the name lookups to fail (about 23 s per
 attempt in a container on the base image), so the reply then arrives
-after about 100 s. Each failed attempt logs one WARNING, `Transient error in
+after about 100 s. The lookup time depends on the resolver the container
+uses (its timeout, its number of tries and the search domains it tries),
+so on another network the reply can come sooner (about 1 minute) or
+later: measure it on your own setup. Each failed attempt logs one WARNING, `Transient error in
 handler: blob storage not reachable (...)`, without a traceback (the
 storage client's own `Failed to download blob (transient storage
 error)` line, or its upload / stream counterpart, is INFO); if storage
@@ -1892,9 +1943,11 @@ traceback and in its stack.
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
 | the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`, also percent-encoded; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in any form, in every record, error reply, `user_message` and status text | `***` |
 
-A dict, list, tuple or set field is masked in a copy, item by item (one
-too deep or large to walk becomes `<withheld: too deeply nested or too
-large to mask>`). Masking fails closed: text it cannot mask becomes
+A dict, list, tuple or set field is masked in a copy, item by item (a
+part nested too deeply becomes `<withheld: too deeply nested or too large
+to mask>`; once 10 000 items of a field are walked, the rest of each list,
+tuple, set or dict becomes one such item, so a record stays about the size
+of its input). Masking fails closed: text it cannot mask becomes
 `<withheld: secret masking failed>` (a field), `<record text withheld:
 secret masking failed>` (the message) or `<traceback withheld: secret
 masking failed>`, and the record is still written. Other secrets (a token
@@ -2504,9 +2557,13 @@ and as the message itself, and write the broker password and the storage
 account key as `***` in every text of the record (the message, every
 field, an exception's text and the traceback). `str()` and comparisons give the value,
 and so does a JSON dump of `vars(config)` or `dict(config)`
-(`json.dumps(vars(config))`, `json.dumps(dict(config))`) in your own code:
-never log the settings object or a dict of it through another formatter
-or serializer (rule 4 of "Logging rule for your service").
+(`json.dumps(vars(config))`, `json.dumps(dict(config))`) in your own code,
+and so does an f-string, a `%s` or `str.format()` that formats one of the
+two values (`f"{config.rabbitmq_url}"`): the SDK's formatters mask the
+broker password and the account key in such text, no other code does.
+So never log the settings object or a dict of it through another formatter
+or serializer (rule 4 of "Logging rule for your service"), and do not put
+the two values into text of your own.
 The client-library objects the transport holds keep the credentials: do
 not dump them (`rich.inspect(all=True)`, crash reporters that serialise
 locals).
@@ -2842,7 +2899,10 @@ patient health information: keeping it out of the log is your code's job.
 If you find that your service has written patient health information to a
 log, tell us as soon as you notice, by email to security@kebormed.com (not
 in a public issue), with the service name and the time range but not the
-data itself, and we will agree the next steps with you.
+data itself, and we will agree the next steps with you. This applies to a
+service you have handed over for deployment. Logs written only on your own
+development machine you can delete yourself; fix the code before the next
+hand-over.
 
 ---
 
@@ -2904,8 +2964,11 @@ rejects:
 A blob name that ends with whitespace (`azblob://data/report.json `) is
 accepted and keeps it, with one WARNING per process (`A blob URI or upload
 path ends with whitespace; it is kept as part of the blob name ...`), which
-names no value; a future release refuses it, as it refuses leading
-whitespace. The same holds for an upload `path`.
+names no value; a blob name that starts with whitespace
+(`azblob://data/ report.json`) too (`A blob upload path or blob name
+starts with whitespace; ...`); a future release refuses both. A URI that
+itself starts with whitespace stays refused (see above). The same holds
+for an upload `path`.
 
 Messages never quote the query, fragment or user info of the rejected
 value (they show `scheme://host/path?<redacted>`); `str(error)`,
@@ -2920,15 +2983,22 @@ new one with `BlobRef.from_uri(...)`. `ref.model_copy(update={"uri":
 and `BlobRef.model_validate(ref)` check the URI the same way, and every
 `ctx.blob` call checks a `BlobRef` again before it uses or logs its URI, so
 a `BlobRef` the SDK reads holds a URI that passed these checks.
-`ref.copy()` is kept as a deprecated alias of `model_copy()` (it takes no
-`include` / `exclude`) and emits no `DeprecationWarning`; call
+`ref.copy()` is deprecated: a deprecated alias of `model_copy()` (it
+takes no `include` / `exclude`); type checkers flag it (`deprecated`),
+and the first call logs one WARNING per process (`BlobRef.copy() is
+deprecated: use ref.model_copy(update={'uri': ...}) instead. ...`); it
+emits no `DeprecationWarning`. It is removed in a later release; call
 `ref.model_copy(update={"uri": ...})` instead.
 
 **The blob name is literal.** The part after `azblob://<container>/` is
 the blob's name exactly as written: it is not percent-decoded.
 `azblob://data/a b.json` names `a b.json`, and `azblob://data/a%20b.json`
 names another blob, `a%20b.json`. Only the `versionId` value is
-percent-decoded. Upload calls
+percent-decoded. `.path` is that literal name: never percent-decode it
+before using it as a local file path. A name that holds `%2F`, `%5C` or a
+`%2e%2e` / `%2e` segment is accepted with one WARNING per process (`A blob
+upload path or blob name holds a percent-encoded path separator ...`); a
+future release refuses it. Upload calls
 return names the same way (`azblob://data/a b.bin`,
 `azblob://data/café/ü.bin`). Pass URIs on as plain strings: a URI library
 that percent-encodes or normalizes them (.NET `System.Uri`, JavaScript
@@ -3169,6 +3239,12 @@ commit id. Surrounding whitespace and a matched pair of quotes are removed:
 
 The key is **omitted** when both are unset or blank, so treat
 `deployment_id` as an optional field.
+
+In the log, only the start record (INFO `Starting <service> service`)
+carries it, as the field `deployment_id` next to `sdk_version`; the
+records about each command and the WARNINGs and ERRORs do not. To tell
+builds apart in a log search, find the start record of the run, or add the
+id to your own records with `extra=`.
 
 ### Default checks
 
