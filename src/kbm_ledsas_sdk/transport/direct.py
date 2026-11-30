@@ -60,7 +60,7 @@ from kbm_ledsas_sdk.utils.logging import (
     watch_broker_outages,
 )
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 # The URL-security check and credential scrubber
 # now live in ``kbm_ledsas_sdk.runtime.security`` so SDKConfig's
@@ -305,7 +305,7 @@ class DirectTransport(Transport):
 
     # Replies above the documented reply limit are sent with a WARNING
     # (a future release refuses them).
-    reply_size_warn_bytes = INLINE_REPLY_MAX_BYTES
+    reply_size_warn_bytes: "int | None" = INLINE_REPLY_MAX_BYTES
 
     #: Upper bound, in seconds, for each broker round trip made once
     #: shutdown has begun: the reply/status publishes of commands still in
@@ -387,16 +387,16 @@ class DirectTransport(Transport):
         # Held so that no display path (repr of the transport's attributes,
         # pprint, rich.inspect) shows the credentials; see RedactedStr.
         register_connection_secrets(rabbitmq_url, blob_conn_string)
-        self.rabbitmq_url = redacted(rabbitmq_url)
+        self.rabbitmq_url: str | None = redacted(rabbitmq_url)
         self.heartbeat = heartbeat
-        self.blob_conn_string = redacted(blob_conn_string)
+        self.blob_conn_string: str | None = redacted(blob_conn_string)
         self.service_name = service_name
         self.tenant = tenant
         self.prefetch_count = prefetch_count
         self.default_container = default_container
         self.max_payload_bytes = max_payload_bytes
         self.connect_timeout = connect_timeout
-        self.publish_channels = max(1, int(publish_channels))
+        self.publish_channels: int = max(1, int(publish_channels))
 
         # AMQP components (initialized in start())
         self.connection: aio_pika.Connection | None = None
@@ -467,11 +467,13 @@ class DirectTransport(Transport):
         self._consumer_check_warned: bool = False
 
         # Blob components
-        self.azure_client = AzureBlobClient(
+        self.azure_client: AzureBlobClient = AzureBlobClient(
             blob_conn_string if blob_conn_string is None else str(blob_conn_string),
             default_container,
         )
-        self.blob_ops = DirectBlobOperations(self.azure_client, default_container)
+        self.blob_ops: DirectBlobOperations = DirectBlobOperations(
+            self.azure_client, default_container
+        )
 
         logger.info(
             "DirectTransport initialized",

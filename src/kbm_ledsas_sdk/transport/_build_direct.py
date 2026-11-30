@@ -6,6 +6,7 @@ client libraries are only loaded when a service starts.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import TYPE_CHECKING
 
@@ -16,7 +17,7 @@ from .direct import DirectTransport
 if TYPE_CHECKING:
     from ..runtime.config import SDKConfig
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 
 def warn_unknown_settings() -> None:
@@ -247,8 +248,8 @@ def warn_payload_setting_above_message_limit(config: SDKConfig) -> None:
     above the documented limit of one command (10 MiB, see
     :mod:`runtime.limits`) or to 0 (no SDK limit). A future release lets
     the setting only lower the limit and refuses to start with such a
-    value. The default (16 MiB, left unset) is not warned on: a future
-    release's default is the documented limit."""
+    value. The default (16 MiB, left unset) is not warned on: one INFO
+    record says that a future release's default is the documented limit."""
     from ..runtime import limits
     from ..runtime.config import SDKConfig
 
@@ -258,6 +259,23 @@ def warn_payload_setting_above_message_limit(config: SDKConfig) -> None:
     default = SDKConfig.model_fields["max_payload_bytes"].default
     explicit = (os.environ.get(_PAYLOAD_SETTING) or "").strip() != ""
     if not explicit and value == default:
+        # Not a warning (the default is not misconfigured): one INFO record
+        # that names the upcoming change of the default.
+        if value > limits.MESSAGE_MAX_BYTES:
+            logger.info(
+                "%s is not set: commands up to %s are accepted (the default). "
+                "A future release lowers the default to the documented limit "
+                "of one command, %s (envelope and payload together); set it "
+                "to %d to apply that limit now",
+                _PAYLOAD_SETTING,
+                _mib(value),
+                _mib(limits.MESSAGE_MAX_BYTES),
+                limits.MESSAGE_MAX_BYTES,
+                extra={
+                    "max_payload_bytes": value,
+                    "message_limit_bytes": limits.MESSAGE_MAX_BYTES,
+                },
+            )
         return
     if value != 0 and value <= limits.MESSAGE_MAX_BYTES:
         return

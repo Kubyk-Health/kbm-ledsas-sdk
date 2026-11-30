@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 from ..models.errors import ArgumentTypeError
 from ..utils.logging import masked_logger, redact_secrets
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 # A check: sync or async, taking no arguments; its (awaited) result is
 # read as true or false.
@@ -136,7 +137,7 @@ class HealthCheckRegistry:
         if name in self._checks:
             raise ValueError(f"Health check already registered: {name!r}")
         if not callable(check):
-            raise TypeError(
+            raise ArgumentTypeError(
                 f"Health check {name!r} must be a function taking no "
                 f"arguments, got {type(check).__name__}"
             )

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
@@ -19,10 +20,10 @@ from ..runtime.security import _read_env
 from ..utils.logging import masked_logger
 from .checks import CheckResult, HealthCheckRegistry
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 # aiohttp's own request-handling records (passed to aiohttp as its logger):
 # a child of the SDK logger, so they use the SDK's log format and level.
-http_logger = masked_logger(f"{__name__}.http")
+http_logger: logging.Logger = masked_logger(f"{__name__}.http")
 
 ReadinessSignal = Callable[[], Awaitable[CheckResult]]
 LivenessSignal = Callable[[], Awaitable[CheckResult]]
@@ -414,7 +415,7 @@ class HealthServer:
         self.liveness_registry = liveness_registry
         self.readiness_registry = readiness_registry
         self.default_readiness = default_readiness
-        self.default_liveness = default_liveness or _trivial_liveness
+        self.default_liveness: LivenessSignal = default_liveness or _trivial_liveness
         # By default, return minimal {"status": ...} body.
         # Verbose mode (opt-in via KBM_LEDSAS_HEALTH_VERBOSE=1) adds
         # service name, SDK version, and per-check status — useful for

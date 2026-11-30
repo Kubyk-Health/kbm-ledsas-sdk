@@ -81,6 +81,14 @@ class JSONFormatter(logging.Formatter):
     as ``"<TypeName (repr failed)>"``. A message whose ``%`` arguments
     cannot be formatted is written as its template.
 
+    The broker URL and the storage connection string of the configuration
+    (``config.rabbitmq_url`` / ``config.blob_conn_string``, also inside
+    ``dict(config)`` or ``vars(config)``) are written ``**redacted**``
+    wherever a record carries them (a field, an item of a field, a message
+    argument), and the secrets the SDK is configured with (the broker
+    password, the storage account key) are written ``***`` in every text
+    of the record.
+
     ``timestamp`` is UTC ISO 8601 with milliseconds and a ``Z`` suffix
     (``2026-10-14T05:43:15.123Z``), so records from hosts in different
     time zones line up and records within the same second keep their
@@ -142,7 +150,9 @@ class JSONFormatter(logging.Formatter):
             if key in log_data:
                 # Don't let an extra= key overwrite our own canonical keys.
                 continue
-            log_data[key] = value
+            # A credential-bearing setting is written "**redacted**" and a
+            # configured secret "***" (see _for_output).
+            log_data[key] = _for_output(value)
 
         if self._stamp_service_name and "service_name" not in log_data:
             # A record of another library (the broker client's connection
@@ -155,7 +165,9 @@ class JSONFormatter(logging.Formatter):
             # A traceback already rendered for the record (exc_text: the
             # masked one of a handler failure, see SecretMaskFilter) is used
             # as it is.
-            log_data["exception"] = record.exc_text or self.formatException(record.exc_info)
+            log_data["exception"] = mask_configured_secrets(
+                record.exc_text or self.formatException(record.exc_info)
+            )
 
         try:
             line = json.dumps(log_data, default=_safe_repr, allow_nan=False)
@@ -204,13 +216,135 @@ def _without_surrogates(value: Any, depth: int = 0) -> Any:
 
 
 def _record_message(record: logging.LogRecord) -> str:
-    """The record's message; its template when the ``%`` arguments cannot
-    be formatted (a wrong placeholder, an argument whose ``__str__``
-    raises), as the text format does."""
+    """The record's message as the formatters write it (see
+    :func:`_for_output`: a credential-bearing setting is written
+    ``**redacted**``, a configured secret ``***``); its template when the
+    ``%`` arguments cannot be formatted (a wrong placeholder, an argument
+    whose ``__str__`` raises), as the text format does. The record itself
+    is not changed (another handler writes it as it is)."""
     try:
-        return record.getMessage()
+        redacted_type = _redacted_str_type()
+        if redacted_type is not None and isinstance(record.msg, redacted_type):
+            # logger.info(config.rabbitmq_url): the setting is the message.
+            return _REDACTED_TEXT
+        args = record.args
+        if args:
+            redacted_args = _for_output(args)
+            # (an argument that contains itself makes the whole args its
+            # repr(): the message is then formatted as usual, masked)
+            if redacted_args is not args and type(redacted_args) is type(args):
+                msg = str(record.msg)
+                return mask_configured_secrets(msg % redacted_args)
+        return mask_configured_secrets(record.getMessage())
     except Exception:
-        return _safe_str(record.msg)
+        return mask_configured_secrets(_safe_str(record.msg))
+
+
+# Written in place of a credential-bearing setting (the broker URL or the
+# storage connection string of the configuration) by the SDK's formatters.
+_REDACTED_TEXT = "**redacted**"
+# runtime.security.RedactedStr, looked up when first needed (that module
+# imports this one).
+_redacted_str_class: "type | None" = None
+
+
+def _redacted_str_type() -> "type | None":
+    global _redacted_str_class
+    if _redacted_str_class is None:
+        try:
+            from ..runtime.security import RedactedStr
+        except Exception:  # pragma: no cover - not importable yet: nothing to redact
+            return None
+        _redacted_str_class = RedactedStr
+    return _redacted_str_class
+
+
+def _for_output(
+    value: Any,
+    depth: int = 0,
+    budget: "_MaskBudget | None" = None,
+    active: "set[int] | None" = None,
+) -> Any:
+    """``value`` as the SDK's formatters write it: a credential-bearing
+    setting of the configuration (a ``RedactedStr``: the broker URL, the
+    storage connection string, as ``dict(config)`` or ``vars(config)`` give
+    them) becomes ``**redacted**`` and every other text has the secrets the
+    SDK is configured with masked (see :func:`mask_configured_secrets`):
+    a string itself, the keys and items of dicts, lists, tuples and sets
+    (as a copy; the caller's object is never changed), and the text any
+    other value is written as (its ``repr()``, which the formatters write in
+    its place: an exception, ``bytes``, a mapping that is not a dict,
+    another object) when that text holds a configured secret. The value
+    itself when nothing changes. A field holding a container that contains
+    itself is written as its ``repr()``, as the formatters write such a field
+    (it has no JSON form), with the configured secrets masked. A part deeper
+    than ``_MASK_MAX_DEPTH`` levels, or past ``_MASK_MAX_ITEMS`` items in
+    all, becomes a placeholder (fails closed, as the record masking does)."""
+    if budget is None:
+        try:
+            return _for_output(value, depth, _MaskBudget(), active)
+        except _ContainsItself:
+            return mask_configured_secrets(_safe_repr(value))
+    if active is None:
+        active = set()
+    budget.left -= 1
+    if budget.left < 0 or depth > _MASK_MAX_DEPTH:
+        return _WITHHELD_NESTED
+    if isinstance(value, str):
+        redacted_type = _redacted_str_type()
+        if redacted_type is not None and isinstance(value, redacted_type):
+            return _REDACTED_TEXT
+        masked = mask_configured_secrets(value)
+        return value if masked == value else masked
+    if isinstance(value, (int, float, bool, type(None))):
+        return value
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if id(value) in active:
+            # The field is written as its (masked) repr(): see the top call.
+            raise _ContainsItself
+        active.add(id(value))
+        try:
+            return _container_for_output(value, depth, budget, active)
+        finally:
+            active.discard(id(value))
+    # Another value (bytes, an exception, a mapping that is not a dict, any
+    # object): the formatters write its repr(); mask that when it holds a
+    # configured secret (only looked at when the SDK has one registered).
+    if not _REGISTERED_SECRETS:
+        return value
+    text = _safe_repr(value)
+    masked = mask_configured_secrets(text)
+    return value if masked == text else masked
+
+
+class _ContainsItself(Exception):
+    """A container inside a field contains itself (see :func:`_for_output`)."""
+
+
+def _container_for_output(value: Any, depth: int, budget: "_MaskBudget", active: "set[int]") -> Any:
+    """The dict / list / tuple / set part of :func:`_for_output`."""
+    if isinstance(value, dict):
+        out = {}
+        changed = False
+        for key, item in list(value.items()):
+            new_key = _for_output(key, depth + 1, budget, active)
+            new_item = _for_output(item, depth + 1, budget, active)
+            changed = changed or new_key is not key or new_item is not item
+            out[new_key] = new_item
+        return out if changed else value
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        new_items = [_for_output(item, depth + 1, budget, active) for item in items]
+        if all(new is old for new, old in zip(new_items, items)):  # noqa: B905
+            return value
+        if isinstance(value, frozenset):
+            return frozenset(new_items)
+        if isinstance(value, set):
+            return set(new_items)
+        if isinstance(value, tuple):
+            return tuple(new_items)
+        return new_items
+    return value
 
 
 def _non_finite_as_text(value: Any, depth: int = 0) -> Any:
@@ -320,7 +454,9 @@ class TextFormatter(logging.Formatter):
     the field values and an exception's text are escaped, so no value can
     move the cursor, recolor the terminal or forge a line; a traceback
     follows the line, each of its lines indented by ``  | ``. The level
-    name is colored when stderr is a terminal.
+    name is colored when stderr is a terminal. The connection settings and
+    the configured secrets are written as in the JSON format
+    (``**redacted**`` / ``***``).
     """
 
     # ANSI color codes
@@ -367,7 +503,7 @@ class TextFormatter(logging.Formatter):
         for key, value in record.__dict__.items():
             if key in JSONFormatter._STANDARD_RECORD_ATTRS or key in self._NOT_AS_PAIRS:
                 continue
-            pairs.append(f"{_escape_text(str(key))}={_format_value(value)}")
+            pairs.append(f"{_escape_text(str(key))}={_format_value(_for_output(value))}")
         if pairs:
             line += " " + " ".join(pairs)
 
@@ -381,7 +517,9 @@ class TextFormatter(logging.Formatter):
         if record.stack_info:
             extra_lines.append(self.formatStack(record.stack_info))
         for block in extra_lines:
-            escaped = _CONTROL_CHARS_BUT_NEWLINE.sub(_escape_control, block)
+            escaped = _CONTROL_CHARS_BUT_NEWLINE.sub(
+                _escape_control, mask_configured_secrets(block)
+            )
             line += "".join(f"\n  | {ln}" for ln in escaped.splitlines())
         return line
 
@@ -524,6 +662,10 @@ def _mask_quoted_userinfo(match: "re.Match[str]") -> str:
     at = run.rfind("@")
     if at <= 0 or _USERINFO_QUOTES.isdisjoint(run[:at]):
         return match.group(0)
+    if at_after_authority(run):
+        # The text after the last '@' may be a piece of the password, of
+        # the virtual host or of a query value (see mask_url_secrets).
+        return f"{scheme}***:***@{HOST_WITHHELD}"
     return f"{scheme}***:***@{run[at + 1:]}"
 
 
@@ -573,8 +715,48 @@ def _userinfo_end(rest: str) -> int:
     (``amqp://user:pa@ss/wo#rd@host/`` masks ``user:pa@ss/wo#rd``), so no
     ``/``, ``?`` or ``#`` is taken for the end of the user info; an ``@``
     in the virtual host or the query (written ``%40`` in a URL the SDK
-    accepts) masks the host and the path as well."""
+    accepts) masks the host and the path as well; the text after it is
+    then not shown either (see :func:`at_after_authority`)."""
     return rest.rfind("@")
+
+
+# Written in place of everything after the last '@' of a broker URL that
+# holds an '@' after its first '/', '?' or '#' (see at_after_authority):
+# the text there may be a piece of the password, of the virtual host or of
+# a query value, not the host.
+HOST_WITHHELD = "<host withheld>"
+
+
+def _authority_end(rest: str) -> int:
+    """The index of the first ``/``, ``?`` or ``#`` of ``rest`` (its length
+    when there is none)."""
+    end = len(rest)
+    for char in "/?#":
+        index = rest.find(char, 0, end)
+        if index != -1:
+            end = index
+    return end
+
+
+def at_after_authority(rest: str) -> bool:
+    """True when ``rest`` (a broker URL after its ``scheme://``) holds an
+    ``@`` after its first ``/``, ``?`` or ``#``: the text after the last
+    ``@`` may then be a piece of the password (one with an unencoded ``/``,
+    ``?`` or ``#``), of the virtual host or of a query value
+    (``u:pw@host/?name=a@tail``) rather than the host, so the masking does
+    not show it. Linear in the length of ``rest``."""
+    return rest.find("@", _authority_end(rest)) != -1
+
+
+def host_is_ambiguous(rest: str) -> bool:
+    """True when the host of ``rest`` (a broker URL after its
+    ``scheme://``) cannot be told apart from its credentials: an ``@``
+    after its first ``/``, ``?`` or ``#`` (see :func:`at_after_authority`),
+    or more than one ``@`` before it. The rule of
+    ``runtime.security.broker_url_is_ambiguous``, on the text as written;
+    linear in the length of ``rest``."""
+    end = _authority_end(rest)
+    return rest.count("@", 0, end) > 1 or rest.find("@", end) != -1
 
 
 # A host and port ("127.0.0.1:10000", "acct.blob.core.windows.net:443",
@@ -624,7 +806,13 @@ def mask_url_secrets(url: str) -> str:
 
     The scheme, the host, the port and the path are kept. A broker URL has
     no secret in its query by design, but the client library reads some
-    settings from it and an operator may put anything there."""
+    settings from it and an operator may put anything there.
+
+    When an ``@`` follows the first ``/``, ``?`` or ``#`` (see
+    :func:`at_after_authority`), nothing after the last ``@`` is shown
+    either: the URL is written ``scheme://***:***@<host withheld>``,
+    since that text may be a piece of the password, of the virtual host or
+    of a query value rather than the host."""
     scheme, sep, rest = url.partition("://")
     if not sep:
         scheme, rest = "", url
@@ -632,6 +820,8 @@ def mask_url_secrets(url: str) -> str:
     at = _userinfo_end(rest)
     if at != -1:
         userinfo = _masked_userinfo(rest[:at]) + "@"
+        if at_after_authority(rest):
+            return f"{scheme}{sep}***:***@{HOST_WITHHELD}"
         rest = rest[at + 1 :]
     cut = _query_or_fragment_start(rest)
     head, tail = rest[:cut], rest[cut:]
@@ -1324,7 +1514,10 @@ def json_log_formatter(datefmt: str | None = None) -> logging.Formatter:
 
     Returns:
         A ``logging.Formatter`` that emits one JSON object per record,
-        including every caller-supplied ``extra={...}`` key. Once a
+        including every caller-supplied ``extra={...}`` key. The broker
+        URL and the storage connection string of the configuration are
+        written ``**redacted**`` (in a field, inside ``dict(config)``, or
+        as a message argument) and the configured secrets ``***``. Once a
         ``ServiceApp`` runs, a record without a ``service_name`` field (a
         client library's, your own) gets the service's name, as the SDK's
         own records do.

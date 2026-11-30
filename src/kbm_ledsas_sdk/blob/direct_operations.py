@@ -28,9 +28,10 @@ from kbm_ledsas_sdk.blob.operations import (
     _mark_non_retryable,
 )
 from kbm_ledsas_sdk.models.blob import BlobRef
+from kbm_ledsas_sdk.models.errors import ArgumentTypeError
 from kbm_ledsas_sdk.utils.logging import masked_logger
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 # The Content-Type stored with a blob written by upload_json / upload_text
 # (what a browser, a download tool or a storage browser sees).
@@ -365,7 +366,7 @@ class DirectBlobOperations(BlobOperations):
         # Validate input type - provide helpful error for common mistake.
         # Marked non-retryable: the same argument fails on every attempt.
         if not isinstance(text, str):
-            err = TypeError(
+            err = ArgumentTypeError(
                 f"upload_text() requires a string, got {type(text).__name__}. "
                 f"For dict or list data, use upload_json() instead."
             )

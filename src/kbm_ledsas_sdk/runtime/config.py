@@ -7,6 +7,7 @@ settings from ``KBM_LEDSAS_*`` environment variables. See
 """
 
 import ipaddress
+import logging
 import os
 import re
 from typing import Any, ClassVar
@@ -32,7 +33,7 @@ from kbm_ledsas_sdk.runtime.security import (
 )
 from kbm_ledsas_sdk.utils.logging import masked_logger, register_connection_secrets
 
-_logger = masked_logger(__name__)
+_logger: logging.Logger = masked_logger(__name__)
 
 
 # Free-text settings: any value is accepted, so an inline "# comment" that

@@ -25,6 +25,7 @@ import fractions
 import inspect
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -81,7 +82,85 @@ HandlerFunc = Callable[[ExecutionContext, Any], Awaitable[dict[Any, Any] | None]
 # A handler's exception text is quoted by this logger's records (internal
 # message, error message, traceback): secrets in it are masked by default,
 # as in every SDK module's records.
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
+
+
+def busy_executor_threads() -> int:
+    """How many worker threads of the running event loop's default executor
+    (the one ``asyncio.to_thread`` and ``loop.run_in_executor(None, ...)``
+    use) are running a work item; 0 when it cannot be told (no default
+    executor yet, another executor type, or a Python whose executor keeps
+    other internals). Work in such a thread cannot be cancelled: it keeps
+    running after the attempt that started it timed out, and the process
+    waits for it when it stops. Never raises."""
+    try:
+        loop = asyncio.get_running_loop()
+        executor = getattr(loop, "_default_executor", None)
+        threads = getattr(executor, "_threads", None)
+        idle = getattr(executor, "_idle_semaphore", None)
+        if not threads or idle is None:
+            return 0
+        idle_count = getattr(idle, "_value", None)
+        if type(idle_count) is not int:
+            return 0  # another layout: no count (never "every thread busy")
+        alive = sum(1 for thread in list(threads) if thread.is_alive())
+        return max(0, alive - idle_count)
+    except Exception:  # noqa: BLE001 - a diagnostic only
+        return 0
+
+
+# Said once per process and command name after a handler timed out while
+# worker threads of the default executor still run (see
+# busy_executor_threads), with their count. The threads are not named as the
+# handler's: any code of the process may have started them.
+RUNNING_THREADS_AFTER_TIMEOUT_TEXT = (
+    "%d thread(s) of the default executor still running after a handler "
+    "timeout: work started with asyncio.to_thread or loop.run_in_executor "
+    "cannot be cancelled, so a retry of the command may run while such work "
+    "goes on, and the service waits for it when it stops"
+)
+# The command names already warned (see RUNNING_THREADS_AFTER_TIMEOUT_TEXT).
+_RUNNING_THREADS_WARNED: "set[str]" = set()
+
+
+# The command names and versions already warned (once per process each)
+# for a result shaped like the SDK's error reply (see
+# _warn_error_shaped_result).
+_ERROR_SHAPED_RESULT_WARNED: "set[tuple[str, str]]" = set()
+# The keys of the "error" object of an error reply the SDK sends.
+_ERROR_REPLY_KEYS = frozenset({"code", "message", "retryable"})
+ERROR_SHAPED_RESULT_TEXT = (
+    'Handler for %s v%s returned a result whose "error" value has the '
+    "keys code, message and retryable, the shape of the SDK's error reply: "
+    "it is sent as a successful result, but a caller that tells an error "
+    "reply from a result by that shape takes it for a failure. Raise "
+    "errors.Permanent or errors.Retryable to reply an error, or name the "
+    "key otherwise"
+)
+
+
+def _warn_error_shaped_result(envelope: Envelope, result: Any) -> None:
+    """One WARNING per process for each command name and version whose
+    handler returned a result shaped like an error reply (an ``"error"``
+    dict holding ``code``, ``message`` and ``retryable``): it is sent as a
+    success, as in earlier releases. Names no value of the result."""
+    try:
+        error = result.get("error") if isinstance(result, dict) else None
+        shaped = isinstance(error, dict) and _ERROR_REPLY_KEYS <= error.keys()
+    except Exception:  # noqa: BLE001 - a dict subclass whose lookup fails: checked later
+        return
+    if not shaped:
+        return
+    key = (envelope.name, envelope.message_version)
+    if key in _ERROR_SHAPED_RESULT_WARNED:
+        return
+    _ERROR_SHAPED_RESULT_WARNED.add(key)
+    logger.warning(
+        ERROR_SHAPED_RESULT_TEXT,
+        envelope.name,
+        envelope.message_version,
+        extra=_command_fields(envelope),
+    )
 
 
 class HandlerOutcome(NamedTuple):
@@ -1285,6 +1364,14 @@ class HandlerRegistry:
                         **_attempt_fields(final_attempt, attempt),
                     },
                 )
+                busy = busy_executor_threads()
+                if busy and envelope.name not in _RUNNING_THREADS_WARNED:
+                    _RUNNING_THREADS_WARNED.add(envelope.name)
+                    logger.warning(
+                        RUNNING_THREADS_AFTER_TIMEOUT_TEXT,
+                        busy,
+                        extra={**_command_fields(envelope), "running_threads": busy},
+                    )
                 specific = f"Handler timed out after {_format_seconds(effective_timeout)}"
                 error_class = "Timeout"
             else:
@@ -1647,6 +1734,7 @@ class HandlerRegistry:
         response_envelope = self._build_response_envelope(envelope)
         if result is None:
             result = {}
+        _warn_error_shaped_result(envelope, result)
         problem: str | None = None
         response: Response | None = None
         if inspect.isawaitable(result):

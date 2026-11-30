@@ -55,12 +55,18 @@ from .health.server import (
     _host_port,
     check_can_listen,
 )
+from .models.errors import ArgumentTypeError
 from .models.messages import Command
 from .runtime.config import SDKConfig, _shown_setting, describe_config_errors, service_name_problem
 from .runtime.context import ExecutionContext
 
 # HandlerFunc stays importable from this module (it has always been).
-from .runtime.handler import HandlerFunc, HandlerRegistry, _check_command_name_and_version
+from .runtime.handler import (
+    HandlerFunc,
+    HandlerRegistry,
+    _check_command_name_and_version,
+    busy_executor_threads,
+)
 from .runtime.security import _is_truthy, _read_env
 from .transport.base import ERROR_REPLY_SENT, REPLY_UNCONFIRMED, DeliveryLost, Transport
 from .transport.factory import create_transport
@@ -73,7 +79,7 @@ from .utils.logging import (
     setup_logging,
 )
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 
 class _SuppressExpectedAMQPErrors(logging.Filter):
@@ -523,7 +529,9 @@ class ServiceApp:
         """
         problem = service_name_problem(service_name)
         if problem is not None:
-            error_class = TypeError if not isinstance(service_name, str) else ValueError
+            # A wrong type: ArgumentTypeError (a TypeError, as before, and a
+            # ValueError, as for an invalid name).
+            error_class = ArgumentTypeError if not isinstance(service_name, str) else ValueError
             error = error_class(
                 f"ServiceApp(service_name={_shown_setting(service_name)}): {problem}"
             )
@@ -2162,6 +2170,20 @@ class ServiceApp:
                 logger.info("Transport stopped successfully")
             except Exception as e:
                 logger.exception(f"Error stopping transport: {e}")
+
+        # Work a handler started in a thread (asyncio.to_thread), for
+        # example in an attempt that timed out, cannot be cancelled: the
+        # process exits once it ends. Said, so a slow exit is explained.
+        busy = busy_executor_threads()
+        if busy:
+            logger.warning(
+                "Waiting for %d worker thread(s) started with asyncio.to_thread "
+                "or loop.run_in_executor (work in a thread cannot be cancelled, "
+                "for example that of a handler that timed out): the process "
+                "exits when they end",
+                busy,
+                extra={"running_threads": busy},
+            )
 
         logger.info("ServiceApp shutdown complete")
 

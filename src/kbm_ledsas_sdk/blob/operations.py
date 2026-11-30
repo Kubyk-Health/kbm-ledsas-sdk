@@ -8,6 +8,7 @@ Streaming operations support multi-GB files with minimal memory footprint.
 import functools
 import inspect
 import json
+import logging
 import math
 import weakref
 from abc import ABC, abstractmethod
@@ -20,11 +21,12 @@ from ..models.blob import (
     blob_name_problem,
     container_name_problem,
     refused_character,
+    warn_trailing_whitespace,
 )
 from ..models.errors import ArgumentTypeError, ContainerNotAllowed
 from ..utils.logging import masked_logger
 
-_logger = masked_logger(__name__)
+_logger: logging.Logger = masked_logger(__name__)
 
 
 # Default chunk size: 4MB (optimal for Azure blob storage performance)
@@ -196,6 +198,9 @@ def _check_upload_path(path: str | None) -> None:
                 problem = f"contains the control or format character U+{o:04X}"
         if problem is None:
             problem = blob_name_problem(name)
+    if problem is None:
+        # Accepted, as in earlier releases, with one WARNING per process.
+        warn_trailing_whitespace(path)
     if problem is not None:
         err = ValueError(
             f"Invalid blob path: the path {problem}. A blob path is at most "
@@ -277,7 +282,7 @@ def _ensure_blob_ref(blob_ref: str | BlobRef) -> BlobRef:
         return BlobRef.from_uri(blob_ref)
     hint = " (is a required request field missing?)" if blob_ref is None else ""
     _refuse_argument(
-        TypeError(
+        ArgumentTypeError(
             f"blob_ref must be an azblob:// URI string or a BlobRef, got "
             f"{type(blob_ref).__name__}{hint}"
         ),
@@ -292,7 +297,7 @@ def _check_container(container: Any) -> None:
     problem = container_name_problem(container)
     if problem is None:
         return
-    err_class = TypeError if not isinstance(container, str) else ValueError
+    err_class = ArgumentTypeError if not isinstance(container, str) else ValueError
     _refuse_argument(
         err_class(f"Invalid container: {problem}"),
         f"invalid container ({problem})",
@@ -313,7 +318,7 @@ def _check_upload_data(data: Any) -> bytes:
         msg = (
             f"upload_bytes() takes bytes (or bytearray / memoryview), got " f"{type(data).__name__}"
         )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -327,7 +332,7 @@ def _check_upload_stream(stream: Any) -> None:
         f"async generator), got {type(stream).__name__}; for bytes in "
         f"memory use upload_bytes()"
     )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
 
 
 def _check_stream_chunk(chunk: Any) -> bytes:
@@ -345,7 +350,7 @@ def _check_stream_chunk(chunk: Any) -> bytes:
         f"upload_stream() got a chunk of type {type(chunk).__name__}; the "
         f"stream must yield bytes"
     )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -357,7 +362,7 @@ def _check_overwrite(overwrite: Any) -> None:
     if type(overwrite) is bool:
         return
     msg = f"overwrite must be True or False, got {type(overwrite).__name__}"
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
 
 
 def _encode_text(text: str) -> bytes:
@@ -773,7 +778,7 @@ def _check_upload_json_root(obj: Any) -> None:
     if isinstance(obj, (dict, list)):
         return
     _refuse_argument(
-        TypeError(
+        ArgumentTypeError(
             f"upload_json() takes a dict or a list (the root of the JSON "
             f"document), got {type(obj).__name__}; use upload_text() or "
             f"upload_bytes() for other content"

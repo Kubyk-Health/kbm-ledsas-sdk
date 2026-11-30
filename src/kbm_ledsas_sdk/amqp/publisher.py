@@ -16,6 +16,7 @@ import asyncio
 import dataclasses
 import inspect
 import json
+import logging
 from collections.abc import Awaitable
 from typing import Any, TypeVar
 
@@ -28,7 +29,7 @@ from kbm_ledsas_sdk.amqp.consumer import BrokerShutdownGuard, is_broker_unreacha
 from kbm_ledsas_sdk.models.messages import Response, Status
 from kbm_ledsas_sdk.utils.logging import _command_fields, masked_logger
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 T = TypeVar("T")
 

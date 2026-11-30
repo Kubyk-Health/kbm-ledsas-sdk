@@ -246,6 +246,31 @@ def _warn_bytes_uri() -> None:
     masked_logger(__name__).warning(BYTES_URI_WARNING_TEXT)
 
 
+_trailing_whitespace_warned = False
+# Said once per process for a blob URI or an upload path that ends with
+# whitespace (a space, a no-break space, ...: a control character is
+# refused). It is kept as part of the blob name, as in earlier releases; a
+# future release refuses it, as a leading one is refused. No value.
+TRAILING_WHITESPACE_WARNING_TEXT = (
+    "A blob URI or upload path ends with whitespace; it is kept as part of "
+    "the blob name (a trailing space is easy to miss in a copied value). A "
+    "future release of the SDK refuses it, as it refuses leading "
+    "whitespace; remove it."
+)
+
+
+def warn_trailing_whitespace(value: str) -> None:
+    """One WARNING per process (``TRAILING_WHITESPACE_WARNING_TEXT``) when
+    ``value`` (a blob URI or an upload path) ends with whitespace."""
+    global _trailing_whitespace_warned
+    if _trailing_whitespace_warned or not value or not value[-1].isspace():
+        return
+    _trailing_whitespace_warned = True
+    from ..utils.logging import masked_logger
+
+    masked_logger(__name__).warning(TRAILING_WHITESPACE_WARNING_TEXT)
+
+
 class BlobRef(BaseModel, frozen=True):
     """
     Reference to an Azure Blob Storage object.
@@ -560,6 +585,9 @@ class BlobRef(BaseModel, frozen=True):
         if name_problem is not None:
             raise ValueError(f"URI blob name {name_problem} (got: {_shown_uri(v)})")
 
+        # A blob name that ends with whitespace (before any ?versionId=):
+        # accepted, as in earlier releases, with one WARNING per process.
+        warn_trailing_whitespace(parsed.path)
         return v
 
     @classmethod

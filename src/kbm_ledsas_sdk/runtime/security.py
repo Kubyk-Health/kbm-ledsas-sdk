@@ -12,18 +12,20 @@ from __future__ import annotations
 
 import importlib.util
 import ipaddress
+import logging
 import os
 import re
 from urllib.parse import parse_qsl, urlparse
 
 from kbm_ledsas_sdk.utils.logging import (
     _userinfo_end,
+    host_is_ambiguous,
     mask_url_secrets,
     masked_logger,
     url_fragment_pattern,
 )
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 
 class RedactedStr(str):
@@ -338,11 +340,9 @@ def broker_url_is_ambiguous(url: str) -> bool:
     (``AMBIGUOUS_URL_WARNING_TEXT``) that says a future release refuses it."""
     if not isinstance(url, str) or "://" not in url:
         return False
-    rest = url.split("://", 1)[1]
-    end = _AUTHORITY_END.search(rest)
-    if end is None:
-        return rest.count("@") > 1
-    return rest.count("@", 0, end.start()) > 1 or "@" in rest[end.start() :]
+    # The rule the masking applies too (a URL it masks as
+    # "scheme://***:***@<host withheld>"), so both decide the same.
+    return host_is_ambiguous(url.split("://", 1)[1])
 
 
 # The configuration error for an ambiguous broker URL (see
@@ -621,6 +621,20 @@ def _warn_upcoming_refusals(url: str) -> None:
         logger.warning(USERINFO_UNSAFE_WARNING_TEXT)
 
 
+def _quoted_value_with_inline_comment(value: str) -> bool:
+    """True when ``value`` (already stripped) is a quoted value followed by
+    whitespace and an inline ``# comment`` (``"amqp://..." # broker``): what
+    ``docker run --env-file`` passes for such an env-file line. Linear in
+    the length of ``value``."""
+    if value[:1] not in ("'", '"'):
+        return False
+    close = value.find(value[0], 1)
+    if close == -1:
+        return False
+    after = value[close + 1 :]
+    return after[:1].isspace() and after.lstrip().startswith("#")
+
+
 # The schemes a broker URL may use. Any other scheme (http://, a typo, a
 # missing scheme) would still be spoken to as plain AMQP by the client
 # library, so it is refused instead of slipping past the cleartext check.
@@ -642,7 +656,16 @@ def check_broker_url_shape(url: str) -> None:
     hint = ""
     stripped = url.strip()
     quoted = stripped[:1] in ("'", '"') or stripped[-1:] in ("'", '"')
-    if quoted:
+    if _quoted_value_with_inline_comment(stripped):
+        # KEY="value" # comment in an env file read by docker run
+        # --env-file: the comment is the cause, not the quotes.
+        hint = (
+            " It looks like it carries an inline '# comment' after the "
+            "closing quote: docker run --env-file passes the rest of the "
+            "line through verbatim (quotes included), so put comments on "
+            "their own line."
+        )
+    elif quoted:
         hint = (
             " It starts or ends with a quote character: quote the whole "
             "value with one matching pair of quotes, or not at all."
@@ -987,18 +1010,39 @@ def _check_cleartext(url: str, scheme: str, allow_insecure: bool) -> None:
             _ambiguous_cleartext_acknowledged = True
             logger.warning(AMBIGUOUS_CLEARTEXT_ACKNOWLEDGED_TEXT)
         return
+    other_loopback = _other_loopback_address(host)
     if allow_insecure:
         # The check runs at config load and again when the connection is
         # opened; acknowledge each host once per process.
         if not unreadable and host and host not in _insecure_hosts_acknowledged:
             _insecure_hosts_acknowledged.add(host)
-            logger.warning(
-                "amqp:// to non-loopback host %s — credentials transit in "
-                "cleartext. %s acknowledged; proceeding.",
-                host,
-                ALLOW_INSECURE_AMQP_ENV,
-            )
+            if other_loopback:
+                logger.warning(
+                    "amqp:// to host %s (only localhost, 127.0.0.1 and ::1 are "
+                    "exempt from the cleartext check) — credentials transit in "
+                    "cleartext. %s acknowledged; proceeding.",
+                    host,
+                    ALLOW_INSECURE_AMQP_ENV,
+                )
+            else:
+                logger.warning(
+                    "amqp:// to non-loopback host %s — credentials transit in "
+                    "cleartext. %s acknowledged; proceeding.",
+                    host,
+                    ALLOW_INSECURE_AMQP_ENV,
+                )
         return
+    if other_loopback:
+        # 127.0.0.2, ::ffff:127.0.0.1, ...: a loopback address, but not one
+        # of the hosts the check exempts (the same refusal as earlier
+        # releases, without calling it a non-loopback host).
+        raise ValueError(
+            f"amqp:// to host {host!r} would transmit credentials in "
+            "cleartext: only localhost, 127.0.0.1 and ::1 are exempt from "
+            "this check. Use one of them for a broker on this machine, "
+            f"amqps://, or set {ALLOW_INSECURE_AMQP_ENV}=1 if TLS is "
+            "terminated by an upstream proxy (e.g. an in-cluster service mesh)."
+        )
     named = f"non-loopback host {host!r}" if host else "a non-loopback host"
     raise ValueError(
         f"amqp:// to {named} would transmit "
@@ -1006,6 +1050,20 @@ def _check_cleartext(url: str, scheme: str, allow_insecure: bool) -> None:
         f"set {ALLOW_INSECURE_AMQP_ENV}=1 if TLS is terminated by an "
         "upstream proxy (e.g. an in-cluster service mesh)."
     )
+
+
+def _other_loopback_address(host: str) -> bool:
+    """True when ``host`` is a loopback IP address (127.0.0.0/8, ::1 and
+    the IPv4-mapped forms of those) other than the hosts the cleartext
+    check exempts (``LOOPBACK_HOSTS``)."""
+    if not host or host in LOOPBACK_HOSTS:
+        return False
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    return bool(address.is_loopback or (mapped is not None and mapped.is_loopback))
 
 
 # AMQP's wire protocol caps exchange and queue

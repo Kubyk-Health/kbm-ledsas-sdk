@@ -292,10 +292,12 @@ or text. The
   upload returns (`...?versionId=mock-N`), so `len(mock.blobs)` counts as before. An upload with
   `overwrite=False` is refused only when a blob with that exact path is stored (it was refused too
   when a stored path merely started with it: `a` once `ab` was stored).
-- Docs: the container base image keeps setuptools, wheel and Python's bundled `ensurepip` (which
-  brings back pip 24.0 and setuptools 79.0.1, old releases with known vulnerabilities, for example
-  in a virtual environment): removing pip in your image removes only the installer the build uses.
-  Do not create a virtual environment or run `ensurepip` in the image; install everything at build
+- Docs: the container base image keeps setuptools, wheel and Python's bundled `ensurepip`. From
+  0.3.7, `ensurepip` holds the same pip and setuptools releases the image installs (pip 26.3 and
+  setuptools 84.2.1 at this release; the 0.3.6 image bundled pip 24.0 and setuptools 79.0.1, old
+  releases with known vulnerabilities). Removing pip in your image removes only the installed copy
+  the build uses; a virtual environment gets its own pip, which that removal does not reach. Do not
+  create a virtual environment or run `ensurepip` in the image; install everything at build
   time. The example service's README of 0.3.6 said the base image ships without them (the 0.3.6
   release notes carry the correction).
 - Docs: the retry count is kept by each service process. With several replicas a failing command

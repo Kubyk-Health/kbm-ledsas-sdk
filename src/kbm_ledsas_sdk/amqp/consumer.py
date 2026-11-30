@@ -4,6 +4,7 @@ Consumes LEDSAS commands from RabbitMQ.
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections import OrderedDict, deque
@@ -29,7 +30,7 @@ from kbm_ledsas_sdk.utils.amqp_text import shown as shown_text
 from kbm_ledsas_sdk.utils.amqp_text import undecodable_properties
 from kbm_ledsas_sdk.utils.logging import _command_fields, masked_logger
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 # The AMQP ``reply_to`` message property is not where a reply goes: only
 # the envelope's ``reply_to`` is. One WARNING per process for a command that
@@ -225,8 +226,8 @@ class BrokerShutdownGuard:
 
     def __init__(self, step_timeout: float = 5.0) -> None:
         self.step_timeout = step_timeout
-        self.stopping = False
-        self.broker_unreachable = False
+        self.stopping: bool = False
+        self.broker_unreachable: bool = False
         self.cause: BaseException | None = None
         self._stopping_signal: asyncio.Future[None] | None = None
 
@@ -580,7 +581,7 @@ class AMQPConsumer:
         """
         self.queue = queue
         self.prefetch_count = prefetch_count
-        self.max_pending = max(prefetch_count * max_pending_multiplier, prefetch_count)
+        self.max_pending: int = max(prefetch_count * max_pending_multiplier, prefetch_count)
         self.max_payload_bytes = max_payload_bytes
         self._shutdown_guard = shutdown_guard
 
@@ -642,7 +643,7 @@ class AMQPConsumer:
 
         # True once stop_consuming() had the broker confirm the cancel:
         # stop() then does not send it again.
-        self.consuming_stopped = False
+        self.consuming_stopped: bool = False
 
     async def start(self) -> None:
         """
@@ -935,7 +936,7 @@ class AMQPConsumer:
             self._held_ids = {}
         self._held_ids[message_id] = _command_fields(envelope)
 
-    def command_fields(self, message_id: str) -> dict:
+    def command_fields(self, message_id: str) -> dict[str, Any]:
         """The identity fields of the command ``message_id`` held here
         (``correlation_id``, ``message_id``, ``command_name``, ``trace_id``,
         ``idempotency_key`` and, when set, ``job_id``; see
