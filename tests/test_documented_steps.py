@@ -434,19 +434,31 @@ def test_the_upload_stream_example_is_replay_safe():
 # --------------------------------------------------------------------------- #
 # The skipped numbers: each has its own line
 # --------------------------------------------------------------------------- #
-SKIP_LINES = {
-    "0.3.4": "Not released; number skipped, no changes.",
-    "0.3.5": "Not released; number skipped. Its changes are part of 0.3.6.",
-}
+# The numbers themselves are named only where the version history is told
+# (CHANGELOG, COMPATIBILITY, UPGRADING), so the test finds them there.
+SKIP_LINES = (
+    "Not released; number skipped, no changes.",
+    "Not released; number skipped. Its changes are part of 0.3.6.",
+)
 
 
-@pytest.mark.parametrize("version", sorted(SKIP_LINES))
-def test_each_skipped_number_has_its_own_line(version):
+def _skipped_entries():
     changelog = read("CHANGELOG.md")
-    m = re.search(rf"^## \[{re.escape(version)}\]\n(.*?)(?=^## \[)", changelog, re.M | re.S)
-    assert m and m.group(1).strip() == SKIP_LINES[version], (version, m and m.group(1))
-    row = re.search(rf"^\| {re.escape(version)} +\|.*$", read("COMPATIBILITY.md"), re.M)
-    assert row and row.group(0).rstrip().endswith(f"| {SKIP_LINES[version][:-1]} |"), row
+    return {
+        m.group(1): m.group(2).strip()
+        for m in re.finditer(r"^## \[([0-9.]+)\]\n(.*?)(?=^## \[)", changelog, re.M | re.S)
+        if m.group(2).strip().startswith("Not released; number skipped")
+    }
+
+
+def test_each_skipped_number_has_its_own_line():
+    skipped = _skipped_entries()
+    # one entry per skip line, each line used once, nothing else in the entry
+    assert sorted(skipped.values()) == sorted(SKIP_LINES), skipped
+    compatibility = read("COMPATIBILITY.md")
+    for version, line in skipped.items():
+        row = re.search(rf"^\| {re.escape(version)} +\|.*$", compatibility, re.M)
+        assert row and row.group(0).rstrip().endswith(f"| {line[:-1]} |"), (version, row)
 
 
 # --------------------------------------------------------------------------- #
