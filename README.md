@@ -35,9 +35,10 @@ Save this as `my_service.py`:
 import logging
 import os
 import time
+from typing import Any
 
 import kbm_ledsas_sdk
-from kbm_ledsas_sdk import ServiceApp, errors
+from kbm_ledsas_sdk import ExecutionContext, ServiceApp, errors
 from kbm_ledsas_sdk.models import BlobRef
 
 # Your own records as JSON, like the SDK's (with every extra= field), or as text with
@@ -61,7 +62,7 @@ RESULTS_CONTAINER = "results"
 
 
 @app.handler("ProcessCSV")
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     csv_uri = req.get("csv_uri")
     if not csv_uri:
         # user_message is what the caller sees; the internal message goes to logs.
@@ -142,8 +143,10 @@ Save this as `send_command.py` and run it in a second shell with the same `expor
 while `my_service.py` runs. It creates the `test-container` and `results` containers, uploads
 `test-container/sample.csv`, publishes `ProcessCSV` to the exchange `cmd.csv-processor.v1` with a
 reply exchange of its own (bound for routing key `response`), prints the reply and deletes the
-reply exchange and queue (also on Ctrl+C or a kill). If the service is not running, or replies
-with an error, it prints one `error:` line and exits with status 1.
+reply exchange and queue (also on Ctrl+C or a kill). If an `export` line was not run in this
+shell, the service is not running (a stopped service leaves its exchange and queue on the broker:
+the script checks that something consumes the queue), or it replies with an error, the script
+prints one `error:` line and exits with status 1.
 
 ```python
 import asyncio
@@ -199,6 +202,9 @@ def broker_of(url: str) -> str:
 async def main() -> None:
     with contextlib.suppress(NotImplementedError):  # a kill cleans up like Ctrl+C (not on Windows)
         asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_BLOB_CONN_STRING"):
+        if not os.environ.get(name, "").strip():
+            sys.exit(f"error: {name} is not set: run the export lines of the quickstart in this shell")
     url = os.environ["KBM_LEDSAS_RABBITMQ_URL"]
     broker = broker_of(url)
     try:
@@ -220,6 +226,13 @@ async def main() -> None:
             command_exchange = await channel.get_exchange("cmd.csv-processor.v1", ensure=True)
         except ChannelNotFoundEntity:
             sys.exit("error: no exchange cmd.csv-processor.v1: start my_service.py first")
+        # A stopped service leaves its exchange and queue: check that something consumes the queue.
+        try:
+            queue = await channel.declare_queue("queue.csv-processor.v1", passive=True)
+        except ChannelNotFoundEntity:
+            sys.exit("error: no queue queue.csv-processor.v1: start my_service.py first")
+        if not queue.declaration_result.consumer_count:
+            sys.exit("error: my_service.py is not running (nothing consumes queue.csv-processor.v1)")
         # One quick retry and short timeouts: storage that cannot be reached fails in seconds.
         blobs = BlobServiceClient.from_connection_string(
             os.environ["KBM_LEDSAS_BLOB_CONN_STRING"],
@@ -261,7 +274,10 @@ async def main() -> None:
             body = {"envelope": envelope, "payload": {"csv_uri": "azblob://test-container/sample.csv"}}
             await command_exchange.publish(
                 aio_pika.Message(
-                    json.dumps(body).encode(), content_type="application/json", expiration=WAIT
+                    json.dumps(body).encode(),
+                    content_type="application/json",
+                    delivery_mode=aio_pika.DeliveryMode.PERSISTENT,  # kept over a broker restart
+                    expiration=WAIT,
                 ),
                 routing_key="command",
             )
@@ -302,29 +318,29 @@ except (KeyboardInterrupt, asyncio.CancelledError):
 
 The example service in
 [`examples/hello_world_service/`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/tree/v0.3.7/examples/hello_world_service) has a handler, a
-sender, tests, a `Dockerfile` and a local stack. From a clone of this repository:
+sender, tests, a `Dockerfile` and a local stack. These are the steps of its README's
+["Run it locally"](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/examples/hello_world_service/README.md#run-it-locally),
+which also covers the tests, the container image and stopping the stack. The packages on PyPI do
+not include the example: take it from the release's source archive, as below.
+From a clone of this repository, `cd examples/hello_world_service` instead of the first two lines,
+and install the SDK from the clone with `.venv/bin/pip install -e ../..`:
 
 ```bash
-cd examples/hello_world_service
-pip install -e ../..                                            # the SDK from this clone
-docker compose -f deploy/local/docker-compose.yml up -d --wait  # RabbitMQ + Azurite, healthy
+curl -L https://github.com/Kubyk-Health/kbm-ledsas-sdk/archive/refs/tags/v0.3.7.tar.gz | tar -xz
+cd kbm-ledsas-sdk-0.3.7/examples/hello_world_service
+cd deploy/local && docker compose up -d --wait && cd ../..      # RabbitMQ + Azurite, healthy
+PY=python3                   # a Python 3.11 or newer: python3, python3.12, python3.13, ...
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 11) and "error: needs Python 3.11 or newer")'
+"$PY" -m venv .venv
+.venv/bin/pip install kbm-ledsas-sdk==0.3.7
 cp .env.example .env                                            # the local settings
-(set -a; . ./.env; set +a; exec python main.py)                 # the service, with .env loaded
+(set -a; . ./.env; set +a; exec .venv/bin/python main.py)       # the service, with .env loaded
 ```
 
 and, in a second shell in the same directory:
 
 ```bash
-(set -a; . ./.env; set +a; exec python scripts/send_hello.py Ada)   # prints "greeting: hello Ada"
-```
-
-Without a clone, take the example from the release's source archive and install the SDK from
-PyPI instead of `pip install -e ../..`, then continue with the `docker compose` line:
-
-```bash
-curl -L https://github.com/Kubyk-Health/kbm-ledsas-sdk/archive/refs/tags/v0.3.7.tar.gz | tar -xz
-cd kbm-ledsas-sdk-0.3.7/examples/hello_world_service
-pip install kbm-ledsas-sdk==0.3.7
+(set -a; . ./.env; set +a; exec .venv/bin/python scripts/send_hello.py Ada)   # prints "greeting: hello Ada"
 ```
 
 ## Container base image
@@ -372,7 +388,9 @@ CMD ["python", "my_service.py"]
 - Keep every `pip` command above the step that removes pip, and install into the base image's
   Python, not a virtual environment. The base image keeps `setuptools`, `wheel` and Python's
   bundled `ensurepip`, whose pip and setuptools are old releases with known vulnerabilities:
-  never create a virtual environment or run `ensurepip` in the image.
+  never create a virtual environment or run `ensurepip` in the image. Like any Alpine image, it
+  also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and
+  `nc` among them.
 - Never list `kbm-ledsas-sdk` in your `requirements.txt`: the image pins its SDK version.
 - Alpine uses musl libc: packages without `musllinux` wheels (torch, onnxruntime, ...) do not install.
 - In a container, point the broker and storage at reachable hosts, use `amqps://` off loopback
@@ -386,6 +404,26 @@ CMD ["python", "my_service.py"]
 - Under a memory limit, lower `KBM_LEDSAS_MAX_PAYLOAD_BYTES` (for example `1048576`; send large data
   as blob references) or `KBM_LEDSAS_PREFETCH`: the defaults allow about 4 GiB of parsed command
   bodies, and a start under a smaller limit logs a WARNING.
+
+**Pin the base image by digest yourself.** To build the same image every time, ask the registry
+which image the tag names now and put its digest in the `FROM` line:
+
+```bash
+docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current \
+  --format '{{.Manifest.Digest}}'; echo        # prints sha256:<digest>
+```
+
+```dockerfile
+FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current@sha256:<digest>
+```
+
+That digest names the multi-platform image (`linux/amd64` and `linux/arm64`). A pinned build no
+longer picks up the security rebuilds by itself: move the digest when one is published. A
+dependency bot can propose the new digest: Renovate (its `dockerfile` manager) and Dependabot
+(`package-ecosystem: "docker"`) read a `FROM <image>:<tag>@sha256:<digest>` line. Check what yours
+proposes for this tag scheme before you rely on it (it may also offer the tag of a newer SDK
+version), and review each change like any upgrade: a change of the version in the tag changes the
+SDK version.
 
 [COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/COMPATIBILITY.md#container-base-image) lists the tags and digests. An image is
 published after its release is tagged, so its digest is recorded in COMPATIBILITY.md on the

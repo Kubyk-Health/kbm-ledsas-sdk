@@ -14,13 +14,15 @@ refuse (this release still accepts it). Each change is listed below with what to
 ### Checklist
 
 1. Upgrade with `pip install -U --upgrade-strategy eager kbm-ledsas-sdk==0.3.7`, and raise any pin
-   of `pydantic` below 2.8.2 (the new minimum; it was 2.8.0: pydantic 2.8.0 and 2.8.1 need
-   pydantic-core 2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon). The
+   of `pydantic` below 2.8.2 (the new minimum; it was 2.8.0: pydantic 2.8.0 needs pydantic-core
+   2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon). The
    security floors are those of
    0.3.6: raise any pin of `cryptography` below 50.0.0, `aiohttp` below 3.14.4 or
    `azure-core` below 1.38.0.
 2. In a container, build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`. With a digest
-   pin, change the digest as well as the tag (see "Containers").
+   pin, change the digest as well as the tag: `docker buildx imagetools inspect
+   ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'` prints the
+   digest to pin (see "Containers").
 3. Check your log alerts and log searches against "Log records that change" below.
 4. Check that the user name and password in `KBM_LEDSAS_RABBITMQ_URL` are percent-encoded (see
    "Configuration"), then start the service against your configuration and read its first log
@@ -177,7 +179,10 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 - Build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`, which has SDK 0.3.7
   installed and moves to each security rebuild of 0.3.7; to freeze one image, pin it by digest
   (`...:0.3.7-current@sha256:<digest>`). With a digest pin, an upgrade changes the digest too:
-  Docker uses the digest and ignores the tag. See the [README](README.md#container-base-image).
+  Docker uses the digest and ignores the tag. `docker buildx imagetools inspect
+  ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'` prints the
+  digest the tag names now, and a dependency bot (Renovate, Dependabot) can propose a new pinned
+  digest; review it like any upgrade. See "Pin the base image by digest yourself" in the [README](README.md#container-base-image).
 - The base image keeps setuptools, wheel and Python's bundled `ensurepip`: removing pip in your
   image removes only the installer the build uses. Do not create a virtual environment or run
   `ensurepip` in the image (that brings back old pip and setuptools releases with known

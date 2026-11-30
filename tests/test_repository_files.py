@@ -189,7 +189,7 @@ def test_readme_local_development_loads_the_env_file_from_a_clone():
     local = section(README, "Local development")
     assert "From a clone of this repository" in local
     assert "cp .env.example .env" in local
-    for command in ("python main.py", "python scripts/send_hello.py"):
+    for command in (".venv/bin/python main.py", ".venv/bin/python scripts/send_hello.py"):
         assert re.search(
             rf"\(set -a; \. \./\.env; set \+a; exec {re.escape(command)}", local
         ), command
@@ -1038,9 +1038,14 @@ def test_example_wording_names_no_indirect_path():
 
 def test_example_readme_makes_no_dependency_bot_promise_for_the_base_image():
     # No docker entry in this repository's dependabot.yml shows how a bot treats the
-    # base image's tags, so the README promises nothing about it.
-    assert "package-ecosystem: docker" not in EXAMPLE_README
-    assert "dependabot" not in EXAMPLE_README.lower()
+    # base image's tags: the README names the bots that read a digest-pinned FROM line
+    # and tells the reader to check what theirs proposes, without a configuration to copy.
+    assert "package-ecosystem: docker\n" not in EXAMPLE_README
+    text = " ".join(EXAMPLE_README.split())
+    assert "Check what yours proposes for this tag scheme before you rely on it" in text
+    assert not re.search(
+        r"(?:Renovate|Dependabot)[^.]*\b(?:proposes the next|keeps? .* up to date)", text
+    )
 
 
 def test_example_readme_lists_every_place_that_names_the_sdk_version():

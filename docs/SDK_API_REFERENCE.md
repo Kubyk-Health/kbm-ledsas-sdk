@@ -120,7 +120,7 @@ How every value is read:
 | `KBM_LEDSAS_TENANT` | _(unset)_ | Optional tenant for topology names (see "AMQP Topology"). Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. |
 | `KBM_LEDSAS_DEBUG` | `0` | If `1` (or `true`), print the full traceback of a configuration error at start instead of the one-line message. |
 | `KBM_LEDSAS_CONNECT_TIMEOUT` | `15` | Seconds one connection attempt to the broker may take (`1` to `300`), at start and on every reconnect. The SDK first logs `Connecting to the AMQP broker at amqp://***:***@<host>:<port>/ (timeout 15s, heartbeat 60s)` (the URL's user name and password, every value of its query string and its fragment are masked: `amqps://***:***@host:5671/vhost?heartbeat=***`). A broker that does not answer fails the start within this time (`Could not connect to the AMQP broker at ...: no answer within 15s (KBM_LEDSAS_CONNECT_TIMEOUT) ...`, then the closing ERROR line `ServiceApp exiting (startup failure already reported above). Reason class: ...` and exit code 1) instead of after the operating system's 75 s to 2+ minutes. |
-| `KBM_LEDSAS_HEARTBEAT` | `60` | AMQP heartbeat interval in seconds that the SDK asks the broker for (`0` to `600`; `0` turns heartbeats off, and with it the detection of a broker that stops answering). The default `60` is the interval earlier releases already used. A dead broker or network path is detected after `3 × (interval + 1)` seconds (183 s at the default 60) plus up to half an interval, and the SDK reconnects (see "Broker outages are SDK log events"). A handler that blocks the event loop longer than about two heartbeat intervals loses the connection, and the redelivery counts toward `KBM_LEDSAS_MAX_RETRIES` (see "Blocking code is not timed out"): run blocking work with `asyncio.to_thread(...)` rather than raising the heartbeat. A `?heartbeat=` in `KBM_LEDSAS_RABBITMQ_URL` wins over this setting (only in lowercase: the AMQP client library ignores another spelling such as `?HEARTBEAT=`, and the SDK then adds its own); its value must be a whole number from `0` to `600`, else `Configuration error: KBM_LEDSAS_RABBITMQ_URL: ?heartbeat='abc' is not a whole number of seconds between 0 and 600 (0 turns heartbeats off, so a broker that stops answering is not detected)`. |
+| `KBM_LEDSAS_HEARTBEAT` | `60` | AMQP heartbeat interval in seconds that the SDK asks the broker for (`0` to `600`; `0` turns heartbeats off, and with it the detection of a broker that stops answering). The default `60` is the interval earlier releases already used. A dead broker or network path is detected after `3 × (interval + 1)` seconds (183 s at the default 60) plus up to half an interval, and the SDK reconnects (see "Broker outages are SDK log events"). Until then `/ready` keeps answering `200`: a broker that stops answering without closing the connection (a paused container, a network path that drops packets) takes a readiness probe that long to see. Where failover time matters, lower the interval (at `15`, about 48 to 56 s). A handler that blocks the event loop longer than about two heartbeat intervals loses the connection, and the redelivery counts toward `KBM_LEDSAS_MAX_RETRIES` (see "Blocking code is not timed out"): run blocking work with `asyncio.to_thread(...)` rather than raising the heartbeat. A `?heartbeat=` in `KBM_LEDSAS_RABBITMQ_URL` wins over this setting (only in lowercase: the AMQP client library ignores another spelling such as `?HEARTBEAT=`, and the SDK then adds its own); its value must be a whole number from `0` to `600`, else `Configuration error: KBM_LEDSAS_RABBITMQ_URL: ?heartbeat='abc' is not a whole number of seconds between 0 and 600 (0 turns heartbeats off, so a broker that stops answering is not detected)`. |
 | `KBM_LEDSAS_DEPLOYMENT_ID` | _(unset)_ | Your build or deployment identifier (for example the commit id), reported as `deployment_id` by `/health` and `/ready` (see "Deployment id"). The SDK does not set it. Surrounding whitespace and one matched pair of surrounding quotes are removed, and a blank value counts as unset. |
 | `KBM_LASTCOMMITID` | _(unset)_ | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank; prefer `KBM_LEDSAS_DEPLOYMENT_ID`. |
 
@@ -1648,10 +1648,13 @@ async def file_chunks():
         while chunk := f.read(8192):
             yield chunk
 
+# Keyed on the idempotency key, so overwrite=True (see upload_bytes): a
+# retried or replayed command rewrites the same blob.
 ref = await ctx.blob.upload_stream(
     container="uploads",
     stream=file_chunks(),
-    path="large_files/data.bin"
+    path=f"large_files/{ctx.idempotency_key}.bin",
+    overwrite=True,
 )
 ```
 
@@ -1832,6 +1835,16 @@ a `note` that is neither `None` nor a `str`; the others listed under
 callable object whose call returns a value instead of an awaitable). A
 handler that **returns** something other than a JSON-serializable dict
 (or `None`) is also `Permanent` (see "Payload").
+
+Only the SDK's own refusals of an argument are `Permanent`: the SDK marks
+each one when it raises it. The same class raised by your own code
+(`TypeError`, `ValueError`, `errors.ArgumentTypeError`, ...) is an uncaught
+exception like any other: retried, then replied as `UnexpectedError`.
+For your own validation of a command, raise `errors.Permanent` (with a
+`user_message` for the caller). Three kinds are `Permanent` whoever
+raises them: the validation error of an invalid blob URI given to
+`BlobRef`, `errors.ContainerNotAllowed`, and a storage HTTP 4xx (other
+than 408 and 429) from the storage client library.
 
 **Secrets in these records are masked.** Exception text may quote a
 credential. Every record the SDK writes masks the secrets listed below, in
@@ -2170,7 +2183,15 @@ reaches the requeue: the broker redelivers the message after the restart,
 it crashes again, and the loop ends only when the message is removed. The
 other commands the process held (up to `KBM_LEDSAS_PREFETCH`) are
 delivered again with it after each restart and run again; one that runs longer than the time to
-the crash never finishes. Validate sizes and formats before heavy native
+the crash never finishes. The same holds for a process that is killed
+from outside, for example by a container orchestrator whose liveness probe
+fails: a handler that blocks the event loop (a long synchronous call) also
+blocks `/health`, the probe times out, the container is restarted, and
+the command runs again from its first attempt, every time. Run blocking
+work with `await asyncio.to_thread(...)` (then `KBM_LEDSAS_HANDLER_TIMEOUT`
+ends the attempt and it counts as a retry), and allow the liveness probe
+(period × failure threshold) more time than any handler may block the
+loop. Validate sizes and formats before heavy native
 processing, and monitor the restart count. A command redelivered after a
 lost broker connection keeps the attempts it had used (see "Broker
 connection lost while a command runs").
@@ -2434,7 +2455,10 @@ still surface.
 **The configuration does not print its credentials.** `repr()` of the
 broker URL and storage connection string the SDK holds shows
 `'**redacted**'` (also in `vars()` and `rich` views of `SDKConfig` and the
-SDK's own transport attributes); `str()` and comparisons give the value.
+SDK's own transport attributes); `str()` and comparisons give the value,
+and so does a JSON dump of a dict of the settings (`json.dumps(dict(config))`,
+`json.dumps(vars(config))`): never log the settings object or a dict of it
+(rule 4 of "Logging rule for your service").
 The client-library objects the transport holds keep the credentials: do
 not dump them (`rich.inspect(all=True)`, crash reporters that serialise
 locals).
@@ -2702,7 +2726,14 @@ refuses writes one `Configuration error` line, its only ERROR record (exit code
 1, no closing line), mostly before any other record; a missing or
 unusable `KBM_LEDSAS_RABBITMQ_URL` or `KBM_LEDSAS_BLOB_CONN_STRING` is
 reported (naming every missing one) after `Starting <service> service`
-and `Registered handler for ...`.
+and `Registered handler for ...`. With neither set (a shell without the
+`export` lines, the most common first-run error) the one line is:
+
+```text
+Configuration error: KBM_LEDSAS_RABBITMQ_URL is not set. Set it to the broker URL, for example amqp://127.0.0.1:5672/ (put user:password@ before the host). KBM_LEDSAS_BLOB_CONN_STRING is not set. Set it to the storage account's connection string (it starts with DefaultEndpointsProtocol=). See "Environment Variables" in the SDK API reference ...
+```
+
+With one of them set, only the other one's sentence is in the line.
 
 ### Logging rule for your service
 
@@ -2746,7 +2777,8 @@ patient health information: keeping it out of the log is your code's job.
 4. **Never log secrets or whole objects.** No connection strings, keys,
    tokens or passwords, and never a whole request, reply, settings object
    or set of environment variables (`ctx.payload`, `ctx.envelope`, the
-   handler's `req` or its result, `os.environ`). The SDK's masking covers
+   handler's `req` or its result, `os.environ`, the SDK's `SDKConfig` or a
+   dict of it). The SDK's masking covers
    only the secrets it recognises, and only in its own records and
    `ctx.logger`'s.
 5. **Keep debug logging of inputs out of the version you hand over for
@@ -2900,9 +2932,10 @@ receive the updates.
 ```python
 import logging
 from datetime import datetime, timezone, timedelta
+from typing import Any
 
 import kbm_ledsas_sdk
-from kbm_ledsas_sdk import ServiceApp, errors
+from kbm_ledsas_sdk import ExecutionContext, ServiceApp, errors
 from kbm_ledsas_sdk.models import BlobRef
 
 # ctx.logger is a plain stdlib logger: configure logging once, or its
@@ -2914,7 +2947,7 @@ logging.basicConfig(level=logging.INFO, handlers=[_handler])
 app = ServiceApp(service_name="complete-example")
 
 @app.handler("ProcessData")  # Handler for "ProcessData" commands
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     """Complete example showing the full API surface."""
     # Structured fields go in extra={...}: a keyword argument such as
     # correlation_id=... raises TypeError in the stdlib logger whenever the
@@ -3058,7 +3091,14 @@ and `/ready`:
 }
 ```
 
-A failing check appears as `"unhealthy: <reason>"`.
+A failing check appears as `"unhealthy: <reason>"` when it raised (the
+reason is the exception's class and masked text, `"unhealthy: RuntimeError:
+db down"`) or ran out of time (`"unhealthy: timed out after 2s"`), and as
+a plain `"unhealthy"` when it returned a falsy value (`False`, `None`,
+`0`): return `False` for "not ready", and raise with a message when the
+reason should show in the body. The default `transport` check names its
+reason (`"unhealthy: transport not connected"`, `"unhealthy: shutting
+down"`).
 
 ### Deployment id
 
@@ -3117,7 +3157,9 @@ started with another service's name would consume that service's
 commands.
 
 ```python
-from kbm_ledsas_sdk import ServiceApp
+from typing import Any
+
+from kbm_ledsas_sdk import ExecutionContext, ServiceApp
 
 
 # Stand-ins for your own code: a database client and a model loader.
@@ -3129,22 +3171,22 @@ class _Db:
 db = _Db()
 
 
-def load_model():
+def load_model() -> object:
     return object()
 
 
 app = ServiceApp(service_name="health-demo")
 
 @app.handler("Ping")
-async def ping(ctx, req: dict) -> dict:
+async def ping(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     return {"pong": True}
 
 @app.liveness_check("event_loop_responsive")
-def event_loop_responsive():
+def event_loop_responsive() -> bool:
     return True   # reaching here proves the loop is alive
 
 @app.readiness_check("db_connected")
-async def db_connected():
+async def db_connected() -> bool:
     return await db.ping()
 
 # Load models and other warm-up work before app.run(): readiness does not
@@ -3176,6 +3218,15 @@ in-memory test and write I/O checks as `async def`.
 
 ### Behavior under failure
 
+- **During the start:** the health server starts serving only once the
+  broker connection is up (its address is checked before connecting).
+  Until then a probe's connection is refused: while the service imports
+  and warms up before `app.run()`, and while it connects, which takes up to
+  `KBM_LEDSAS_CONNECT_TIMEOUT` (default: 15 s) when the broker does not
+  answer. Give a liveness probe an initial delay (or a startup probe) above
+  that time plus your warm-up time, so that a slow connect is not
+  mistaken for a dead process. A start that fails exits with code 1
+  without ever serving.
 - **An aiohttp version whose internals the health server cannot harden:**
   the endpoints still answer, with one ERROR per gap and process,
   `Health server: <what> cannot be applied with the installed aiohttp

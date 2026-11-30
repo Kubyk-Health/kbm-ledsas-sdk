@@ -87,9 +87,9 @@ or text. The
   one command, 10 MiB ...`). The default (the variable left unset) is not warned on: a future
   release lowers the largest accepted command to the documented 10 MiB. **Action:** set it to
   `10485760` or less, or leave it unset, and send large data in a blob.
-- **The minimum pydantic version is 2.8.2** (was 2.8.0): pydantic 2.8.0 and 2.8.1 need
-  pydantic-core 2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon, so
-  an install of the lowest allowed versions there builds pydantic-core from source or fails; a
+- **The minimum pydantic version is 2.8.2** (was 2.8.0): pydantic 2.8.0 needs pydantic-core
+  2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon, so an install of
+  the lowest allowed versions there built pydantic-core from source or failed; a
   normal install resolves a newer pydantic and is not affected. **Action:** upgrade pydantic if
   you pin an older 2.x.
 - **The closing ERROR line of a failed start names the class by its short name:** `ServiceApp
@@ -289,6 +289,31 @@ or text. The
   error constructors are shown as signatures, not as code to run.
 - The example's `send_hello.py` prints a reply's text with control characters escaped, so a reply
   cannot send escape sequences to the terminal.
+- The example's `send_hello.py` says `Publishing SayHello ...` only once it has connected and
+  found the service's command exchange; the example's local Compose file names its project
+  `hello-world` (it was named after its directory, `local`), so its containers and volumes cannot
+  mix with another project's.
+- Docs: the README's `send_command.py` stops at once with one `error:` line when
+  `KBM_LEDSAS_RABBITMQ_URL` or `KBM_LEDSAS_BLOB_CONN_STRING` is not set (it printed a
+  `KeyError`) and when `my_service.py` is not running (it waited 60 s), and it publishes its
+  command as persistent, as the example does. The README's "Local development" follows the
+  example's own "Run it locally" steps instead of a second recipe.
+- Docs: the README, the example and [UPGRADING.md](UPGRADING.md) show how to pin the base image by
+  digest yourself (`docker buildx imagetools inspect`, then `FROM ...@sha256:<digest>`) and that a
+  dependency bot can move the digest; [COMPATIBILITY.md](COMPATIBILITY.md) says the base image
+  installs the SDK from the release's wheel file (the file on PyPI, checked by its sha256), and
+  the README names the tools every Alpine image has (`apk`, BusyBox `wget` and `nc`).
+- Docs: the API reference's `upload_stream` example is keyed on `ctx.idempotency_key` with
+  `overwrite=True`, so a retried command no longer fails with `ResourceExistsError`; the README's
+  `my_service.py` and the API reference's complete programs pass `mypy --strict`; a health check
+  that returns a falsy value shows a plain `unhealthy` (only a check that raised or timed out
+  carries a reason); the start error for unset connection settings is quoted as written; the SDK's
+  own argument refusals are `Permanent`, the same exception raised by your code is retried; the
+  health endpoints start once the broker connection is up (a liveness probe needs an initial delay
+  above `KBM_LEDSAS_CONNECT_TIMEOUT`); a process a container orchestrator restarts while a handler blocks
+  the event loop runs the command again from its first attempt; a readiness probe sees a broker
+  that stops answering only after the heartbeat timeout; never log the settings object or a dict
+  of it.
 
 ### Security
 

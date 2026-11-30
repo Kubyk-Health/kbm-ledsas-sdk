@@ -18,7 +18,7 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 
 | Dependency | Range |
 |------------|-------|
-| `pydantic` | `>=2.8.2,<3.0` (the first with Python 3.13 wheels on every platform) |
+| `pydantic` | `>=2.8.2,<3.0` (2.8.0 needs pydantic-core 2.20.0, which has no Python 3.13 wheel for macOS on Apple silicon) |
 | `aio-pika` | `>=9.4.0,<11.0` (9.x and 10.x) |
 | `azure-storage-blob` | `>=12.19.0,<13.0` |
 | `aiohttp` | `>=3.14.4,<4.0` (security floor) |
@@ -51,10 +51,14 @@ those resolved on the release day within the ranges above; the closure you insta
 
 `ghcr.io/kebormed/kbm-ledsas-base-direct`, published under the KeborMed GitHub organization: the
 official `python:3.11-alpine` image (Python 3.11 on Alpine Linux, musl libc; `linux/amd64`, `linux/arm64`) with `kbm-ledsas-sdk`
-of the tag's version and its runtime dependencies installed from PyPI, a pip constraints file
+of the tag's version and its runtime dependencies, a pip constraints file
 (`PIP_CONSTRAINT=/etc/kbm-ledsas-pip-constraints.txt`, also `UV_CONSTRAINT`) that pins that SDK
 version and the `cryptography` floor, and the non-root user `kbmuser` (uid 1000) with the working
-directory `/app`.
+directory `/app`. The runtime dependencies are installed from PyPI; the SDK is installed from the
+release's wheel file, the one published on PyPI, after its sha256 is checked, so pip records a local
+file for it (`direct_url.json` in its `.dist-info`) instead of the index. Like any Alpine image, it
+also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and `nc`
+among them.
 
 | Image tag | kbm-ledsas-sdk | Python | OS | Platforms | Digest at release |
 |-----------|----------------|--------|----|-----------|-------------------|
@@ -81,6 +85,13 @@ security rebuild later still, so a digest is added to this file on the repositor
 the [current COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/main/COMPATIBILITY.md#container-base-image).
 The copy of this file in a release's source archive, or at its tag, can lack the digests of images
 published after that release.
+
+The images of 0.3.7 (`0.3.7`, then each `0.3.7-r<N>`) are added to the table above, with their
+digests, on the default branch once each is published. To pin one yourself before that, run
+`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format
+'{{.Manifest.Digest}}'` and build `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current@sha256:<digest>`
+("Pin the base image by digest yourself" in the
+[README](README.md#container-base-image)).
 
 Tags. `<version>` is the first image of an SDK release and never changes. A security rebuild of the
 same SDK (Alpine, Python and the SDK's own dependencies within its declared ranges) is published

@@ -446,6 +446,9 @@ async def _publish_and_wait(
 
             # Consume before publishing, so a fast reply cannot be missed.
             consumer_tag = await rq.consume(on_message)
+            # Said only now: connected, the service's exchange found, the
+            # reply queue ready.
+            print(f"Publishing SayHello, waiting <= {timeout:.0f}s for response ...", flush=True)
             await cmd_ex.publish(
                 aio_pika.Message(
                     body=json.dumps(message).encode("utf-8"),
@@ -525,7 +528,6 @@ async def _run(args: argparse.Namespace) -> int:
         correlation_id=correlation_id,
     )
 
-    print(f"Publishing SayHello, waiting <= {args.timeout:.0f}s for response ...")
     progress = {"connected": False}
     try:
         # --timeout bounds everything: the connection attempt, the lookup of

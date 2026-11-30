@@ -1,0 +1,423 @@
+"""The documented steps and claims hold, as written.
+
+- The README's ``send_command.py``: one ``error:`` line at once when a connection setting is
+  not set, or when the service is not running (its exchange and queue left on the broker, no
+  consumer); the command is published as persistent.
+- The README's "Local development" steps are those of the example's "Run it locally".
+- How to pin the base image by digest yourself: shown wherever the docs build on the base
+  image; no digest of an image that is not yet published is written down.
+- What the base image holds (Alpine's ``apk``, BusyBox's ``wget`` and ``nc``; the SDK from the
+  release's wheel file) and why ``pydantic`` starts at 2.8.2.
+- The README's ``my_service.py`` and the API reference's complete programs pass
+  ``mypy --strict`` (skipped without mypy unless ``LEDSAS_REQUIRE_MYPY=1``).
+- API reference claims checked against the code: the start error for unset connection
+  settings, the body of a health check that returns a falsy value, the replay-safe
+  ``upload_stream`` example.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import subprocess
+import sys
+import textwrap
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+EXAMPLE = ROOT / "examples" / "hello_world_service"
+EXAMPLE_README = (EXAMPLE / "README.md").read_text(encoding="utf-8")
+API_REF = (ROOT / "docs" / "SDK_API_REFERENCE.md").read_text(encoding="utf-8")
+BASE = "ghcr.io/kebormed/kbm-ledsas-base-direct"
+
+
+def read(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def section(text: str, heading: str, level: int = 2) -> str:
+    """The body of a Markdown section (lines inside code fences are never headings)."""
+    out: list[str] = []
+    inside = fence = False
+    for line in text.splitlines():
+        if line.startswith("```"):
+            fence = not fence
+        depth = len(line) - len(line.lstrip("#")) if not fence and line.startswith("#") else 0
+        if depth and line[depth : depth + 1] == " ":
+            if inside and depth <= level:
+                break
+            if depth == level and line[depth + 1 :].startswith(heading):
+                inside = True
+                continue
+        if inside:
+            out.append(line)
+    assert out, heading
+    return "\n".join(out)
+
+
+def blocks(text: str, lang: str) -> list[str]:
+    return re.findall(rf"^ *```{lang}\n(.*?)^ *```", text, re.M | re.S)
+
+
+# --------------------------------------------------------------------------- #
+# The README's send_command.py
+# --------------------------------------------------------------------------- #
+def send_command_source() -> str:
+    send = section(section(README, "Quickstart"), "Send it a command", level=3)
+    return blocks(send, "python")[0]
+
+
+STUB = textwrap.dedent("""
+    import enum
+    import os
+    import types
+
+    from . import exceptions
+
+    QUEUE = os.environ["STUB_QUEUE"]  # "consumed", "idle" or "missing"
+
+
+    class ExchangeType(str, enum.Enum):
+        TOPIC = "topic"
+
+
+    class DeliveryMode(enum.IntEnum):
+        PERSISTENT = 2
+
+
+    class Message:
+        def __init__(self, body, **kwargs):
+            self.body = body
+
+
+    class _Channel:
+        async def get_exchange(self, name, ensure=True):
+            return object()
+
+        async def declare_queue(self, name, passive=False, **kwargs):
+            assert passive and name == "queue.csv-processor.v1", (name, passive)
+            if QUEUE == "missing":
+                raise exceptions.ChannelNotFoundEntity("NOT_FOUND - no queue")
+            count = 1 if QUEUE == "consumed" else 0
+            return types.SimpleNamespace(declaration_result=types.SimpleNamespace(consumer_count=count))
+
+
+    class _Connection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def channel(self):
+            return _Channel()
+
+
+    async def connect(url, timeout=None):
+        open(os.environ["STUB_CONNECTED"], "w").close()
+        return _Connection()
+    """)
+STUB_EXCEPTIONS = textwrap.dedent("""
+    class AMQPError(Exception):
+        pass
+
+
+    class AMQPConnectionError(AMQPError):
+        pass
+
+
+    class ProbableAuthenticationError(AMQPConnectionError):
+        pass
+
+
+    class ChannelNotFoundEntity(AMQPError):
+        pass
+    """)
+# Storage that cannot be reached and holds no key: send_command.py must stop before it.
+STORAGE = "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;BlobEndpoint=http://127.0.0.1:1/devstoreaccount1;"
+BROKER = "amqp://guest:guest@127.0.0.1:1/"
+
+
+def run_send_command(tmp_path: Path, queue: str, **settings: str | None):
+    stub = tmp_path / "stub" / "aio_pika"
+    stub.mkdir(parents=True)
+    (stub / "__init__.py").write_text(STUB, encoding="utf-8")
+    (stub / "exceptions.py").write_text(STUB_EXCEPTIONS, encoding="utf-8")
+    script = tmp_path / "send_command.py"
+    script.write_text(send_command_source(), encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KBM_LEDSAS_")}
+    values = {"KBM_LEDSAS_RABBITMQ_URL": BROKER, "KBM_LEDSAS_BLOB_CONN_STRING": STORAGE}
+    values.update(settings)
+    env.update({k: v for k, v in values.items() if v is not None})
+    connected = tmp_path / "connected"
+    env.update(
+        STUB_QUEUE=queue,
+        STUB_CONNECTED=str(connected),
+        PYTHONPATH=str(stub.parent),
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    began = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    return proc, time.monotonic() - began, connected.exists()
+
+
+def one_error_line(proc: subprocess.CompletedProcess) -> str:
+    assert proc.returncode == 1, (proc.returncode, proc.stdout, proc.stderr)
+    assert "Traceback" not in proc.stdout + proc.stderr, proc.stderr
+    lines = [line for line in proc.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1 and lines[0].startswith("error: "), proc.stderr
+    return lines[0]
+
+
+@pytest.mark.parametrize("value", [None, "", "  "], ids=["unset", "empty", "blank"])
+@pytest.mark.parametrize("name", ["KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_BLOB_CONN_STRING"])
+def test_send_command_names_a_missing_setting_before_connecting(tmp_path, name, value):
+    proc, _, connected = run_send_command(tmp_path, "consumed", **{name: value})
+    line = one_error_line(proc)
+    assert line.startswith(f"error: {name} is not set"), line
+    assert "export" in line and "KeyError" not in line, line
+    assert not connected
+
+
+@pytest.mark.parametrize(
+    "queue, expected",
+    [
+        ("idle", "error: my_service.py is not running"),
+        ("missing", "error: no queue queue.csv-processor.v1: start my_service.py first"),
+    ],
+)
+def test_send_command_stops_at_once_when_the_service_is_not_running(tmp_path, queue, expected):
+    proc, elapsed, connected = run_send_command(tmp_path, queue)
+    line = one_error_line(proc)
+    assert connected and line.startswith(expected), line
+    assert elapsed < 20, elapsed  # it used to wait the whole WAIT (60 s)
+    assert "storage" not in line  # stopped before any storage request
+
+
+def test_send_command_publishes_a_persistent_command():
+    code = send_command_source()
+    message = re.search(r"aio_pika\.Message\((.*?)\n\s*\),\n\s*routing_key=", code, re.S).group(1)
+    assert "delivery_mode=aio_pika.DeliveryMode.PERSISTENT" in message, message
+    example = (EXAMPLE / "scripts" / "send_hello.py").read_text(encoding="utf-8")
+    assert "delivery_mode=aio_pika.DeliveryMode.PERSISTENT" in example
+
+
+def test_send_command_prose_names_the_new_stops():
+    send = flat(section(section(README, "Quickstart"), "Send it a command", level=3))
+    assert "If an `export` line was not run in this shell, the service is not running" in send
+    assert "the script checks that something consumes the queue" in send
+
+
+# --------------------------------------------------------------------------- #
+# One local-development recipe
+# --------------------------------------------------------------------------- #
+def commands(block: str) -> list[str]:
+    out = []
+    for line in block.splitlines():
+        line = re.sub(r"\s+#.*$", "", line).strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
+
+
+def test_readme_local_development_is_the_example_recipe():
+    local = section(README, "Local development")
+    run = section(EXAMPLE_README, "Run it locally")
+    example = set(commands("\n".join(blocks(run, "bash"))))
+    readme = [c for b in blocks(local, "bash") for c in commands(b)]
+    fetch = [c for c in readme if c.startswith(("curl -L ", "cd kbm-ledsas-sdk-"))]
+    assert len(fetch) == 2, readme
+    steps = [c for c in readme if c not in fetch]
+    assert len(steps) >= 7, steps
+    assert [c for c in steps if c not in example] == [], (steps, sorted(example))
+    assert "/examples/hello_world_service/README.md#run-it-locally" in local
+    assert "pip install -e ../.." in flat(local)  # the clone variant
+
+
+# --------------------------------------------------------------------------- #
+# Pinning the base image by digest yourself
+# --------------------------------------------------------------------------- #
+INSPECT = (
+    f"docker buildx imagetools inspect {BASE}:0.3.7-current --format '{{{{.Manifest.Digest}}}}'"
+)
+PIN_DOCS = [
+    "README.md",
+    "examples/hello_world_service/README.md",
+    "UPGRADING.md",
+    "COMPATIBILITY.md",
+]
+
+
+@pytest.mark.parametrize("rel", PIN_DOCS + ["examples/hello_world_service/Dockerfile"])
+def test_the_docs_show_how_to_pin_the_base_image_yourself(rel):
+    text = flat(read(rel).replace("\\\n", " ").replace("#   ", ""))
+    assert INSPECT in text, rel
+    if rel != "COMPATIBILITY.md":
+        assert "Renovate" in text and "Dependabot" in text, rel
+    if rel.endswith("README.md"):
+        assert f"FROM {BASE}:0.3.7-current@sha256:<digest>" in text, rel
+
+
+@pytest.mark.parametrize(
+    "rel", PIN_DOCS + ["examples/hello_world_service/Dockerfile", "CHANGELOG.md"]
+)
+def test_no_digest_is_written_down_for_an_unpublished_image(rel):
+    # The 0.3.7 images are published after the release: their digests are added on the
+    # default branch then, never guessed here.
+    for m in re.finditer(r"0\.3\.7(?:-current|-r[0-9]+)?@sha256:([0-9a-f]+)", read(rel)):
+        pytest.fail(f"{rel}: a digest for a 0.3.7 image: {m.group(0)}")
+    for row in re.findall(r"^\| `0\.3\.7[^`]*` \|.*$", read("COMPATIBILITY.md"), re.M):
+        assert "sha256:" not in row, row
+
+
+def test_compatibility_says_when_the_0_3_7_rows_come():
+    text = flat(read("COMPATIBILITY.md"))
+    assert (
+        "The images of 0.3.7 (`0.3.7`, then each `0.3.7-r<N>`) are added to the table above" in text
+    )
+
+
+def test_the_inspect_format_reads_the_index_digest():
+    # The template the docs give is the one that prints the multi-platform image's digest.
+    assert "{{.Manifest.Digest}}" in INSPECT
+
+
+# --------------------------------------------------------------------------- #
+# What the base image holds
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "rel", ["README.md", "examples/hello_world_service/README.md", "COMPATIBILITY.md"]
+)
+def test_the_docs_name_the_alpine_tools_the_base_image_has(rel):
+    text = flat(read(rel))
+    assert "the package manager `apk` (it installs only as root)" in text, rel
+    assert "BusyBox's tools, `wget` and `nc` among them" in text, rel
+
+
+def test_compatibility_says_how_the_sdk_is_installed_in_the_base_image():
+    text = flat(section(read("COMPATIBILITY.md"), "Container base image"))
+    assert "runtime dependencies installed from PyPI, a pip" not in text
+    assert "the SDK is installed from the release's wheel file, the one published on PyPI" in text
+    assert "after its sha256 is checked" in text and "`direct_url.json`" in text
+
+
+@pytest.mark.parametrize(
+    "rel", ["CHANGELOG.md", "UPGRADING.md", "COMPATIBILITY.md", "pyproject.toml", "README.md"]
+)
+def test_the_pydantic_floor_reason_matches_the_published_packages(rel):
+    # pydantic 2.8.1 already pins pydantic-core 2.20.1, which has the macOS arm64 wheels:
+    # only 2.8.0 (pydantic-core 2.20.0) lacks them.
+    text = flat(read(rel).replace("#", " "))
+    assert "2.8.0 and 2.8.1 need" not in text, rel
+    assert "first with Python 3.13 wheels on every platform" not in text, rel
+    assert "first pydantic whose pydantic-core has wheels" not in text, rel
+
+
+def test_the_pydantic_floor_reason_is_stated():
+    entry = flat(section(read("CHANGELOG.md"), "[0.3.7]"))
+    assert "pydantic 2.8.0 needs pydantic-core 2.20.0, which has no wheel for Python 3.13" in entry
+    upgrading = flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7"))
+    assert "pydantic 2.8.0 needs pydantic-core 2.20.0" in upgrading
+    assert "2.8.0 needs pydantic-core 2.20.0" in read("COMPATIBILITY.md")
+
+
+# --------------------------------------------------------------------------- #
+# Strict typing of the documented programs
+# --------------------------------------------------------------------------- #
+HAVE_MYPY = (
+    subprocess.run([sys.executable, "-m", "mypy", "--version"], capture_output=True).returncode == 0
+)
+
+
+def documented_programs() -> dict[str, str]:
+    quickstart = blocks(section(README, "Quickstart"), "python")[0]
+    ref = blocks(API_REF, "python")
+    complete = [b for b in ref if 'ServiceApp(service_name="complete-example")' in b]
+    health = [b for b in ref if 'ServiceApp(service_name="health-demo")' in b]
+    assert len(complete) == 1 and len(health) == 1
+    return {
+        "my_service.py": quickstart,
+        "complete_example.py": complete[0],
+        "health_demo.py": health[0],
+    }
+
+
+@pytest.mark.parametrize("name", ["my_service.py", "complete_example.py", "health_demo.py"])
+def test_documented_programs_pass_mypy_strict(tmp_path, name):
+    if not HAVE_MYPY:
+        if os.environ.get("LEDSAS_REQUIRE_MYPY") == "1":
+            pytest.fail("mypy is not installed (pip install -e '.[dev]')")
+        pytest.skip("mypy not installed (pip install -e '.[dev]')")
+    path = tmp_path / name
+    path.write_text(documented_programs()[name], encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--follow-imports=silent",
+            "--no-incremental",
+            "--cache-dir",
+            str(tmp_path / ".mypy_cache"),
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        env=dict(os.environ, MYPYPATH=str(ROOT / "src")),
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+# --------------------------------------------------------------------------- #
+# API reference claims, against the code
+# --------------------------------------------------------------------------- #
+def test_the_start_error_for_unset_settings_is_quoted_as_written():
+    from kbm_ledsas_sdk.transport import _build_direct
+
+    text = flat(API_REF)
+    quoted = f"Configuration error: {_build_direct._MISSING_RABBITMQ_URL} {_build_direct._MISSING_BLOB_CONN_STRING}"
+    assert quoted in text, quoted
+
+
+def test_a_falsy_health_check_is_shown_as_documented():
+    from kbm_ledsas_sdk.health.checks import HealthCheckRegistry
+
+    registry = HealthCheckRegistry()
+    registry.register("returns_false", lambda: False)
+
+    def raises() -> bool:
+        raise RuntimeError("db down")
+
+    registry.register("raises", raises)
+    results = {r.name: r.to_response_value() for r in asyncio.run(registry.run_all())}
+    assert results == {"returns_false": "unhealthy", "raises": "unhealthy: RuntimeError: db down"}
+    text = flat(API_REF)
+    assert 'and as a plain `"unhealthy"` when it returned a falsy value' in text
+    assert '`"unhealthy: RuntimeError: db down"`' in text
+
+
+def test_the_upload_stream_example_is_replay_safe():
+    example = [b for b in blocks(API_REF, "python") if "ctx.blob.upload_stream(" in b]
+    assert example
+    for block in example:
+        assert (
+            'path=f"large_files/{ctx.idempotency_key}.bin"' in block and "overwrite=True" in block
+        )

@@ -2,6 +2,11 @@
 # image, and the base image tag starts with the SDK version. Do not install the
 # SDK again. <version>-current moves to each security rebuild of that SDK
 # version; to freeze one image, pin it by digest (...-current@sha256:<digest>).
+# The digest the tag names now:
+#   docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'
+# A dependency bot (Renovate, Dependabot) can propose a new pinned digest when
+# a security rebuild is published: review it like any upgrade ("Base image" in
+# README.md).
 # To move the service to another SDK release, change the version in the tag,
 # and the digest too if you pinned one (with a digest, the tag is ignored).
 FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current

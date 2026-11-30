@@ -24,6 +24,12 @@
 #   HELLO_WORLD_MGMT_PORT=15673 HELLO_WORLD_BLOB_PORT=10010 \
 #   docker compose -p hello-world-2 up -d --wait
 
+# The project name: without it Compose names the project after this
+# directory ("local"), which another project kept in a directory of that
+# name would share (and its "down -v" would remove these volumes).
+# "docker compose -p <name>" still overrides it.
+name: hello-world
+
 services:
   rabbitmq:
     # RabbitMQ 4.1 (LTS).

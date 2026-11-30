@@ -34,8 +34,8 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    # 2.8.2: the first pydantic whose pydantic-core has wheels for Python 3.13 on
-    # every platform (2.8.0 has none for macOS arm64).
+    # Not 2.8.0: it needs pydantic-core 2.20.0, which has no Python 3.13 wheel
+    # for macOS arm64.
     "pydantic>=2.8.2,<3.0",
     "aio-pika>=9.4.0,<11.0",
     # Imported directly (exceptions, and the protocol decoders the SDK

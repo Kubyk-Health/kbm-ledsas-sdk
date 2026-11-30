@@ -116,10 +116,26 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
   `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current` runs SDK 0.3.7, and the tag moves
   to each security rebuild of 0.3.7 (Alpine, Python and the SDK's own dependencies), so
   rebuilding your image with `docker build --pull` picks up the newest one (without `--pull`, a
-  cached copy of the base image is reused). To freeze one image for a reproducible build, pin
-  it by digest (`...:0.3.7-current@sha256:<digest>`) and move the digest when you choose. Never
-  build on `latest`. The SDK repository's
+  cached copy of the base image is reused). Never build on `latest`. The SDK repository's
   [COMPATIBILITY.md](../../COMPATIBILITY.md#container-base-image) lists the tags and digests.
+- **To freeze one image** for a reproducible build, pin it by digest. Ask the registry which
+  image the tag names now, and put that digest in the `FROM` line of the `Dockerfile`:
+
+  ```bash
+  docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current \
+    --format '{{.Manifest.Digest}}'; echo        # prints sha256:<digest>
+  ```
+
+  ```dockerfile
+  FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current@sha256:<digest>
+  ```
+
+  A pinned build no longer picks up the security rebuilds by itself: move the digest when one is
+  published. A dependency bot can propose the new digest: Renovate (its `dockerfile` manager)
+  and Dependabot (`package-ecosystem: "docker"`) read such a line. Check what yours proposes for
+  this tag scheme before you rely on it (it may also offer the tag of a newer SDK version), and
+  review each change like any upgrade: a change of the version in the tag changes the SDK
+  version.
 - **Do not install the SDK again:** never list `kbm-ledsas-sdk` in `requirements.txt`. The base
   image's `PIP_CONSTRAINT` file pins `kbm-ledsas-sdk==<version>` and the `cryptography>=50.0.0`
   floor, so a requirement for another version fails the build (a pip error that says
@@ -136,7 +152,8 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
   environment): removing pip removes only the installer the build uses, not the means to bring
   one back. Those bundled copies are old releases with known vulnerabilities, which is why the
   image must not create a virtual environment or run `ensurepip`. Install everything at build
-  time: put it in `requirements.txt`.
+  time: put it in `requirements.txt`. Like any Alpine image, the base image also has the package
+  manager `apk` (it installs only as root) and BusyBox's tools, `wget` and `nc` among them.
 - **One stage:** keep a single `FROM` line, on this base image.
 
 #### Third-party packages on Alpine (musl libc)

@@ -280,10 +280,11 @@ def test_a_broker_that_refuses_or_closes_gets_one_line_without_the_password(
         assert "refused the user name or password" in output, output
 
 
-# A stand-in aio_pika: the broker accepts the connection and has the command exchange, so
-# send_command.py goes on to storage.
+# A stand-in aio_pika: the broker accepts the connection and has the command exchange and the
+# service's queue with a consumer, so send_command.py goes on to storage.
 FAKE_AIO_PIKA = textwrap.dedent("""
     import enum
+    import types
 
     from . import exceptions
 
@@ -300,6 +301,12 @@ FAKE_AIO_PIKA = textwrap.dedent("""
     class _Channel:
         async def get_exchange(self, name, ensure=True):
             return object()
+
+        async def declare_queue(self, name, passive=False, **kwargs):
+            # The service's queue, with the service consuming it.
+            return types.SimpleNamespace(
+                declaration_result=types.SimpleNamespace(consumer_count=1)
+            )
 
 
     class _Connection:

@@ -402,6 +402,34 @@ def test_no_reply_in_time_is_one_error_line(monkeypatch, capsys) -> None:
     fake.rq.delete.assert_awaited()
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"connect_error": _FakeAuthError("ACCESS_REFUSED")},
+        {"connect_error": OSError("Connect call failed")},
+        {"get_exchange_error": _FakeNotFound("NOT_FOUND")},
+    ],
+    ids=["refused login", "unreachable broker", "no service exchange"],
+)
+def test_publishing_is_announced_only_once_it_can_publish(monkeypatch, capsys, kwargs) -> None:
+    # A run that cannot connect, or finds no service, must not say that it publishes.
+    _fake_aio_pika(monkeypatch, **kwargs)
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    assert sender.main(["--timeout", "5"]) == 1
+    assert "Publishing" not in capsys.readouterr().out
+
+
+def test_publishing_is_announced_before_the_command_is_sent(monkeypatch, capsys) -> None:
+    fake = _fake_aio_pika(monkeypatch)
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    seen = []
+    fake.channel.get_exchange.return_value.publish.side_effect = (
+        lambda *args, **kwargs: seen.append(capsys.readouterr().out)
+    )
+    assert sender.main(["--timeout", "0.2"]) == 1  # no reply within the wait
+    assert len(seen) == 1 and "Publishing SayHello, waiting <= 0s" in seen[0], seen
+
+
 def test_the_sender_uses_one_plain_connection() -> None:
     source = (EXAMPLE_ROOT / "scripts" / "send_hello.py").read_text(encoding="utf-8")
     assert "connect_robust" not in source
@@ -772,6 +800,13 @@ def test_compose_names_follow_the_project() -> None:
     readme = (EXAMPLE_ROOT / "README.md").read_text(encoding="utf-8")
     for network in re.findall(r"docker run [^\n]*--network (\S+)", readme):
         assert network == '"${HELLO_WORLD_NETWORK:-hello-world-net}"', network
+
+
+def test_compose_project_has_its_own_name() -> None:
+    # Without a top-level name Compose names the project after its directory,
+    # "local", which an unrelated project kept in a directory of that name shares.
+    names = re.findall(r"^name: (\S+)\s*$", COMPOSE.read_text(encoding="utf-8"), re.M)
+    assert names == ["hello-world"], names
 
 
 def test_readme_venv_command_needs_no_particular_minor_version() -> None:
