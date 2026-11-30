@@ -5,7 +5,10 @@ guides, workflows, packaging files), not the package: they run from a clone,
 and the sdist does not carry them (MANIFEST.in prunes tests/).
 """
 
+import os
 import re
+import shutil
+import subprocess
 import textwrap
 import tomllib
 from pathlib import Path
@@ -614,8 +617,86 @@ def test_contributing_commit_commands_need_the_main_of_this_repository():
         assert "BASE=origin/main" in block
         guard = block.index('if git rev-parse --verify --quiet "$BASE^{commit}"')
         assert guard < block.index("$BASE..HEAD") and "else" in block
+        # A missing base fails (status 1) in a subshell: a pasted block never closes the
+        # terminal, and "nothing was checked" is never a pass.
+        head = block[: block.index("BASE=origin/main")]
+        assert head.rstrip(" ").endswith("(\n") and block.rstrip().endswith(")"), block
+        assert "exit 1" in block.split("else", 1)[1], block
     scans = section(text, "Secret scans", level=3)
     assert '--since-commit "$BASE"' in scans and '--log-opts="$BASE..HEAD"' in scans
+
+
+def _dco_block() -> str:
+    blocks = [b for b in bash_blocks(read("CONTRIBUTING.md")) if "rev-list --no-merges" in b]
+    assert len(blocks) == 1, blocks
+    return blocks[0]
+
+
+def test_contributing_dco_command_compares_author_and_sign_off_as_ci_does():
+    block = _dco_block()
+    dco = read(".github/workflows/dco.yml")
+    for line in (
+        'author="$(git show -s --format=\'%an <%ae>\' "$sha")"',
+        'trailers="$(git show -s --format=\'%(trailers:key=Signed-off-by)\' "$sha")"',
+        'grep -Fqx "Signed-off-by: $author" <<<"$trailers"',
+    ):
+        assert line in block and line in dco, line
+
+
+@pytest.mark.skipif(
+    not shutil.which("git") or not shutil.which("bash"), reason="needs git and bash"
+)
+def test_contributing_dco_command_gives_the_ci_verdict(tmp_path):
+    script = tmp_path / "dco.sh"
+    script.write_text(_dco_block(), encoding="utf-8")
+    repo = tmp_path / "repo"
+    ident = {"GIT_AUTHOR_NAME": "Ada", "GIT_AUTHOR_EMAIL": "ada@example.org"}
+    env = {
+        **os.environ,
+        **ident,
+        "GIT_COMMITTER_NAME": "Ada",
+        "GIT_COMMITTER_EMAIL": "ada@example.org",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+
+    def run() -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", str(script)], cwd=repo, capture_output=True, text=True, env=env, timeout=60
+        )
+
+    repo.mkdir()
+    git("init", "-q")
+    git("commit", "-q", "--allow-empty", "-s", "-m", "Initial")
+    r = run()  # no origin/main: nothing was checked, and that is a failure
+    assert r.returncode == 1 and "nothing was checked" in r.stderr, r
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("commit", "-q", "--allow-empty", "-s", "-m", "Signed off by its author")
+    r = run()
+    assert r.returncode == 0 and "signed off by their authors" in r.stdout, r
+    git(
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "Other sign-off\n\nSigned-off-by: Bob <bob@example.org>",
+    )
+    r = run()  # a sign-off that is not the author's, as dco.yml refuses it
+    assert r.returncode == 1 and "no Signed-off-by line for its author" in r.stderr, r
+
+
+def test_contributing_names_no_commit_of_the_history():
+    # The release text describes the rules, not individual commits of the history.
+    text = read("CONTRIBUTING.md")
+    hits = [
+        word
+        for word in re.findall(r"`([0-9a-f]{7,40})`", text)
+        if re.search(r"[a-f]", word) and re.search(r"[0-9]", word)
+    ]
+    assert hits == []
 
 
 def test_contributing_scan_clone_is_one_docker_can_mount():

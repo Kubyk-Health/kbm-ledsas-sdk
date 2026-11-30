@@ -98,17 +98,32 @@ headers as the workflows do (owner and group 0 with no account name, every time
 The DCO check and the secret scans of commits look at the commits your branch adds to `main`.
 Locally, compare with the `main` of this repository as your clone knows it, `origin/main`
 (`git fetch origin` first; in a clone of your fork, add this repository as a remote and use its
-`main`). When that ref is missing the commands below say so and check nothing, instead of
-reporting an empty range as a pass:
+`main`). When that ref is missing the commands below say so, check nothing and exit with status 1,
+instead of reporting an empty range as a pass. Each block runs in a subshell (the parentheses),
+so pasting it into a terminal does not close the terminal; `echo $?` afterwards shows its status.
+The DCO block gives the verdict of the `DCO` workflow: each commit needs a `Signed-off-by:`
+line equal to its author, as `git commit -s` writes it:
 
 ```bash
-BASE=origin/main
-if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
-  # DCO: each commit's author, then its Signed-off-by lines (dco.yml requires one equal to the author)
-  git log --no-merges --format='%an <%ae>%n%(trailers:key=Signed-off-by)' "$BASE..HEAD"
-else
-  echo "error: no $BASE in this clone (git fetch origin); nothing was checked" >&2
-fi
+(
+  BASE=origin/main
+  if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+    missing=0
+    for sha in $(git rev-list --no-merges "$BASE..HEAD"); do
+      author="$(git show -s --format='%an <%ae>' "$sha")"
+      trailers="$(git show -s --format='%(trailers:key=Signed-off-by)' "$sha")"
+      if ! grep -Fqx "Signed-off-by: $author" <<<"$trailers"; then
+        echo "error: commit $sha has no Signed-off-by line for its author ($author)" >&2
+        missing=1
+      fi
+    done
+    [ "$missing" -eq 0 ] || exit 1
+    echo "All commits of $BASE..HEAD are signed off by their authors."
+  else
+    echo "error: no $BASE in this clone (git fetch origin); nothing was checked" >&2
+    exit 1
+  fi
+)
 ```
 
 ### Secret scans
@@ -129,13 +144,18 @@ GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009
 TRUFFLEHOG_IMAGE=ghcr.io/trufflesecurity/trufflehog:3.99.2@sha256:47a84bc18a0d04a165498bbbd3bacfd84176661cbc91f8e0f85467f6a771e99a
 docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" dir /repo --config /repo/.gitleaks.toml --redact -v
 docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" filesystem /repo --only-verified --fail --no-update
-BASE=origin/main
-if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
-  docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact -v --log-opts="$BASE..HEAD"
-  docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" git file:///repo --since-commit "$BASE" --only-verified --fail --no-update
-else
-  echo "error: no $BASE in this clone (git fetch origin); the commits were not scanned" >&2
-fi
+(
+  BASE=origin/main
+  if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+    rc=0
+    docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact -v --log-opts="$BASE..HEAD" || rc=1
+    docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" git file:///repo --since-commit "$BASE" --only-verified --fail --no-update || rc=1
+    exit "$rc"
+  else
+    echo "error: no $BASE in this clone (git fetch origin); the commits were not scanned" >&2
+    exit 1
+  fi
+)
 ```
 
 `.gitleaks.toml` allowlists, by exact value, a few test and documentation values that are not
@@ -205,8 +225,7 @@ A release pull request is never squash-merged: it is merged with a merge commit,
 release commit, signed off by its author, stays on `main` unchanged and is the commit the tag
 names. The merge commit takes the message prepared with the release, pasted unchanged in place
 of GitHub's default; a message typed at merge time is never used. The `Release` workflow
-refuses a tagged commit without a `Signed-off-by:` trailer for its author. One older commit on
-`main`, `ed68e5a` (a squash merge), has none; it stays there.
+refuses a tagged commit without a `Signed-off-by:` trailer for its author.
 
 Before tagging:
 
