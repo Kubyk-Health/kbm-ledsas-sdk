@@ -200,8 +200,11 @@ def broker_of(url: str) -> str:
 
 
 async def main() -> None:
-    with contextlib.suppress(NotImplementedError):  # a kill cleans up like Ctrl+C (not on Windows)
-        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)
+    # A kill cleans up like Ctrl+C (not on Windows). The task is always set inside asyncio.run().
+    task = asyncio.current_task()
+    if task is not None:
+        with contextlib.suppress(NotImplementedError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_BLOB_CONN_STRING"):
         if not os.environ.get(name, "").strip():
             sys.exit(f"error: {name} is not set: run the export lines of the quickstart in this shell")
@@ -298,9 +301,9 @@ async def main() -> None:
             await rq.delete(if_unused=False, if_empty=False)
             if rx is not None:
                 await rx.delete()
-    error = reply["payload"].get("error")
-    if isinstance(error, dict) and {"code", "message", "retryable"} <= error.keys():
-        sys.exit(f"error: {printable(error['code'])}: {printable(error['message'])}")
+    failure = reply["payload"].get("error")
+    if isinstance(failure, dict) and {"code", "message", "retryable"} <= failure.keys():
+        sys.exit(f"error: {printable(failure['code'])}: {printable(failure['message'])}")
     print(printable(reply["payload"]))  # {'result_uri': 'azblob://results/result-...json'}
 
 

@@ -16,6 +16,16 @@ the result:
   parent's requirement on the child holds without an extra (its marker
   evaluated for this interpreter, extra ``""``), from the pip report's
   ``requires_dist``;
+- who supplies what (the NTIA minimum elements): the SDK's publisher, read
+  from the wheel's ``Author`` / ``Author-email`` metadata, as the SBOM's
+  author, supplier and manufacturer and as the supplier of
+  ``metadata.component``; for every dependency, its supplier and authors from
+  its own ``Author`` / ``Author-email`` (else ``Maintainer`` /
+  ``Maintainer-email``) metadata, names only (never an e-mail address); a
+  dependency whose metadata names nobody is reported and left without;
+- the platform the closure was resolved for (``metadata.properties``): the
+  component hashes are those of the files pip installed for that Python
+  version and platform;
 - no ``file://`` URL (a path on the build machine) anywhere in the document;
 - valid CycloneDX 1.6.
 
@@ -24,15 +34,95 @@ usage: python finish_sbom.py <raw sbom> <pip report> <wheel> <version> <output>
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
 import re
 import sys
+import zipfile
+from email.parser import HeaderParser
 from pathlib import Path
+
+PROPERTY_PREFIX = "kbm-ledsas-sdk:resolution:"
+RESOLUTION_NOTE = (
+    "The component hashes are those of the files pip installed for this Python version and "
+    "platform: on another platform or Python version a package with compiled code installs "
+    "another file, with another hash."
+)
 
 
 def _norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def names_of(*fields: str | None) -> list[str]:
+    """The person or organisation names of the first core-metadata field that names any
+    (``Author``, then ``Author-email``, ...): display names only, never an address."""
+    for value in fields:
+        if not value or not value.strip():
+            continue
+        if "@" not in value:
+            return [" ".join(value.split())]
+        found = []
+        for name, _addr in email.utils.getaddresses([value]):
+            name = " ".join(name.strip().strip('"').split())
+            if name and "@" not in name:
+                found.append(name)
+        if found:
+            return found
+    return []
+
+
+def wheel_publisher(wheel: Path) -> list[str]:
+    """The publisher of the wheel: the names of its METADATA ``Author`` / ``Author-email``."""
+    with zipfile.ZipFile(wheel) as zf:
+        meta = next(n for n in zf.namelist() if n.endswith(".dist-info/METADATA"))
+        headers = HeaderParser().parsestr(zf.read(meta).decode("utf-8"))
+    return names_of(headers.get("Author"), headers.get("Author-email"))
+
+
+def add_suppliers(raw: dict, report: dict, publisher: list[str]) -> list[str]:
+    """Add the supplier and author elements; return the components left without a supplier."""
+    people: dict[str, list[str]] = {}
+    for item in report.get("install", []):
+        meta = item.get("metadata", {})
+        if meta.get("name"):
+            people[_norm(meta["name"])] = names_of(
+                meta.get("author"),
+                meta.get("author_email"),
+                meta.get("maintainer"),
+                meta.get("maintainer_email"),
+            )
+    metadata = raw.setdefault("metadata", {})
+    if publisher:
+        entity = {"name": ", ".join(publisher)}
+        metadata["authors"] = [{"name": n} for n in publisher]
+        metadata["supplier"] = dict(entity)
+        metadata["manufacturer"] = dict(entity)
+        root = metadata.setdefault("component", {})
+        root["supplier"] = dict(entity)
+        root["authors"] = [{"name": n} for n in publisher]
+    missing = []
+    for comp in raw.get("components", []):
+        found = people.get(_norm(comp.get("name", "")), [])
+        if found:
+            comp["supplier"] = {"name": ", ".join(found)}
+            comp["authors"] = [{"name": n} for n in found]
+        else:
+            missing.append(f"{comp.get('name')} {comp.get('version')}")
+    return missing
+
+
+def resolution_properties(report: dict) -> list[dict[str, str]]:
+    """The interpreter and platform the install report resolved the closure for."""
+    env = report.get("environment", {})
+    python = f"{env.get('platform_python_implementation', '')} {env.get('python_full_version', '')}"
+    platform = f"{env.get('sys_platform', '')} {env.get('platform_machine', '')}"
+    return [
+        {"name": PROPERTY_PREFIX + "python", "value": " ".join(python.split())},
+        {"name": PROPERTY_PREFIX + "platform", "value": " ".join(platform.split())},
+        {"name": PROPERTY_PREFIX + "note", "value": RESOLUTION_NOTE},
+    ]
 
 
 def needs(requires_dist: list[str], child: str) -> bool:
@@ -108,6 +198,27 @@ def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, li
             problems.append(f"no hash for {comp.get('name')} {comp.get('version')}")
     for edge in prune_edges(raw, report):
         print(f"SBOM: dropped the edge {edge} (no requirement for this environment)")
+    publisher = wheel_publisher(wheel)
+    if not publisher:
+        problems.append(
+            "the wheel's METADATA names no Author / Author-email: no supplier for the SDK"
+        )
+    for comp in add_suppliers(raw, report, publisher):
+        # not derivable: the package's metadata names nobody (reported, not a failure)
+        print(
+            f"::warning::SBOM: no supplier for {comp}: its metadata names no author or maintainer"
+        )
+    properties = resolution_properties(report)
+    if any(not p["value"] for p in properties):
+        problems.append(
+            "the install report does not name the interpreter and platform it resolved for"
+        )
+    metadata = raw.setdefault("metadata", {})
+    metadata["properties"] = [
+        p
+        for p in metadata.get("properties", [])
+        if not p.get("name", "").startswith(PROPERTY_PREFIX)
+    ] + properties
     text = json.dumps(raw)
     if "file://" in text:
         problems.append("a file:// URL is left in the SBOM")

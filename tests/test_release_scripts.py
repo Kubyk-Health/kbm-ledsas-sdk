@@ -3,14 +3,18 @@
 - ``.github/scripts/normalize_sdist.py``: the sdist's archive headers name no
   account and no build time, and two builds give the same bytes;
 - ``.github/scripts/finish_sbom.py``: the SBOM keeps only the dependency edges
-  the packages declare without an extra.
+  the packages declare without an extra; it names who supplies the SDK and each
+  dependency (names only, no e-mail address) and the platform the closure was
+  resolved for (its CycloneDX 1.6 validation runs in the release workflow).
 """
 
 from __future__ import annotations
 
 import importlib.util
 import io
+import json
 import tarfile
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -119,3 +123,118 @@ def test_the_sbom_drops_edges_that_only_an_extra_declares():
         "azure-core==1.0": ["requests==2.0"],
         "root-component": ["aiohttp==3.0", "pamqp==4.0.1"],
     }
+
+
+def _wheel(path: Path, author_email: str) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "kbm_ledsas_sdk-1.0.0.dist-info/METADATA",
+            "Metadata-Version: 2.4\nName: kbm-ledsas-sdk\nVersion: 1.0.0\n"
+            f"Author-email: {author_email}\n\nbody\n",
+        )
+    return path
+
+
+SBOM_REPORT = {
+    "environment": {
+        "platform_python_implementation": "CPython",
+        "python_full_version": "3.11.9",
+        "sys_platform": "linux",
+        "platform_machine": "x86_64",
+    },
+    "install": [
+        {
+            "metadata": {"name": "kbm-ledsas-sdk", "version": "1.0.0"},
+            "download_info": {"archive_info": {"hashes": {"sha256": "0" * 64}}},
+        },
+        {
+            "metadata": {
+                "name": "aio-pika",
+                "version": "9.0",
+                "author": "Ann Author",
+                "author_email": "Ann Author <ann@example.org>",
+            },
+            "download_info": {"archive_info": {"hashes": {"sha256": "1" * 64}}},
+        },
+        {
+            "metadata": {
+                "name": "aiosignal",
+                "version": "1.0",
+                "maintainer_email": "a team <team@example.org>",
+            },
+            "download_info": {"archive_info": {"hashes": {"sha256": "2" * 64}}},
+        },
+        {
+            "metadata": {
+                "name": "pydantic",
+                "version": "2.0",
+                "author_email": "Bo One <bo@example.org>, Cy Two <cy@example.org>",
+            },
+            "download_info": {"archive_info": {"hashes": {"sha256": "3" * 64}}},
+        },
+        {
+            "metadata": {"name": "nobody", "version": "0.1", "author_email": "x@example.org"},
+            "download_info": {"archive_info": {"hashes": {"sha256": "4" * 64}}},
+        },
+    ],
+}
+
+
+def _raw_sbom() -> dict:
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "component": {
+                "bom-ref": "root-component",
+                "type": "library",
+                "name": "kbm-ledsas-sdk",
+                "version": "1.0.0",
+            },
+        },
+        "components": [
+            {"bom-ref": f"{n}=={v}", "type": "library", "name": n, "version": v}
+            for n, v in (
+                ("aio-pika", "9.0"),
+                ("aiosignal", "1.0"),
+                ("pydantic", "2.0"),
+                ("nobody", "0.1"),
+            )
+        ],
+    }
+
+
+def test_the_sbom_names_the_suppliers_and_the_resolution_platform(tmp_path, capsys):
+    finish = load("finish_sbom")
+    wheel = _wheel(
+        tmp_path / "kbm_ledsas_sdk-1.0.0-py3-none-any.whl", "Pub Lisher <help@example.org>"
+    )
+    doc, problems = finish.finish(_raw_sbom(), SBOM_REPORT, wheel, "1.0.0")
+    assert problems == []
+    meta = doc["metadata"]
+    assert meta["authors"] == [{"name": "Pub Lisher"}]
+    assert meta["supplier"] == {"name": "Pub Lisher"} == meta["manufacturer"]
+    assert meta["component"]["supplier"] == {"name": "Pub Lisher"}
+    assert meta["component"]["authors"] == [{"name": "Pub Lisher"}]
+    comps = {c["name"]: c for c in doc["components"]}
+    assert comps["aio-pika"]["supplier"] == {"name": "Ann Author"}
+    assert comps["aiosignal"]["supplier"] == {"name": "a team"}
+    assert comps["pydantic"]["supplier"] == {"name": "Bo One, Cy Two"}
+    assert comps["pydantic"]["authors"] == [{"name": "Bo One"}, {"name": "Cy Two"}]
+    # a package whose metadata names nobody (an address only): reported, left without
+    assert "supplier" not in comps["nobody"]
+    assert "no supplier for nobody 0.1" in capsys.readouterr().out
+    assert "@" not in json.dumps([meta["authors"], meta["supplier"], doc["components"]])
+    props = {p["name"]: p["value"] for p in meta["properties"]}
+    assert props["kbm-ledsas-sdk:resolution:python"] == "CPython 3.11.9"
+    assert props["kbm-ledsas-sdk:resolution:platform"] == "linux x86_64"
+    assert "another platform or Python version" in props["kbm-ledsas-sdk:resolution:note"]
+
+
+def test_a_wheel_without_a_publisher_fails_the_sbom(tmp_path):
+    finish = load("finish_sbom")
+    wheel = _wheel(tmp_path / "kbm_ledsas_sdk-1.0.0-py3-none-any.whl", "help@example.org")
+    _doc, problems = finish.finish(_raw_sbom(), SBOM_REPORT, wheel, "1.0.0")
+    assert any("names no Author" in p for p in problems), problems

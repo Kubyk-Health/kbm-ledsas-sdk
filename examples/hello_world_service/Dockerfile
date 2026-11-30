@@ -27,6 +27,14 @@ LABEL org.opencontainers.image.title="" \
       org.opencontainers.image.source="" \
       org.opencontainers.image.vendor=""
 
+# Largest command body accepted (and largest reply sent), in bytes. Up to
+# KBM_LEDSAS_PREFETCH (10) bodies are held at once, each taking about 25 times
+# its size when parsed: the SDK default (16 MiB) allows about 4 GiB, more than a
+# small container has. 1 MiB (the value of .env.example) keeps it near 250 MiB.
+# `docker run -e` or `--env-file` overrides it: raise it only with the memory
+# you give the container, and send large data as a blob reference.
+ENV KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576
+
 WORKDIR /app
 
 # The base image runs as the non-root user kbmuser (uid 1000, gid 1000). Switch

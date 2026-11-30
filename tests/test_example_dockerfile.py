@@ -197,3 +197,33 @@ def test_requirements_never_name_the_sdk():
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
     assert not [ln for ln in lines if SDK_NAME.search(ln)]
+
+
+# The image's own inbound cap: a service started from the image without the example's .env
+# (an orchestrator's environment, a plain ``docker run``) keeps a cap that fits a small
+# container. Up to KBM_LEDSAS_PREFETCH (10) bodies are held at once, each about 25 times its
+# size when parsed: 10 * 1 MiB * 25 = 250 MiB, where the SDK default (16 MiB) allows ~4 GiB.
+PREFETCH = 10
+PARSE_FACTOR = 25
+SMALL_CONTAINER = 256 * 1024 * 1024
+
+
+def test_the_image_sets_a_payload_cap_that_fits_a_small_container(instructions):
+    envs = [line for _, line in instructions if _word(line) == "ENV"]
+    caps = [
+        int(m.group(1))
+        for line in envs
+        for m in [re.search(r"\bKBM_LEDSAS_MAX_PAYLOAD_BYTES=([0-9]+)\b", line)]
+        if m
+    ]
+    assert len(caps) == 1, envs
+    assert 0 < caps[0] and PREFETCH * caps[0] * PARSE_FACTOR <= SMALL_CONTAINER, caps
+    env = (EXAMPLE / ".env.example").read_text(encoding="utf-8")
+    assert re.search(
+        rf"^KBM_LEDSAS_MAX_PAYLOAD_BYTES={caps[0]}$", env, re.M
+    ), "differs from .env.example"
+    readme = " ".join((EXAMPLE / "README.md").read_text(encoding="utf-8").split())
+    assert (
+        f"the `Dockerfile` and `.env.example` set `KBM_LEDSAS_MAX_PAYLOAD_BYTES={caps[0]}`"
+        in readme
+    )

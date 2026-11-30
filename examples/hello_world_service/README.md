@@ -94,9 +94,11 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
   and is not retried. `--rm` above suits a local try; elsewhere run the service under a restart
   policy (`docker run --restart on-failure` instead of `--rm`, Compose `restart: on-failure`,
   Kubernetes `restartPolicy`).
-- **Memory:** `.env.example` sets `KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576` (1 MiB); with the SDK
-  default (16 MiB) up to `KBM_LEDSAS_PREFETCH` bodies take about 4 GiB once parsed, and a start
-  under a smaller memory limit logs a WARNING. Size both to the memory you give the container.
+- **Memory:** the `Dockerfile` and `.env.example` set `KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576`
+  (1 MiB), so the image keeps it without `--env-file` too: up to `KBM_LEDSAS_PREFETCH` (10) bodies
+  take about 250 MiB once parsed. With the SDK default (16 MiB) they take about 4 GiB, and a start
+  under a smaller memory limit logs a WARNING. Size both to the memory you give the container
+  (`-e` overrides the image's value).
 - **Health check.** The `Dockerfile` declares no `HEALTHCHECK`, so that your orchestrator's own
   probes decide. For plain Docker or Compose, add one that asks `/ready` and writes one line
   into the health log when the answer is not `200`:

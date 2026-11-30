@@ -159,10 +159,10 @@ def test_readme_send_command_reports_failures_in_one_line():
         "except ChannelNotFoundEntity:",
         "except TimeoutError:",
         "except (KeyboardInterrupt, asyncio.CancelledError):",
-        "add_signal_handler(signal.SIGTERM, asyncio.current_task().cancel)",
+        "add_signal_handler(signal.SIGTERM, task.cancel)",
         "expiration=WAIT",
         "aio_pika.connect(",
-        '{"code", "message", "retryable"} <= error.keys()',  # an error reply: one line, exit 1
+        '{"code", "message", "retryable"} <= failure.keys()',  # an error reply: one line, exit 1
         '"x-expires": (WAIT + 60) * 1000',  # a killed run: the broker removes the queue
         "auto_delete=True",
     ):
@@ -1710,10 +1710,15 @@ def test_a_backslash_in_the_broker_url_is_not_said_to_be_refused_only_later():
 def test_readme_send_command_prints_reply_texts_escaped():
     send = section(section(README, "Quickstart"), "Send it a command", level=3)
     code = re.search(r"^```python\n(.*?)^```", send, re.M | re.S).group(1)
-    assert "sys.exit(f\"error: {printable(error['code'])}: {printable(error['message'])}\")" in code
+    assert (
+        "sys.exit(f\"error: {printable(failure['code'])}: {printable(failure['message'])}\")"
+        in code
+    )
     assert 'print(printable(reply["payload"]))' in code
     # no reply field reaches the terminal unescaped
-    for m in re.finditer(r"\{([^{}]*\b(?:error|reply|payload)(?:\.get\(|\[)[^{}]*)\}", code):
+    for m in re.finditer(
+        r"\{([^{}]*\b(?:error|failure|reply|payload)(?:\.get\(|\[)[^{}]*)\}", code
+    ):
         assert m.group(1).startswith("printable("), m.group(0)
     start = code.index("def printable(")
     scope: dict = {}
