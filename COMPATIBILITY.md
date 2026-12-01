@@ -12,7 +12,10 @@ upgrade: [UPGRADING.md](UPGRADING.md). What changed: [CHANGELOG.md](CHANGELOG.md
 | 3.13   | ✅ |
 | 3.14 and newer | Installs, not yet tested |
 
-The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.13.
+The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.13. On 3.14
+and newer, `pydantic` must be a release with wheels for that Python: the floor, 2.8.2, does not
+install there (its pydantic-core has no such wheel and does not build), so a pin at the floor
+fails; an unpinned install resolves a newer `pydantic`.
 
 ## Runtime dependencies
 
@@ -43,7 +46,7 @@ those resolved on the release day within the ranges above; the closure you insta
 
 | kbm-ledsas-sdk | Python | AMQP envelope schema | Upgrade from the previous release |
 |----------------|--------|----------------------|-----------------------------------|
-| **0.3.7**      | 3.11–3.13 | `1.0` | Drop-in from 0.3.6 for the public API and the wire, except the `pydantic` minimum (2.8.2): no public method removed; some log records change level or text, and new WARNINGs name values a future release refuses; see [UPGRADING.md](UPGRADING.md#upgrading-to-037-from-036) |
+| **0.3.7**      | 3.11–3.13 | `1.0` | Drop-in from 0.3.6 for the public API and the wire, except the `pydantic` minimum (2.8.2) and the `[dev]` extra's floors (`pytest` 9.0.3, `pytest-asyncio` 1.3, `black` 26.10.1): no public method removed; some log records change level or text, and new WARNINGs name values a future release refuses; see [UPGRADING.md](UPGRADING.md#upgrading-to-037-from-036) |
 | 0.3.6          | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
 | 0.3.5          | — | — | Not released; number skipped. Its changes are part of 0.3.6 |
 | 0.3.4          | — | — | Not released; number skipped, no changes |

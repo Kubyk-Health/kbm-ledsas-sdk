@@ -194,7 +194,10 @@ def printable(value: object) -> str:
 
 def broker_of(url: str) -> str:
     """The broker as host:port, for messages: never a piece of the user name or password."""
-    credentials, _, host_port = url.partition("://")[2].rpartition("@")
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("amqp", "amqps"):
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+    credentials, _, host_port = rest.rpartition("@")
     if any(c in credentials for c in "@/#?\\"):  # written as is, part of it would be read as the host
         sys.exit(
             "error: percent-encode the user name and password in KBM_LEDSAS_RABBITMQ_URL ('@' -> %40,"
@@ -375,8 +378,9 @@ image and its SDK stay). The minimal shape of an image for the quickstart's `my_
 to a `requirements.txt` with your service's own dependencies (empty for the quickstart). It is
 the shape of the example's
 [`Dockerfile`](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/examples/hello_world_service/Dockerfile),
-which explains each step. The `LABEL` step clears the labels the image would inherit from the
-base image (they describe the base image): add your service's own there.
+which explains each step. The `LABEL` step sets the labels the image would inherit from the base
+image (they describe the base image) to empty values (the keys stay, with `""`): add your
+service's own there.
 
 ```dockerfile
 FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current
@@ -483,7 +487,7 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 | `KBM_LEDSAS_HEALTH_VERBOSE` | `true`: health bodies name the service, version and each check (for development) | `false` |
 | `KBM_LEDSAS_MAX_PAYLOAD_BYTES` | Largest command body accepted and reply sent, in bytes (`0` off) | `16777216` |
 | `KBM_LEDSAS_ALLOW_INSECURE_AMQP` | `1`: cleartext `amqp://` to a host other than `localhost`, `127.0.0.1` or `::1`, and `no_verify_ssl`, give a WARNING instead of stopping the start | `0` |
-| `KBM_LEDSAS_DEPLOYMENT_ID` | `deployment_id` in `/health` and `/ready` and on the start log record (`Starting <service> service`; other records do not carry it); wins over its older alias `KBM_LASTCOMMITID`. The SDK sets neither | *(optional)* |
+| `KBM_LEDSAS_DEPLOYMENT_ID` | `deployment_id` in `/health` and `/ready` and on the start log record (`Starting <service> service`; other records do not carry it; it is an INFO record, so with `KBM_LEDSAS_LOG_LEVEL=WARNING` the log carries none: read it from `/health`); wins over its older alias `KBM_LASTCOMMITID`. The SDK sets neither | *(optional)* |
 | `KBM_LASTCOMMITID` | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank | *(optional)* |
 
 ## Documentation

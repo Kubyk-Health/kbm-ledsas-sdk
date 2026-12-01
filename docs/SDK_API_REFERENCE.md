@@ -102,9 +102,9 @@ How every value is read:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
+| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
 | `KBM_LEDSAS_RABBITMQ_URL` | Required | RabbitMQ connection URL (see "Transport security") |
-| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair is read in one of two ways. Where the storage client reads the quote into the first or the last setting (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), it gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. Where the storage client cannot read it (a quote after the last `;`, as in `DefaultEndpointsProtocol=...;"`, or one in front of a first setting the string needs, as in `"BlobEndpoint=...`), the start stops with the `Configuration error` above, which then adds `It starts or ends with a quote character: quote the whole value with one matching pair of quotes, or not at all.`; a quote after the `AccountKey` stops it as an `AccountKey` that is not valid base64. The previous release stopped the start in these cases too, without the quote hint. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
+| `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair is read in one of two ways. Where the storage client reads the quote into the first or the last setting (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), it gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. Where the storage client cannot read it (a quote after the last `;`, as in `DefaultEndpointsProtocol=...;"`, or one in front of a first setting the string needs, as in `"BlobEndpoint=...`), the start stops with the `Configuration error` above, which then adds `It starts or ends with a quote character: quote the whole value with one matching pair of quotes, or not at all.`; a quote after the `AccountKey` stops it with `its AccountKey contains a quote character, so it is not valid base64; quote the whole value with one matching pair of quotes, or not at all` (the value is not repeated). The previous release stopped the start in these cases too, without the quote hint. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
 | `KBM_LEDSAS_ALLOWED_CONTAINERS` | _(unset)_ | Comma-separated containers `ctx.blob` may use (`input,results`); see "Container allowlist". Unset, empty or blank: no restriction. |
 | `KBM_LEDSAS_CONTAINER` | `dev` | Informational: logged at startup as `default_container`. The `ctx.blob.upload_*` methods always take an explicit `container` and never read it. To use it as your output container, read it yourself: `os.getenv` returns the raw value: under `docker run --env-file` a quoted value keeps its quotes, so remove surrounding whitespace and one matched pair of quotes as the SDK does: `v = os.getenv("KBM_LEDSAS_CONTAINER", "").strip(); v = v[1:-1].strip() if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'" else v; container = v or "dev"`. |
 | `KBM_LEDSAS_PREFETCH` | `10` | AMQP prefetch count (`1` to `1000`): commands received and held at once (see "Memory"). Handlers running at once are at most `min(KBM_LEDSAS_PREFETCH, KBM_LEDSAS_CONCURRENCY)`; below `KBM_LEDSAS_CONCURRENCY` the SDK logs one WARNING at start (`KBM_LEDSAS_PREFETCH=1 is below KBM_LEDSAS_CONCURRENCY=4: ... at most 1 handler(s) run at once ...`). |
@@ -676,7 +676,7 @@ The `payload` is passed to your handler as `req`:
 
 ```python
 @app.handler("ProcessData")  # Must match envelope.name in message
-async def handle(ctx, req: dict):
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> None:
     # req == the "payload" from the message
     your_field = req.get("your_field")  # "your_data"
     another_field = req.get("another_field")  # 123
@@ -689,14 +689,13 @@ leave `version` at the default unless you run side-by-side versions.
 characters) and `version` the `message_version` rule (such as `1.0`);
 anything else raises `ValueError` at registration. The handler must be an
 `async def` function accepting two positional arguments (`ctx`, `req`): a
-plain `def`, a lambda, an async generator, something that is not
-callable, or a function that cannot be called with two arguments raises
-`TypeError` at registration (`...
-two positional arguments: the SDK calls it with (ctx, payload), but it
-takes 1 positional argument.`). A name or version that is not a string
-raises `errors.ArgumentTypeError` (a `TypeError` that is also a
-`ValueError`). Run blocking work with
-`await asyncio.to_thread(...)`.
+plain `def`, a lambda, an async generator, or a function that cannot be
+called with two arguments raises `TypeError` at registration (`... two
+positional arguments: the SDK calls it with (ctx, payload), but it takes 1
+positional argument.`). Something that is not callable
+(`app.handler("X")(5)`), or a name or version that is not a string, raises
+`errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`).
+Run blocking work with `await asyncio.to_thread(...)`.
 
 **Return value:** a JSON-serializable `dict`, which becomes the reply
 payload; `None` is treated as `{}`. A result may hold any keys, `error`
@@ -852,14 +851,15 @@ and let the service create it again.
 The dead-letter queue has two fixed limits: a message expires after **7
 days** (`x-message-ttl` 604800000 ms), and it holds at most **100,000**
 messages (`x-max-length`; at the limit RabbitMQ silently drops the
-**oldest** message). Monitor its depth and handle dead letters within 7
-days. These two arguments are fixed (there is no setting); to cap the size in bytes, or to
+**oldest** message: no log record or error says so). Monitor its depth,
+alert well below 100,000, and handle dead letters within 7 days. These two
+arguments are fixed (there is no setting); to cap the size in bytes, or to
 lower a limit, apply a broker **policy** (the lower of policy and argument
-applies), for example
-`rabbitmqctl set_policy dlq-bytes '^dlq\.queue\.' '{"max-length-bytes": 1073741824}' --apply-to queues`.
-An existing dead-letter queue with other arguments is not changed: the
-start fails with `PRECONDITION_FAILED` (see "A queue that already exists
-with other settings" under "Logging").
+applies), for example `rabbitmqctl set_policy dlq-bytes '^dlq\.queue\.'
+'{"max-length-bytes": 1073741824}' --apply-to queues`. An existing
+dead-letter queue with other arguments is not changed: the start fails
+with `PRECONDITION_FAILED` (see "A queue that already exists with other
+settings" under "Logging").
 
 **Finding the reason.** A dead-lettered message carries the broker's
 `x-death` header (reason `rejected`, queue, time), not the SDK's reason,
@@ -1492,7 +1492,7 @@ Optional; handlers that ignore it keep working.
 
 ```python
 @app.handler("ProcessBatch")
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     if ctx.job_id:
         ctx.logger.info("Processing job", extra={"job_id": ctx.job_id})
     return {"status": "success", "job_id": ctx.job_id}
@@ -1523,17 +1523,19 @@ characters included (the SDK's own log records escape them, the message
 to the caller does not): a caller that displays `stage` or `note` must
 escape them itself.
 
-An `Enum` member whose value is a `str` (`class Stage(Enum): DOWNLOADING
-= "downloading"`) is accepted for `stage` and `note` and sent as that
-value. Its type in the signature, `TextValuedEnum`, is importable for your
-own annotations: `from kbm_ledsas_sdk import TextValuedEnum` (the path of
-earlier releases, `kbm_ledsas_sdk.runtime.context`, still works). A type checker reports an `IntEnum` member (or any `Enum` with
-values that are not text) as an error, as the call refuses it.
+An `Enum` member whose value is a `str` (`class Stage(Enum): DOWNLOADING =
+"downloading"`) is accepted for `stage` and `note` and sent as that value.
+Its type in the signature, `TextValuedEnum`, is importable for your own
+annotations: `from kbm_ledsas_sdk import TextValuedEnum` (new in 0.3.7). A
+type checker reports an `IntEnum` member (or any `Enum` with values that
+are not text) as an error, as the call refuses it.
 
 **Raises** (before anything is published; uncaught, replied as
 `Permanent`, not retried):
-- `errors.ArgumentTypeError` (a `TypeError`) if `stage` is not a `str`, or `note` is neither `None` nor a `str`
-  (`emit_status() takes stage as a str, got int`; pass `str(n)` for a number).
+- `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`)
+  if `stage` is not a `str`, or `note` is neither `None` nor a `str`
+  (`emit_status() takes stage as a str, got int`; pass `str(n)` for a
+  number).
 - `ValueError` if `progress` is outside `[0.0, 1.0]`; `errors.ArgumentTypeError` if it
   is not a number (`True` and `False` too).
 - `ValueError` if `stage` or `note` holds a lone surrogate (see
@@ -1603,9 +1605,9 @@ container before anything is sent (see "Container allowlist").
   for the idempotency-key replay pattern (see "Examples — `message_id` vs
   `idempotency_key` for output paths" above). Any value
   but `True` or `False` (`"false"`, `"no"`, `0`, `None`) raises
-  `errors.ArgumentTypeError`, a `TypeError` (`overwrite must be
-  True or False, got str`). Nothing is written (convert text first, e.g.
-  `overwrite=value.lower() == "true"`).
+  `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError`
+  (`overwrite must be True or False, got str`). Nothing is written
+  (convert text first, e.g. `overwrite=value.lower() == "true"`).
 
 Uncaught, every `TypeError` / `ValueError` above is replied as
 `Permanent` (not retried). Each upload returns a `BlobRef` (its `uri`;
@@ -1766,10 +1768,10 @@ large files.
 **Raises:**
 - `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`):
   a `path` that is not a string, before anything is sent to storage.
-- `errors.ArgumentTypeError` (a `TypeError`): a chunk of another type
-  (`upload_stream() got a chunk of type str; the stream must yield bytes`).
-  A `str` chunk is refused too. The upload stops and the blob is not
-  written; `Permanent` when uncaught.
+- `errors.ArgumentTypeError` (a `TypeError` that is also a `ValueError`):
+  a chunk of another type (`upload_stream() got a chunk of type str; the
+  stream must yield bytes`). A `str` chunk is refused too. The upload
+  stops and the blob is not written; `Permanent` when uncaught.
 - An exception the `stream` itself raises (your generator failed while
   reading its source) is passed on unchanged and the blob is not written:
   it is reported only as your handler's own exception, with no
@@ -1777,7 +1779,7 @@ large files.
 
 **Example:**
 ```python
-async def file_chunks():
+async def file_chunks() -> AsyncIterator[bytes]:
     with open("large_file.bin", "rb") as f:
         while chunk := f.read(8192):
             yield chunk
@@ -1861,7 +1863,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from kbm_ledsas_sdk import errors
 
 @app.handler("ProcessData")
-async def handle(ctx, req: dict):
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     try:
         data = await ctx.blob.download_json(req["input_uri"])
     except ResourceNotFoundError:
@@ -2007,7 +2009,7 @@ traceback and in its stack.
 | `AccountKey=` / `account_key=`, `SharedAccessSignature=`, `SharedAccessKey=`, `Password=` / `Pwd=` values, quoted or not | `AccountKey="***"`, `'account_key': '***'` |
 | a `Bearer` token | `Authorization: Bearer ***` |
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
-| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`, also percent-encoded; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in any form, in every record, error reply, `user_message` and status text | `***` |
+| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-encoded or percent-decoded, also where the text splits it with whitespace or a line break, a control or invisible formatting character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded, reversed, split by other characters) is not recognised: keep secrets out of error texts | `***` |
 
 A dict, list, tuple or set field is masked in a copy, item by item (a
 part nested too deeply becomes `<withheld: too deeply nested or too large
@@ -2229,14 +2231,14 @@ stoppable:
   import asyncio, threading
 
   @app.handler("Analyze")
-  async def analyze(ctx, req: dict) -> dict:
+  async def analyze(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
       cancel = threading.Event()
       try:
           return await asyncio.to_thread(run_analysis, req, cancel)
       finally:
           cancel.set()  # the timeout (or a forced stop) cancelled us: the worker gives up
 
-  def run_analysis(req: dict, cancel: threading.Event) -> dict:
+  def run_analysis(req: dict[str, Any], cancel: threading.Event) -> dict[str, Any]:
       for step in steps(req):
           if cancel.is_set():
               raise RuntimeError("analysis cancelled")
@@ -2262,7 +2264,7 @@ Make handlers cancellation-safe with `try/finally`:
 
 ```python
 @app.handler("ProcessData")
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     resource = None
     try:
         resource = await acquire_resource()
@@ -2284,7 +2286,7 @@ from kbm_ledsas_sdk import errors
 
 
 @app.handler("ProcessData")
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     if ctx.deadline:
         remaining = (ctx.deadline - datetime.now(timezone.utc)).total_seconds()
         if remaining < 30:
@@ -2326,7 +2328,9 @@ Handling"):
 
 **Shutdown during a backoff.** After SIGTERM or SIGINT a command waiting
 out its backoff is requeued at once (another consumer, or this service
-after its restart, retries it).
+after its restart, retries it), and named on the INFO line `Gave back N
+command(s) waiting to be retried, without running them again ...` (see
+"Shutdown").
 
 **The backoff wait holds a worker slot.** Until it is requeued, a command
 in backoff keeps its `KBM_LEDSAS_CONCURRENCY` slot: with the default 4,
@@ -2398,7 +2402,7 @@ With the default `KBM_LEDSAS_MAX_RETRIES=3` only retry_counts 0–2 fire.
 
 ```python
 @app.handler("ProcessData")
-async def handle(ctx, req: dict) -> dict:
+async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     try:
         result = await call_external_service(req["url"])
         return {"status": "success", "data": result}
@@ -2689,7 +2693,10 @@ dead-letter the command or log a traceback:
 
 A redelivery after a lost connection counts as one more attempt toward
 `KBM_LEDSAS_MAX_RETRIES`. When the attempts are spent (with the default
-`3`, the fourth redelivery), that delivery is not run: one reply
+`3`, the fourth redelivery), that delivery is not run (one INFO `Not
+running command <name> again: every attempt ended with the connection to
+the AMQP broker lost, and its attempts are spent`, and no `Handling
+command` record): one reply
 `{"code": "UnexpectedError", "message": "An unexpected error occurred", "retryable": true}`,
 the command is dead-lettered, and one ERROR `Max retries (N) exceeded,
 sending to DLQ: command <name> was delivered again after <n> attempt(s)
@@ -2725,17 +2732,27 @@ two replies; keep handlers idempotent (key writes on
 
 **Shutdown.** On SIGTERM or SIGINT the service stops taking new commands
 at once: `/ready` answers `503` from that moment (`/health` stays `200`
-while the running handlers finish), it stops receiving from the broker
-(one INFO line, `AMQP consumer no longer receives new commands`), and it
-gives back at once every command it has taken but not started, without a
-reply or a counted retry (one INFO at the end of the drain, `Gave back N
-command(s) without running them (shutdown requested); the broker delivers
-them again: ...`). The service then waits only for the handlers already
-running (shutdown does not cap them; `KBM_LEDSAS_HANDLER_TIMEOUT` does),
-so each can reply and acknowledge.
+while the running handlers finish). With handlers running, its first line
+is `Waiting for N running command(s) to complete...`. It then stops
+receiving from the broker (one INFO line, `AMQP consumer no longer
+receives new commands`; when the broker does not answer within 5 s, one
+INFO `AMQP consumer cancel not confirmed (the broker did not answer within
+5 s); the broker stops delivering to this service when the connection
+closes`, or `(the broker could not be reached)` for a lost connection),
+and it gives back at once every command it has taken but not started,
+without a reply or a counted retry (one INFO at the end of the drain,
+`Gave back N command(s) without running them (shutdown requested); the
+broker delivers them again: ...`). That line counts only commands this
+service never ran: a command that already ran and was waiting to be
+retried is given back on its own INFO line (`Gave back N command(s)
+waiting to be retried, without running them again (shutdown requested);
+each already ran at least once, and the broker delivers them again: ...`,
+field `released_retrying_commands`). The service then waits only for the
+handlers already running (shutdown does not cap them;
+`KBM_LEDSAS_HANDLER_TIMEOUT` does), so each can reply and acknowledge.
 From then on every broker operation (publishes, ACK / requeue /
-dead-letter, consumer cancel, connection close) gets at most 5 s; once
-the broker is found unreachable, the rest are skipped, the connection is
+dead-letter, consumer cancel, connection close) gets at most 5 s; once the
+broker is found unreachable, the rest are skipped, the connection is
 closed locally, and one WARNING says so (`AMQP broker not reachable during
 shutdown ...`, naming the cause). A command whose reply was not confirmed,
 or that could not be settled, is left unacknowledged: the broker delivers
@@ -2744,16 +2761,16 @@ unconfirmed reply, so the caller can get it twice). An acknowledgement,
 requeue or dead-letter gets no answer from the broker, so one sent after
 the stop signal is written at once and logged (`ACKed command ...`), but a
 broker that had stopped answering (frozen rather than disconnected) may
-never read it; the WARNING counts them (`N
-acknowledgement(s), requeue(s) or dead-letter(s) were sent after the stop
-signal; the broker does not answer them, so they may not have reached
-it, ...`). Once the broker is found unreachable, the handlers still
-running are cancelled, as by a second stop signal (below) (INFO `Replies and acknowledgements can no
+never read it; the WARNING counts them (`N acknowledgement(s), requeue(s)
+or dead-letter(s) were sent after the stop signal; the broker does not
+answer them, so they may not have reached it, ...`). Once the broker is
+found unreachable, the handlers still running are cancelled, as by a
+second stop signal (below) (INFO `Replies and acknowledgements can no
 longer be sent while stopping (the connection was lost or does not
 answer): N running command(s) cancelled; the broker delivers them again:
 <name> <message_id>, ...`). A connection already lost at the stop signal
-counts as unreachable from the start: the running handlers are cancelled at
-once.
+counts as unreachable from the start: the running handlers are cancelled
+at once.
 
 A **second** SIGTERM or SIGINT (Ctrl+C pressed again) stops at once:
 running handlers are cancelled (one WARNING, `Received signal 2 again: stopping now. N running
@@ -2843,7 +2860,8 @@ v<version>`, `Permanent error in handler`, `Retryable error in handler`,
 `Handler raised TimeoutError`, `Deadline already exceeded ...`, `Deadline
 exceeded in handler ...`, `Handler returned an invalid result ...`) and
 the SDK's per-command records (`Received command`, `Handling command
-<name>`, `Sent response for <name>`, `ACKed command <name>`, `Max retries
+<name>` (once per run of the handler), `Not running command <name> again:
+...`, `Sent response for <name>`, `ACKed command <name>`, `Max retries
 (N) exceeded`, `Command failed with a non-retryable error, sending to
 DLQ`, `Retry k/N ...`, `Reply publish failed for <name> ...`, `Failed to
 send response to reply_to exchange ...`, `Failed to send status to
@@ -3318,7 +3336,10 @@ In the log, only the start record (INFO `Starting <service> service`)
 carries it, as the field `deployment_id` next to `sdk_version`; the
 records about each command and the WARNINGs and ERRORs do not. To tell
 builds apart in a log search, find the start record of the run, or add the
-id to your own records with `extra=`.
+id to your own records with `extra=`. The start record is an INFO record:
+with `KBM_LEDSAS_LOG_LEVEL=WARNING` (or `ERROR`) it is not written, so the
+log of such a run carries no deployment id at all; read it from `/health`
+then.
 
 ### Default checks
 

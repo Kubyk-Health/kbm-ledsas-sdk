@@ -56,7 +56,7 @@ pytest -m integration -rs
 The example service has its own tests, run from its directory:
 
 ```bash
-cd examples/hello_world_service && pytest -W error::pytest.PytestConfigWarning tests/
+cd examples/hello_world_service && pytest -W error tests/
 ```
 
 ## Pull request checks

@@ -14,8 +14,9 @@ FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current
 
 # An image inherits the labels of the image it is built from, and the base
 # image's labels describe the base image (its name, version, license and
-# links), not this service. They are cleared here: add your service's own
-# (title, version, licenses, ...) to this instruction.
+# links), not this service. They are set to empty values here (the keys
+# stay, with ""): add your service's own (title, version, licenses, ...) to
+# this instruction.
 LABEL org.opencontainers.image.title="" \
       org.opencontainers.image.description="" \
       org.opencontainers.image.version="" \

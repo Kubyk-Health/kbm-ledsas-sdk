@@ -145,8 +145,8 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
 - **User and paths:** the image runs as `kbmuser` (uid 1000) in `/app`. The `Dockerfile` switches
   to `USER root` only to install and to remove pip, then ends with the numeric `USER 1000:1000`
   (Kubernetes `runAsNonRoot` can only verify a numeric user). `/app` and `main.py` are root-owned,
-  so the service cannot change its code; write scratch files to `/tmp`. Its `LABEL` clears the
-  base image's labels: add your own.
+  so the service cannot change its code; write scratch files to `/tmp`. Its `LABEL` sets the
+  base image's labels to empty values (the keys stay): add your own.
 - **pip is removed at the end of the build:** keep every `pip` command above that step, and
   install into the base image's Python, not a virtual environment; the step fails the build if an
   installed copy of pip is left. The base image keeps `setuptools`, `wheel` and Python's bundled

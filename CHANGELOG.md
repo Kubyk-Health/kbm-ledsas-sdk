@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.7] - 2026-12-15
 
-Hardening release, upgrading from 0.3.6. No public method or parameter was removed or renamed.
-Where a value will be refused later, this release logs one WARNING that says so ("a future release
-will refuse it") and still accepts it. Read the upgrade notes first: some log records change level
-or text. The
+Hardening release, upgrading from 0.3.6. No public method or parameter was removed or renamed. Where
+a value will be refused later, this release logs one WARNING that says so and still accepts it; each
+such WARNING holds the words "future release" (the sentence around them varies), so search the log
+for them. Read the upgrade notes first: some log records change level or text. The
 [API reference](docs/SDK_API_REFERENCE.md) has the full detail.
 
 In short:
@@ -134,17 +134,19 @@ In short:
   frame) keeps its WARNING and traceback. The 0.3.6 entry said one WARNING and one INFO; 0.3.6 also
   wrote those library WARNINGs. An alert rule or log search on those library lines stops matching.
   **Action:** alert on the SDK's `Lost the connection to the AMQP broker` WARNING.
-- **A storage connection string with an unmatched quote that the storage client still reads gets
-  one WARNING; a future release refuses it at start.** `KBM_LEDSAS_BLOB_CONN_STRING` with a quote
-  at its start or end that is not part of a matching pair, read into its first or last setting
+- **A storage connection string with an unmatched quote that the storage client still reads gets one
+  WARNING; a future release refuses it at start.** `KBM_LEDSAS_BLOB_CONN_STRING` with a quote at its
+  start or end that is not part of a matching pair, read into its first or last setting
   (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), gets one
   WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not
-  part of a matching pair: ...`), which names no part of the value. Earlier releases started with
-  it silently, and every storage call then failed. A value the storage client cannot read with the
+  part of a matching pair: ...`), which names no part of the value. Earlier releases started with it
+  silently, and every storage call then failed. A value the storage client cannot read with the
   quote (a quote after the last `;`, as in `...;"`, a quote after the `AccountKey`, or one in front
   of a first setting the string needs, as in `"BlobEndpoint=...`) stops the start, as before; the
-  message now names the quote, except after the `AccountKey`, where it names the key. **Action:**
-  quote the whole value with one matching pair of quotes, or not at all.
+  message now names the quote, also when it follows the `AccountKey` (`its AccountKey contains a
+  quote character, ...`, instead of suggesting that a trailing `=` was cut off); it names the
+  `AccountKey` setting, never its value. **Action:** quote the whole value with one matching pair of
+  quotes, or not at all.
 - **A blob URI or upload path that ends with whitespace gets one WARNING; a future release refuses
   it.** `azblob://data/report.json ` or `path="report "` is accepted as before (the blob name keeps
   it), with one WARNING per process (`A blob URI or upload path ends with whitespace; ...`), which
@@ -298,10 +300,9 @@ In short:
   a message that names the comment (`It looks like it carries an inline '# comment' after the
   closing quote: ...`) instead of the quote hint.
 - Typing: `ExecutionContext.emit_status` names a public type, `stage: str | TextValuedEnum` and
-  `note: str | TextValuedEnum | None`, importable from the package (`from kbm_ledsas_sdk import
-  TextValuedEnum`) and also importable as
-  `kbm_ledsas_sdk.runtime.context.TextValuedEnum`; `pyright --verifytypes kbm_ledsas_sdk
-  --ignoreexternal` reports 100% type completeness (the module loggers and a few attributes are
+  `note: str | TextValuedEnum | None`, new in this release and importable from the package (`from
+  kbm_ledsas_sdk import TextValuedEnum`); `pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`
+  (pyright 1.1.414) reports 100% type completeness (the module loggers and a few attributes are
   annotated).
 - The in-memory test double `MockBlobOperations` is in an internal module
   (`kbm_ledsas_sdk.transport.mock`, which may change in any release; see "Public vs Internal
@@ -327,6 +328,20 @@ In short:
 
 ### Fixed
 
+- `@app.handler` given something that is not callable (`app.handler("X")(5)`) raises
+  `errors.ArgumentTypeError`, as the other SDK calls do for an argument of the wrong type. It is a
+  `TypeError`, as before, and also a `ValueError`, so `except TypeError` still catches it.
+- At shutdown, the first line (`Waiting for N running command(s) to complete...`) is logged before
+  the service stops receiving from the broker, so a broker that does not answer no longer delays it,
+  and a consumer cancel the broker does not confirm within 5 s (or cannot receive) is one INFO
+  record: `AMQP consumer cancel not confirmed (...); the broker stops delivering to this service
+  when the connection closes`.
+- At shutdown, a command waiting to be retried (it already ran) is no longer counted in `Gave back N
+  command(s) without running them`: it has its own INFO line, `Gave back N command(s) waiting to be
+  retried, without running them again ...` (field `released_retrying_commands`).
+- `Handling command <name>` is logged once per run of the handler: a delivery whose attempts were
+  all spent with the broker connection lost is not run and logs `Not running command <name> again:
+  ...` instead.
 - `ServiceApp.run()` called while an event loop is running (inside an `async def` function, or in
   a notebook) is refused as before with a `RuntimeError`, but now before anything starts, with a
   message that says to call it from synchronous code; if nothing catches it, it is one ERROR line
@@ -399,7 +414,7 @@ In short:
   README's minimal `Dockerfile` has the example's shape (root-owned `/app`, pip removed); the
   README configuration table lists `KBM_LEDSAS_HEALTH_VERBOSE`, `KBM_LEDSAS_MAX_PAYLOAD_BYTES` and
   `KBM_LEDSAS_ALLOW_INSECURE_AMQP`; the quickstart and example senders wait 60 s; SECURITY.md's
-  table names the supported release.
+  table says that only the latest release gets security fixes.
 - Docs: the quickstart's RabbitMQ and Azurite images and the example's compose file are pinned by
   patch tag and digest; the example's containers and volumes take their names from the Compose
   project (`docker compose -p`) and its network from `HELLO_WORLD_NETWORK`; its README makes the
@@ -491,6 +506,10 @@ In short:
   first upgrade note, and a future release refuses it. If you used such a password, rotate it. On
   any version, write the password percent-encoded (`@` as `%40`, `/` as `%2F`, `#` as `%23`, `?` as
   `%3F`), and do not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
+- A configured secret (the broker password, the storage `AccountKey` or SAS signature) is also
+  masked where an error text, a log record, a `user_message` or a status text splits it across lines
+  or with other whitespace, a control or invisible formatting character, or an escaped `\n`, `\r` or
+  `\t`.
 - The sample callers (the example's `send_hello.py`, the README's `send_command.py`, and the
   sender and `replay_dlq.py` recipes of the API reference) no longer print any part of the broker
   user name or password; before, a password with an unencoded `/` could appear in their output.

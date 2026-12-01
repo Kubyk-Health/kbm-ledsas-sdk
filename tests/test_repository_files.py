@@ -490,7 +490,8 @@ def test_ci_blocks_on_the_typed_consumer_and_runs_the_example_tests():
         and "--config-file tests/typing/mypy.ini" in typed[0]
     )
     example = [s for s in ci_steps if "examples/hello_world_service" in s]
-    assert example and "-W error::pytest.PytestConfigWarning" in example[0]
+    # -W error, as the repository's tests (a warning fails the run)
+    assert example and re.search(r"run: pytest -q -W error tests/$", example[0], re.M)
     assert "pytest -q -m integration" in read(".github/workflows/ci.yml")
     assert (ROOT / "tests" / "typing" / "typed_consumer.py").is_file()
 

@@ -17,9 +17,10 @@ Send a test command with ``scripts/send_hello.py``.
 import logging
 import os
 import time
+from typing import Any
 
 import kbm_ledsas_sdk
-from kbm_ledsas_sdk import ServiceApp
+from kbm_ledsas_sdk import ExecutionContext, ServiceApp
 
 
 # Our own log records (logger __main__) in the format KBM_LEDSAS_LOG_FORMAT
@@ -29,13 +30,12 @@ from kbm_ledsas_sdk import ServiceApp
 # when the record carries one (other extra= fields are written in JSON only).
 # The azure line quiets the Azure SDK's chatty INFO-level HTTP logger.
 class _TextFormatter(logging.Formatter):
-    converter = time.gmtime  # UTC, as the SDK's records
-
     def __init__(self) -> None:
         super().__init__(
             "%(asctime)s.%(msecs)03dZ %(levelname)s %(name)s: %(message)s",
             datefmt="%Y-%m-%dT%H:%M:%S",
         )
+        self.converter = time.gmtime  # UTC, as the SDK's records
 
     def formatMessage(self, record: logging.LogRecord) -> str:
         line = super().formatMessage(record)
@@ -58,7 +58,7 @@ app = ServiceApp(service_name="hello-world")
 
 
 @app.handler("SayHello")  # must match envelope.name in incoming messages
-async def say_hello(ctx, req: dict) -> dict:
+async def say_hello(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     # `name` is caller-controlled: cap its length, and never interpolate it
     # into the log message string (SDK_API_REFERENCE.md "Logging note" —
     # structured fields go in extra={...}).

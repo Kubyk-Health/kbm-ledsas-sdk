@@ -19,6 +19,7 @@ In short:
 | New WARNINGs for values a future release refuses | A service that logs one of them after the upgrade | Fix the value the WARNING names ("WARNINGs for values a future release refuses") |
 | A broker user name or password with unencoded `@`, `/`, `?`, `#`, quotes, brackets or control characters gets a WARNING | `KBM_LEDSAS_RABBITMQ_URL` | Percent-encode them ("Configuration") |
 | The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin (checklist, step 1) |
+| The `[dev]` extra needs `pytest>=9.0.3`, `pytest-asyncio>=1.3` and `black>=26.10.1` | A project that installs `kbm-ledsas-sdk[dev]` with lower pins of them | Raise the pins (checklist, step 1) |
 | `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies ("Error replies") |
 | Every wrong-typed argument raises `errors.ArgumentTypeError` | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` ("Blob calls") |
 | The base image of this release is `0.3.7-current` | Container builds | Build on it; with a digest pin, change the digest too ("Containers") |
@@ -30,7 +31,11 @@ In short:
    2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon). The
    security floors are those of
    0.3.6: raise any pin of `cryptography` below 50.0.0, `aiohttp` below 3.14.4 or
-   `azure-core` below 1.38.0.
+   `azure-core` below 1.38.0. If you install the `[dev]` extra, raise any pin of `pytest` below
+   9.0.3, `pytest-asyncio` below 1.3 or `black` below 26.10.1 (its new floors; pip reports a
+   conflict otherwise). On Python 3.14 or newer, pin `pydantic` (if at all) to a release that has
+   wheels for that Python: the floor, 2.8.2, does not install there (its pydantic-core has no
+   such wheel and does not build).
 2. In a container, build on `ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current`. With a digest
    pin, change the digest as well as the tag: `docker buildx imagetools inspect
    ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format '{{.Manifest.Digest}}'` prints the
@@ -158,16 +163,17 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   a future release refuses it with a `TypeError`. **Action:** pass a callable or `None`.
 - **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
   decoded as before, with one WARNING per process. **Action:** pass a `str`.
-- **A storage connection string with an unmatched quote that the storage client still reads**
-  (the quote is read into the first or the last setting: `"DefaultEndpointsProtocol=https;...` or
+- **A storage connection string with an unmatched quote that the storage client still reads** (the
+  quote is read into the first or the last setting: `"DefaultEndpointsProtocol=https;...` or
   `...;EndpointSuffix=core.windows.net"`) gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING
   starts or ends with a quote character that is not part of a matching pair: ...`), which names no
-  part of the value; earlier releases started silently, and every storage call then failed. One
-  the storage client cannot read with the quote (a quote after the last `;`, as in `...;"`, a
-  quote after the `AccountKey`, or one in front of a first setting the string needs, as in
-  `"BlobEndpoint=...`) stops the start, as in 0.3.6; the message now names the quote, except after
-  the `AccountKey`, where it names the key. **Action:** quote the whole value with one matching
-  pair of quotes, or not at all.
+  part of the value; earlier releases started silently, and every storage call then failed. One the
+  storage client cannot read with the quote (a quote after the last `;`, as in `...;"`, a quote
+  after the `AccountKey`, or one in front of a first setting the string needs, as in
+  `"BlobEndpoint=...`) stops the start, as in 0.3.6; the message now names the quote, also when it
+  follows the `AccountKey` (`its AccountKey contains a quote character, ...`, instead of suggesting
+  that a trailing `=` was cut off); it names the `AccountKey` setting, never its value. **Action:**
+  quote the whole value with one matching pair of quotes, or not at all.
 - **A blob URI or upload path that ends with whitespace** (`azblob://data/report.json `,
   `path="report "`) keeps it in the blob name, as before, with one WARNING per process (`A blob URI
   or upload path ends with whitespace; ...`). A URI that starts with whitespace is already refused;
@@ -275,7 +281,7 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   still catches it), before anything is sent to storage: a blob `path`, `container`, `overwrite`,
   upload `data`, `upload_stream` source and chunks, `upload_json` root, `upload_text` text,
   `download_stream` `chunk_size` (was a plain `ValueError`), `blob_ref`, `ctx.emit_status`'s
-  `stage` / `progress` / `note`, a health check that is not callable, and
+  `stage` / `progress` / `note`, a health check or a handler that is not callable, and
   `ServiceApp(service_name=...)`. A value of the right type that is out of range is still a
   `ValueError`. **Action:** catch `errors.ArgumentTypeError` in new code. An exception inside a valid `progress_callback` is still logged and ignored (a
   `progress_callback` that is not callable: see "WARNINGs for values a future release refuses").
@@ -288,9 +294,10 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   with `model_copy(update={...})`.
 - **`ExecutionContext.emit_status` names a public type:** `stage: str | TextValuedEnum`, `note:
   str | TextValuedEnum | None` (an `Enum` member whose value is a `str`): `from kbm_ledsas_sdk
-  import TextValuedEnum` for your own annotations (`kbm_ledsas_sdk.runtime.context` works too).
+  import TextValuedEnum` for your own annotations (new in 0.3.7).
   `BlobRef.copy()` is marked deprecated for type checkers (see above). The package reports
-  100% type completeness (`pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`).
+  100% type completeness (`pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`, pyright
+  1.1.414).
 
 ### Containers
 

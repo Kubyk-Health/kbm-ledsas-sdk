@@ -76,7 +76,8 @@ jobs:
         run: pytest -q -m "not integration" -W error
       - name: Example service tests
         working-directory: examples/hello_world_service
-        run: pytest -q -W error::pytest.PytestConfigWarning tests/
+        # -W error, as the repository's tests: a new warning fails the run.
+        run: pytest -q -W error tests/
 
   integration:
     name: integration (live RabbitMQ)

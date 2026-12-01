@@ -732,3 +732,151 @@ def test_the_generic_error_table_names_the_user_message_exception():
     row = next(ln for ln in API_REF.splitlines() if ln.startswith("| `UnexpectedError` |"))
     assert "always sees" not in row
     assert "unless the exception is an `errors.SDKError`" in row and "`user_message`" in row
+
+
+# --------------------------------------------------------------------------- #
+# Upgrade facts, handler types and the example's test settings (0.3.7 docs)
+# --------------------------------------------------------------------------- #
+def dev_floor(name: str) -> str:
+    """The ``>=`` floor of a package of the ``[dev]`` extra, from pyproject.toml."""
+    import tomllib
+
+    dev = tomllib.loads(read("pyproject.toml"))["project"]["optional-dependencies"]["dev"]
+    spec = next(d for d in dev if re.match(rf"{re.escape(name)}\s*(?:[<>=!~,]|$)", d))
+    return re.search(r">=\s*([0-9][0-9.]*)", spec).group(1)
+
+
+def test_send_command_refuses_a_url_of_another_scheme_before_connecting(tmp_path):
+    # It used to say "cannot connect to the broker at x:5672", as if the scheme were amqp.
+    proc, _, connected = run_send_command(
+        tmp_path, "consumed", KBM_LEDSAS_RABBITMQ_URL="http://127.0.0.1:1/"
+    )
+    line = one_error_line(proc)
+    assert line == "error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://", line
+    assert not connected
+
+
+def test_the_upgrade_guide_and_compatibility_name_the_dev_extra_floors():
+    floors = {name: dev_floor(name) for name in ("pytest", "pytest-asyncio", "black")}
+    upgrading = flat(section(read("UPGRADING.md"), "Upgrading to 0.3.7"))
+    row = next(ln for ln in read("COMPATIBILITY.md").splitlines() if ln.startswith("| **0.3.7**"))
+    for name, floor in floors.items():
+        assert f"`{name}` below {floor}" in upgrading, (name, floor)
+        assert f"`{name}` {floor}" in row, (name, floor)
+    assert "The `[dev]` extra needs" in upgrading
+
+
+def test_compatibility_says_which_pydantic_installs_on_newer_python():
+    text = flat(read("COMPATIBILITY.md"))
+    assert (
+        "On 3.14 and newer, `pydantic` must be a release with wheels for that Python: the floor, "
+        "2.8.2, does not install there"
+    ) in text
+    assert "On Python 3.14 or newer, pin `pydantic` (if at all) to a release that has wheels" in (
+        flat(read("UPGRADING.md"))
+    )
+    assert re.search(r'"pydantic>=2\.8\.2,', read("pyproject.toml"))
+
+
+def test_text_valued_enum_is_documented_by_its_public_name_only():
+    # 0.3.6 had only a private name; the public name is new in 0.3.7.
+    import kbm_ledsas_sdk
+
+    assert kbm_ledsas_sdk.TextValuedEnum is not None
+    for text in (
+        read("UPGRADING.md"),
+        section(read("CHANGELOG.md"), "[0.3.7]"),
+        API_REF,
+    ):
+        assert "runtime.context.TextValuedEnum" not in text
+        assert "`kbm_ledsas_sdk.runtime.context` works too" not in text
+        assert "the path of earlier releases" not in text
+    assert "`from kbm_ledsas_sdk import TextValuedEnum` (new in 0.3.7)" in flat(API_REF)
+
+
+def test_the_type_completeness_claim_names_the_checker_version():
+    upgrading = flat(read("UPGRADING.md"))
+    assert (
+        "100% type completeness (`pyright --verifytypes kbm_ledsas_sdk --ignoreexternal`, pyright "
+        "1.1.414)"
+    ) in upgrading
+    assert "--ignoreexternal` (pyright 1.1.414) reports 100% type completeness" in flat(
+        section(read("CHANGELOG.md"), "[0.3.7]")
+    )
+
+
+def test_the_notes_tell_readers_to_search_for_future_release():
+    intro = flat(section(read("CHANGELOG.md"), "[0.3.7]").split("In short:", 1)[0])
+    assert 'each such WARNING holds the words "future release"' in intro
+    assert '("a future release will refuse it")' not in intro
+
+
+def test_the_security_line_of_the_notes_matches_the_table():
+    notes = flat(section(read("CHANGELOG.md"), "[0.3.7]"))
+    assert "SECURITY.md's table says that only the latest release gets security fixes" in notes
+    table = read("SECURITY.md")
+    assert "| The latest release | ✅ |" in table and "| Any earlier release | ❌" in table
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["docs/SDK_API_REFERENCE.md", "README.md", "examples/hello_world_service/main.py"],
+)
+def test_every_documented_handler_is_fully_annotated(rel):
+    # As the quickstart: (ctx: ExecutionContext, req: dict[str, Any]) -> ..., no bare dict.
+    text = read(rel)
+    code = text if rel.endswith(".py") else "\n".join(blocks(text, "python"))
+    assert not re.findall(r"^\s*(?:async )?def \w+\(ctx[,)]", code, re.M)
+    assert not re.findall(r"\breq: dict\b(?!\[)", code)
+    assert not re.findall(r"\) -> dict:", code)
+
+
+def test_the_example_service_passes_mypy_strict():
+    if subprocess.run([sys.executable, "-m", "mypy", "--version"], capture_output=True).returncode:
+        if os.environ.get("LEDSAS_REQUIRE_MYPY") == "1":
+            pytest.fail("mypy is not installed (pip install -e '.[dev]')")
+        pytest.skip("mypy not installed (pip install -e '.[dev]')")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--strict",
+            "--no-incremental",
+            "--follow-imports=silent",
+            "--cache-dir",
+            os.devnull,
+            "main.py",
+            "scripts/send_hello.py",
+        ],
+        cwd=EXAMPLE,
+        env={**os.environ, "MYPYPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_the_example_tests_do_not_load_the_asyncio_plugin():
+    # They run their coroutines with asyncio.run(); the plugin of the [dev] extra warned there.
+    ini = (EXAMPLE / "pytest.ini").read_text(encoding="utf-8")
+    assert re.search(r"^addopts = -p no:asyncio$", ini, re.M)
+    tests = "\n".join(p.read_text(encoding="utf-8") for p in (EXAMPLE / "tests").glob("*.py"))
+    assert "pytest.mark.asyncio" not in tests and "async def test" not in tests
+    assert "cd examples/hello_world_service && pytest -W error tests/" in read("CONTRIBUTING.md")
+
+
+def test_the_label_step_says_the_labels_are_set_to_empty():
+    assert "to empty values (the keys stay" in flat(README)
+    assert "to empty values (the keys stay)" in flat(EXAMPLE_README)
+    dockerfile = (EXAMPLE / "Dockerfile").read_text(encoding="utf-8")
+    assert "They are set to empty values here (the keys" in dockerfile
+    assert "They are cleared here" not in dockerfile
+
+
+def test_the_readme_says_a_warning_level_log_carries_no_deployment_id():
+    row = next(
+        line for line in README.splitlines() if line.startswith("| `KBM_LEDSAS_DEPLOYMENT_ID`")
+    )
+    assert "with `KBM_LEDSAS_LOG_LEVEL=WARNING` the log carries none: read it from `/health`" in row
+    assert "on the log of such a run" not in row
