@@ -196,7 +196,9 @@ def broker_of(url: str) -> str:
     """The broker as host:port, for messages: never a piece of the user name or password."""
     scheme, sep, rest = url.partition("://")
     if not sep or scheme.lower() not in ("amqp", "amqps"):
-        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+        sys.exit(
+            "error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// (any letter case)"
+        )
     credentials, _, host_port = rest.rpartition("@")
     if any(c in credentials for c in "@/#?\\"):  # written as is, part of it would be read as the host
         sys.exit(

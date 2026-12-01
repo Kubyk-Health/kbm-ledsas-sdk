@@ -752,8 +752,18 @@ def test_send_command_refuses_a_url_of_another_scheme_before_connecting(tmp_path
         tmp_path, "consumed", KBM_LEDSAS_RABBITMQ_URL="http://127.0.0.1:1/"
     )
     line = one_error_line(proc)
-    assert line == "error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://", line
+    assert line == (
+        "error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// (any letter case)"
+    ), line
     assert not connected
+
+
+def test_send_command_takes_the_scheme_in_any_letter_case(tmp_path):
+    # As its error text says: AMQP:// passes the scheme check and the script connects.
+    proc, _, connected = run_send_command(
+        tmp_path, "idle", KBM_LEDSAS_RABBITMQ_URL="AMQP://guest:guest@127.0.0.1:1/"
+    )
+    assert connected and "must start with" not in proc.stderr, proc.stderr
 
 
 def test_the_upgrade_guide_and_compatibility_name_the_dev_extra_floors():

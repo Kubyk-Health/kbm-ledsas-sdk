@@ -987,7 +987,8 @@ def broker_of(url: str) -> str:
     # Fixed texts only: urllib's own error text can quote the URL.
     scheme, sep, rest = url.partition("://")
     if not sep or scheme.lower() not in ("amqp", "amqps"):
-        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// "
+                 "(any letter case)")
     authority, *tail = re.split(r"[/?#]", rest, maxsplit=1)
     userinfo, _, hostport = authority.rpartition("@")
     if "@" in "".join(tail) or "@" in userinfo or "\\" in authority:
@@ -1183,7 +1184,8 @@ def broker_of(url: str) -> str:
     # Fixed texts only: urllib's own error text can quote the URL.
     scheme, sep, rest = url.partition("://")
     if not sep or scheme.lower() not in ("amqp", "amqps"):
-        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://")
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// "
+                 "(any letter case)")
     authority, *tail = re.split(r"[/?#]", rest, maxsplit=1)
     userinfo, _, hostport = authority.rpartition("@")
     if "@" in "".join(tail) or "@" in userinfo or "\\" in authority:
@@ -2009,7 +2011,7 @@ traceback and in its stack.
 | `AccountKey=` / `account_key=`, `SharedAccessSignature=`, `SharedAccessKey=`, `Password=` / `Pwd=` values, quoted or not | `AccountKey="***"`, `'account_key': '***'` |
 | a `Bearer` token | `Authorization: Bearer ***` |
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
-| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-encoded or percent-decoded, also where the text splits it with whitespace or a line break, a control or invisible formatting character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded, reversed, split by other characters) is not recognised: keep secrets out of error texts | `***` |
+| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-encoded or percent-decoded, also where the text splits it with whitespace or a line break, a control or format character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded, reversed, split by other characters) is not recognised: keep secrets out of error texts | `***` |
 
 A dict, list, tuple or set field is masked in a copy, item by item (a
 part nested too deeply becomes `<withheld: too deeply nested or too large
@@ -2733,26 +2735,27 @@ two replies; keep handlers idempotent (key writes on
 **Shutdown.** On SIGTERM or SIGINT the service stops taking new commands
 at once: `/ready` answers `503` from that moment (`/health` stays `200`
 while the running handlers finish). With handlers running, its first line
-is `Waiting for N running command(s) to complete...`. It then stops
-receiving from the broker (one INFO line, `AMQP consumer no longer
-receives new commands`; when the broker does not answer within 5 s, one
-INFO `AMQP consumer cancel not confirmed (the broker did not answer within
-5 s); the broker stops delivering to this service when the connection
-closes`, or `(the broker could not be reached)` for a lost connection),
-and it gives back at once every command it has taken but not started,
-without a reply or a counted retry (one INFO at the end of the drain,
-`Gave back N command(s) without running them (shutdown requested); the
-broker delivers them again: ...`). That line counts only commands this
-service never ran: a command that already ran and was waiting to be
-retried is given back on its own INFO line (`Gave back N command(s)
-waiting to be retried, without running them again (shutdown requested);
-each already ran at least once, and the broker delivers them again: ...`,
-field `released_retrying_commands`). The service then waits only for the
-handlers already running (shutdown does not cap them;
-`KBM_LEDSAS_HANDLER_TIMEOUT` does), so each can reply and acknowledge.
-From then on every broker operation (publishes, ACK / requeue /
-dead-letter, consumer cancel, connection close) gets at most 5 s; once the
-broker is found unreachable, the rest are skipped, the connection is
+is `Waiting for N running command(s) to complete...` (or `Waiting for N
+running command(s) to complete; M not started are given back...` when some
+commands it received had not started). It then stops receiving from the
+broker (one INFO line, `AMQP consumer no longer receives new commands`;
+when the broker does not answer within 5 s, one INFO `AMQP consumer cancel
+not confirmed (the broker did not answer within 5 s); the broker stops
+delivering to this service when the connection closes`, or `(the broker
+could not be reached)` for a lost connection), and it gives back at once
+every command it has taken but not started, without a reply or a counted
+retry (one INFO at the end of the drain, `Gave back N command(s) without
+running them (shutdown requested); the broker delivers them again: ...`).
+That line counts only commands this service never ran: a command that
+already ran and was waiting to be retried is given back on its own INFO
+line (`Gave back N command(s) waiting to be retried, without running them
+again (shutdown requested); each already ran at least once, and the broker
+delivers them again: ...`, field `released_retrying_commands`). The
+service then waits only for the handlers already running (shutdown does
+not cap them; `KBM_LEDSAS_HANDLER_TIMEOUT` does), so each can reply and
+acknowledge. From then on every broker operation (publishes, ACK / requeue
+/ dead-letter, consumer cancel, connection close) gets at most 5 s; once
+the broker is found unreachable, the rest are skipped, the connection is
 closed locally, and one WARNING says so (`AMQP broker not reachable during
 shutdown ...`, naming the cause). A command whose reply was not confirmed,
 or that could not be settled, is left unacknowledged: the broker delivers

@@ -240,7 +240,7 @@ def broker_url_problem(url: str) -> str | None:
     can quote part of the password)."""
     scheme, sep, rest = url.partition("://")
     if not sep or scheme.lower() not in ("amqp", "amqps"):
-        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://"
+        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// (any letter case)"
     # The host part ends at the first "/", "?" or "#". An "@" after it means a
     # password with one of these characters written unencoded: part of the
     # password would be read as the host (the URL is ambiguous).

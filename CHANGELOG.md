@@ -331,11 +331,11 @@ In short:
 - `@app.handler` given something that is not callable (`app.handler("X")(5)`) raises
   `errors.ArgumentTypeError`, as the other SDK calls do for an argument of the wrong type. It is a
   `TypeError`, as before, and also a `ValueError`, so `except TypeError` still catches it.
-- At shutdown, the first line (`Waiting for N running command(s) to complete...`) is logged before
-  the service stops receiving from the broker, so a broker that does not answer no longer delays it,
-  and a consumer cancel the broker does not confirm within 5 s (or cannot receive) is one INFO
-  record: `AMQP consumer cancel not confirmed (...); the broker stops delivering to this service
-  when the connection closes`.
+- At shutdown, the first line (`Waiting for N running command(s) to complete...`, or its `...; M not
+  started are given back...` form) is logged before the service stops receiving from the broker, so
+  a broker that does not answer no longer delays it, and a consumer cancel the broker does not
+  confirm within 5 s (or cannot receive) is one INFO record: `AMQP consumer cancel not confirmed
+  (...); the broker stops delivering to this service when the connection closes`.
 - At shutdown, a command waiting to be retried (it already ran) is no longer counted in `Gave back N
   command(s) without running them`: it has its own INFO line, `Gave back N command(s) waiting to be
   retried, without running them again ...` (field `released_retrying_commands`).
@@ -508,8 +508,7 @@ In short:
   `%3F`), and do not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
 - A configured secret (the broker password, the storage `AccountKey` or SAS signature) is also
   masked where an error text, a log record, a `user_message` or a status text splits it across lines
-  or with other whitespace, a control or invisible formatting character, or an escaped `\n`, `\r` or
-  `\t`.
+  or with other whitespace, a control or format character, or an escaped `\n`, `\r` or `\t`.
 - The sample callers (the example's `send_hello.py`, the README's `send_command.py`, and the
   sender and `replay_dlq.py` recipes of the API reference) no longer print any part of the broker
   user name or password; before, a password with an unencoded `/` could appear in their output.
