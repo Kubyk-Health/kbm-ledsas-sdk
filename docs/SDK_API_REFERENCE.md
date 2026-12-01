@@ -431,29 +431,32 @@ Field required` or `payload: Input should be a valid dictionary`).
 
 **Malformed message bodies are dead-lettered too.** A body that is not
 UTF-8, not JSON, nested more than 256 levels deep, or holds an integer
-literal longer than 4300 digits is dead-lettered with one ERROR line,
-no traceback, no retry and no reply. The body object is level 1, its
-`payload` level 2. The 256-level limit is the SDK's own, the same on
-every supported Python version; a deeper body logs `Message body
-exceeds JSON-parsing nesting limit; dead-lettering` with `error_type`
-`ExcessiveNesting`. Nest data less deeply, or send it in a blob.
-A body with more than 256 `[` and `{` characters in all is walked once
-to measure its depth, holding the event loop like the parse; the time
-grows with the number of values: about 0.1 s for 16 MiB of ordinary records, up to about 0.3 s for 16 MiB of
-plain numbers or strings, and up to about 1 s on Python 3.13 and 1.3 s
-on 3.11 for 16 MiB of only empty or nested arrays and objects (hardware
-dependent). Large data belongs in a blob. The parser accepts `NaN`, `Infinity` and `-Infinity` (float
-`nan` / `inf` in the handler, `null` in a reply), and the last of two
-equal keys wins (only it counts toward the limit); send standard JSON
-(RFC 8259). Each such command is processed as before and gets one WARNING
-(`The command received is not standard JSON: ...`, with its delivery and
-command ids, never a key or a value), once per command: a retry or another
-delivery of the same command to the same service process does not log it
-again. A future release dead-letters such a command on arrival. Two
-cases follow the Python version's own parser (about 1000 levels on 3.11,
-far deeper on 3.13): a repeated key whose discarded value is nested past
-that point can be dead-lettered on 3.11 and processed on 3.13, and a body nested past it that is also invalid
-JSON may be logged as either error.
+literal longer than 4300 digits is dead-lettered with one ERROR line, no
+traceback, no retry and no reply. The body object is level 1, its
+`payload` level 2. The 256-level limit is the SDK's own, the same on every
+supported Python version; a deeper body logs `Message body exceeds
+JSON-parsing nesting limit; dead-lettering` with `error_type`
+`ExcessiveNesting`. Nest data less deeply, or send it in a blob. A body
+with more than 256 `[` and `{` characters in all is walked once to measure
+its depth, holding the event loop like the parse; the time grows with the
+number of values: about 0.1 s for 16 MiB of ordinary records, up to about
+0.3 s for 16 MiB of plain numbers or strings, and up to about 1 s on
+Python 3.13 and 1.3 s on 3.11 for 16 MiB of only empty or nested arrays
+and objects (hardware dependent). Large data belongs in a blob. The parser
+accepts `NaN`, `Infinity` and `-Infinity` (float `nan` / `inf` in the
+handler, `null` in a reply), and the last of two equal keys wins (only it
+counts toward the limit); send standard JSON (RFC 8259). Each such command
+is processed as before and gets one WARNING (`The command received is not
+standard JSON: ...`, with its delivery and command ids, never a key or a
+value), once per command in each service process: a retry or another
+delivery of the same command (the same message id and body) to that
+process does not log it again while it is among the 10,000 such commands
+the process saw most recently (an older one is warned about again). A
+future release dead-letters such a command on arrival. Two cases follow
+the Python version's own parser (about 1000 levels on 3.11, far deeper on
+3.13): a repeated key whose discarded value is nested past that point can
+be dead-lettered on 3.11 and processed on 3.13, and a body nested past it
+that is also invalid JSON may be logged as either error.
 
 **AMQP properties that are not UTF-8 are dead-lettered too.** A message
 whose short-string property (`message_id`, `correlation_id`,
@@ -3045,17 +3048,16 @@ a `BlobRef` field of your own model.
 A `BlobRef` is immutable (assigning raises a `ValidationError`); build a
 new one with `BlobRef.from_uri(...)`. `ref.model_copy(update={"uri":
 ...})`, `copy.replace(ref, uri=...)` (Python 3.13 and later),
-`BlobRef.model_construct(uri=...)`
-and `BlobRef.model_validate(ref)` check the URI the same way, and every
-`ctx.blob` call checks a `BlobRef` again before it uses or logs its URI, so
-a `BlobRef` the SDK reads holds a URI that passed these checks.
-`ref.copy()` is deprecated: a deprecated alias of `model_copy()` (it
-takes no `include` / `exclude`); pyright in strict mode flags it
-(`reportDeprecated`), and so does mypy with
+`BlobRef.model_construct(uri=...)` and `BlobRef.model_validate(ref)` check
+the URI the same way, and every `ctx.blob` call checks a `BlobRef` again
+before it uses or logs its URI, so a `BlobRef` the SDK reads holds a URI
+that passed these checks. `ref.copy()` is deprecated: a deprecated alias
+of `model_copy()` (it takes no `include` / `exclude`); pyright in strict
+mode flags it (`reportDeprecated`), and so does mypy with
 `--enable-error-code deprecated` (`mypy --strict` alone does not); the
-first call logs one WARNING per process (`BlobRef.copy() is
-deprecated: use ref.model_copy(update={'uri': ...}) instead. ...`); it
-emits no `DeprecationWarning`. It is removed in a later release; call
+first call logs one WARNING per process (`BlobRef.copy() is deprecated:
+use ref.model_copy(update={'uri': ...}) instead. ...`); it emits no
+`DeprecationWarning`. It is removed in a later release; call
 `ref.model_copy(update={"uri": ...})` instead.
 
 **The blob name is literal.** The part after `azblob://<container>/` is

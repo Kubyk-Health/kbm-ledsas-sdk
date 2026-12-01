@@ -157,13 +157,13 @@ In short:
   percent-encoded path separator ...`: the name is literal and is stored as written, so never
   percent-decode `BlobRef.path` before using it as a local file path); a command body with a
   duplicate key or `NaN` / `Infinity` (`The command received is not standard JSON: ...`, one per
-  command, also when it is retried; a future release dead-letters it on arrival); a
-  `KBM_LEDSAS_BLOB_CONN_STRING` with a space then `#` in a setting the storage client still reads
-  (`KBM_LEDSAS_BLOB_CONN_STRING looks
+  command and service process, also when it is retried, for the 10,000 such commands the process saw
+  most recently; a future release dead-letters it on arrival); a `KBM_LEDSAS_BLOB_CONN_STRING` with
+  a space then `#` in a setting the storage client still reads (`KBM_LEDSAS_BLOB_CONN_STRING looks
   like it carries an inline '# comment' ...`; a comment after the `AccountKey` or in the
-  `BlobEndpoint` stops the start, as before). The path and name WARNINGs come once per process,
-  the connection-string WARNING once at start. **Action:** remove the whitespace, the encoded
-  separators and the comment; send standard JSON (unique keys, finite numbers).
+  `BlobEndpoint` stops the start, as before). The path and name WARNINGs come once per process, the
+  connection-string WARNING once at start. **Action:** remove the whitespace, the encoded separators
+  and the comment; send standard JSON (unique keys, finite numbers).
 - **`BlobRef.copy()` (deprecated) is flagged by pyright in strict mode (and by mypy with
   `--enable-error-code deprecated`) and logs one WARNING per process.**
   The first call logs `BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...})
@@ -307,11 +307,10 @@ In short:
   (`kbm_ledsas_sdk.transport.mock`, which may change in any release; see "Public vs Internal
   modules" in the API reference). It now checks the upload arguments as `ctx.blob` does: a `path`
   that is not a string, an `overwrite` that is not a bool and `data` that is not bytes are still
-  accepted, with one WARNING per process for each method and argument, which names the argument
-  and never its value (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
-  (...)`); a future release refuses them. It raises its argument errors before anything is
-  stored, and raises what `ctx.blob` raises for `upload_text` text that is not a `str`, an
-  `upload_stream`
+  accepted, with one WARNING per process for each method and argument, which names the argument and
+  never its value (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
+  (...)`); a future release refuses them. It raises its argument errors before anything is stored,
+  and raises what `ctx.blob` raises for `upload_text` text that is not a `str`, an `upload_stream`
   source that is not an async iterable or a chunk that is not bytes, and a `download_stream`
   `chunk_size` that is not a positive integer; a path with one leading `/` is accepted, as by
   `ctx.blob`.
@@ -435,14 +434,13 @@ In short:
   `overwrite=True`, so a retried command no longer fails with `ResourceExistsError`; the README's
   `my_service.py` and `send_command.py` and the API reference's complete programs, `replay_dlq.py`
   included, pass `mypy --strict` and pyright in strict mode; a health check that returns a falsy
-  value shows a plain
-  `unhealthy` (only a check that raised or timed out carries a reason); the start error for unset
-  connection settings is quoted as written; the SDK's own argument refusals are `Permanent`, the
-  same exception raised by your code is retried; the health endpoints start once the broker
-  connection is up (a liveness probe needs an initial delay above `KBM_LEDSAS_CONNECT_TIMEOUT`); a
-  process a container orchestrator restarts while a handler blocks the event loop runs the command
-  again from its first attempt; a readiness probe sees a broker that stops answering only after the
-  heartbeat timeout; never log the settings object or a dict of it.
+  value shows a plain `unhealthy` (only a check that raised or timed out carries a reason); the
+  start error for unset connection settings is quoted as written; the SDK's own argument refusals
+  are `Permanent`, the same exception raised by your code is retried; the health endpoints start
+  once the broker connection is up (a liveness probe needs an initial delay above
+  `KBM_LEDSAS_CONNECT_TIMEOUT`); a process a container orchestrator restarts while a handler blocks
+  the event loop runs the command again from its first attempt; a readiness probe sees a broker that
+  stops answering only after the heartbeat timeout; never log the settings object or a dict of it.
 - Docs: the API reference says which error constructors refuse a message that is not a `str`
   (`Retryable`, `Permanent`, `DeadlineExceeded`, `SDKError`, and `ContainerNotAllowed` also for its
   `container`; `ArgumentTypeError` takes its arguments as `TypeError` does), and that `user_message`,

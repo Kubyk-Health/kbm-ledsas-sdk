@@ -691,12 +691,18 @@ def test_the_deprecation_note_names_the_checkers_that_flag_it():
 
 
 def test_the_non_standard_json_warning_is_once_per_command_also_on_a_retry():
-    # A retry of the same command does not log the WARNING again.
-    assert "one WARNING per command, also when it is retried" in flat(read("UPGRADING.md"))
-    assert "one per command, also when it is retried" in flat(
-        section(read("CHANGELOG.md"), "[0.3.7]")
+    # Once per command and service process, for the 10,000 such commands it saw most recently.
+    assert (
+        "It comes once per command and service process, also when the command is retried (the "
+        "process remembers the 10,000 such commands it saw most recently)."
+    ) in flat(read("UPGRADING.md"))
+    assert (
+        "one per command and service process, also when it is retried, for the 10,000 such "
+        "commands the process saw most recently;"
+    ) in flat(section(read("CHANGELOG.md"), "[0.3.7]"))
+    assert "a retry or another delivery of the same command (the same message id and body)" in flat(
+        API_REF
     )
-    assert "a retry or another delivery of the same command" in flat(API_REF)
 
 
 def test_compatibility_names_the_pamqp_release_each_aiormq_needs():

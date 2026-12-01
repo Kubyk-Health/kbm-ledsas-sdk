@@ -153,10 +153,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   (`KBM_LEDSAS_RABBITMQ_URL holds an unencoded quote, angle bracket, square bracket or control
   character in its user name or password. The URL is used ...`), which names no part of the URL.
   **Action:** `urllib.parse.quote(value, safe='')` encodes all of them.
-- **A `progress_callback` that is neither `None` nor callable** (`upload_stream`,
-  `download_stream`) is ignored, with one WARNING per
-  process and call before anything is sent to or read from storage; a future release refuses it
-  with a `TypeError`. **Action:** pass a callable or `None`.
+- **A `progress_callback` that is neither `None` nor callable** (`upload_stream`, `download_stream`)
+  is ignored, with one WARNING per process and call before anything is sent to or read from storage;
+  a future release refuses it with a `TypeError`. **Action:** pass a callable or `None`.
 - **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
   decoded as before, with one WARNING per process. **Action:** pass a `str`.
 - **A storage connection string with an unmatched quote that the storage client still reads**
@@ -182,20 +181,22 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   process (`A blob upload path or blob name holds a percent-encoded path separator ...`).
   **Action:** never percent-decode `BlobRef.path` before using it as a local file path, and do not
   write such names.
-- **A command body with a duplicate key or `NaN` / `Infinity`** is processed as before (the last
-  of two equal keys wins), with one WARNING per command, also when it is retried (`The command
-  received is not standard JSON: ...`), which names no key and no value; a future release dead-letters it on arrival.
-  **Action:** send standard JSON (unique keys, finite numbers).
+- **A command body with a duplicate key or `NaN` / `Infinity`** is processed as before (the last of
+  two equal keys wins), with one WARNING (`The command received is not standard JSON: ...`), which
+  names no key and no value. It comes once per command and service process, also when the command is
+  retried (the process remembers the 10,000 such commands it saw most recently). A future release
+  dead-letters such a command on arrival. **Action:** send standard JSON (unique keys, finite
+  numbers).
 - **A `KBM_LEDSAS_BLOB_CONN_STRING` with an inline `# comment`** (a space then `#`) in a setting
   the storage client still reads (`...;EndpointSuffix=core.windows.net # prod`) starts as before,
   with one WARNING (`KBM_LEDSAS_BLOB_CONN_STRING looks like it carries an inline '# comment'
   ...`); a comment after the `AccountKey` or in the `BlobEndpoint` stops the start, as in 0.3.6.
   **Action:** put comments on their own line.
 - **`BlobRef.copy()` (deprecated)** works as before. pyright in strict mode now flags it, and so
-  does mypy with `--enable-error-code deprecated` (`mypy --strict` alone does not); its first call logs one WARNING per process (`BlobRef.copy() is deprecated: use
-  ref.model_copy(update={'uri': ...}) instead. ...`). It emits no `DeprecationWarning`, so `-W
-  error` is not affected; a later release removes it. **Action:** call
-  `ref.model_copy(update={"uri": ...})`.
+  does mypy with `--enable-error-code deprecated` (`mypy --strict` alone does not); its first call
+  logs one WARNING per process (`BlobRef.copy() is deprecated: use ref.model_copy(update={'uri':
+  ...}) instead. ...`). It emits no `DeprecationWarning`, so `-W error` is not affected; a later
+  release removes it. **Action:** call `ref.model_copy(update={"uri": ...})`.
 - **The in-memory test double `MockBlobOperations`** is in an internal module
   (`kbm_ledsas_sdk.transport.mock`; see "Public vs Internal modules" in the API reference), which
   may change in any release: this guide asks nothing of code that uses it. Given an upload
