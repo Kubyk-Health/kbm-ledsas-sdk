@@ -519,7 +519,11 @@ async def _run(args: argparse.Namespace) -> int:
     print(f"Service:      {env.service_name} (tenant={env.tenant})")
     print(f"Cmd exchange: {env.command_exchange}")
     print(f"Idempotency:  {idempotency_key} (pass --idempotency-key to resend this request)")
-    print(f"Reply to:     {reply_exchange} (queue {reply_queue}; deleted when the run ends)")
+    # flush: the lines above come before any error line, also when stdout is a pipe.
+    print(
+        f"Reply to:     {reply_exchange} (queue {reply_queue}; deleted when the run ends)",
+        flush=True,
+    )
 
     message = build_command_message(
         reply_to=reply_exchange,

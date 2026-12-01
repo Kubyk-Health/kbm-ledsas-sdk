@@ -37,7 +37,9 @@ pytest -m integration -rs
 One of them also runs the README's RabbitMQ `docker run` lines with the Docker CLI (the
 `DOCKER_HOST` or context it uses): it starts two short-lived containers named
 `ledsas-quickstart-test-*`, pulls the README's RabbitMQ image when it is missing, and skips when
-`docker info` fails.
+`docker info` fails. Where container names must start with a prefix of your own, set
+`LEDSAS_TEST_CONTAINER_PREFIX` (letters, digits, `_`, `.` and `-`, starting with a letter or
+digit): the names are then `<prefix>-*`.
 
 They use `amqp://guest:guest@127.0.0.1:5672/` unless `LEDSAS_TEST_RABBITMQ_URL` names another
 broker, and Azurite on `127.0.0.1:10000` unless `LEDSAS_TEST_BLOB_CONN_STRING` names another

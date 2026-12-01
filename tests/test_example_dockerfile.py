@@ -227,3 +227,14 @@ def test_the_image_sets_a_payload_cap_that_fits_a_small_container(instructions):
         f"the `Dockerfile` and `.env.example` set `KBM_LEDSAS_MAX_PAYLOAD_BYTES={caps[0]}`"
         in readme
     )
+
+
+def test_the_readme_dockerfile_sets_the_env_lines_of_the_example(instructions):
+    # An image built from the project page's minimal Dockerfile
+    # gets the example's payload cap, not the SDK default (16 MiB).
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    container = readme[readme.index("## Container base image") :]
+    block = re.search(r"^```dockerfile\n(.*?)^```", container, re.M | re.S).group(1)
+    page = [" ".join(line.split()) for _, line in _instructions(block) if _word(line) == "ENV"]
+    example = [" ".join(line.split()) for _, line in instructions if _word(line) == "ENV"]
+    assert example and page == example, (page, example)

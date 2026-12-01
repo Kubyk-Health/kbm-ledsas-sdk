@@ -447,11 +447,12 @@ dependent). Large data belongs in a blob. The parser accepts `NaN`, `Infinity` a
 equal keys wins (only it counts toward the limit); send standard JSON
 (RFC 8259). Each such command is processed as before and gets one WARNING
 (`The command received is not standard JSON: ...`, with its delivery and
-command ids, never a key or a value); a future release dead-letters it on
-arrival. Two cases follow the Python version's own parser (about
-1000 levels on 3.11, far deeper on 3.13): a repeated key whose
-discarded value is nested past that point can be dead-lettered on 3.11
-and processed on 3.13, and a body nested past it that is also invalid
+command ids, never a key or a value), once per command: a retry or another
+delivery of the same command to the same service process does not log it
+again. A future release dead-letters such a command on arrival. Two
+cases follow the Python version's own parser (about 1000 levels on 3.11,
+far deeper on 3.13): a repeated key whose discarded value is nested past
+that point can be dead-lettered on 3.11 and processed on 3.13, and a body nested past it that is also invalid
 JSON may be logged as either error.
 
 **AMQP properties that are not UTF-8 are dead-lettered too.** A message
@@ -651,6 +652,15 @@ In an error reply, `retryable: true` means the failure was transient and
 the service has stopped retrying (the command is in the dead-letter
 queue): resubmitting later may succeed. `retryable: false` means it will
 fail the same way again.
+
+A result too large to send is replaced by one `Permanent` error reply,
+and the command is dead-lettered: a result above
+`KBM_LEDSAS_MAX_PAYLOAD_BYTES` (see "Return value"), and a reply the
+broker refuses as larger than its own `max_message_size`, which can
+happen when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is `0` or above the broker's
+limit (`... returned a result too large to send as a reply (the AMQP
+broker refused it as larger than its max_message_size) ...`). With
+`KBM_LEDSAS_GENERIC_ERRORS=true` the caller gets the generic text.
 
 The one reply is per run of the command. A command run again after a lost
 broker connection or a shutdown (see "Broker connection lost while a
@@ -882,6 +892,7 @@ with the service running, as
 
 ```python
 import asyncio, json, logging, os, re, sys, uuid
+from typing import cast
 from urllib.parse import urlsplit
 import aio_pika
 from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
@@ -946,8 +957,10 @@ def too_deep(value: object, limit: int = 256) -> bool:
         if isinstance(item, (dict, list)):
             if depth > limit:
                 return True
+            # json.loads gives str keys; the cast names the item types for a type checker.
+            node = cast("dict[str, object] | list[object]", item)
             stack.extend((child, depth + 1)
-                         for child in (item.values() if isinstance(item, dict) else item))
+                         for child in (node.values() if isinstance(node, dict) else node))
     return False
 
 async def exchange_exists(connection: AbstractConnection, name: str) -> bool:
@@ -1278,6 +1291,56 @@ asyncio.run(main())
 - This sender does not wait for the reply. A caller that does declares its
   own reply exchange and queue and sets `reply_to` (see "Response Message
   Structure"). See `examples/hello_world_service/scripts/send_hello.py` for a runnable caller.
+
+---
+
+## ServiceApp
+
+`ServiceApp` is the service: create one per process, register its
+handlers and health checks with its decorators, then call `run()`. Its two
+read-only attributes are described at the end of "Health Endpoints"
+(`ServiceApp.health_server_running`, `ServiceApp.service_name`).
+
+### `ServiceApp(service_name: str)`
+
+`service_name` names the service's command exchange and queue (see "AMQP
+Topology") and is written on its log records: 1 to 64 characters,
+letters, digits, `.`, `_` and `-`, starting with a letter or digit. A value
+that is not a `str` raises `errors.ArgumentTypeError` and an invalid one
+`ValueError`, where the object is created. A non-empty
+`KBM_LEDSAS_SERVICE_NAME`, read when `run()` starts, overrides it.
+
+### `@app.handler(command_name: str, version: str = "1.0")`
+
+Registers the decorated `async def` function, called as
+`handler(ctx: ExecutionContext, req: dict[str, Any])` and returning a
+`dict` (or `None`), for the commands whose envelope carries this `name` and
+`message_version`. The rules for the names, the function and its result
+are under "Payload" (**Signature** and **Return value**).
+
+### `@app.liveness_check(name: str, timeout: float | None = None)`
+
+### `@app.readiness_check(name: str, timeout: float | None = None)`
+
+Register a health check: a function or an `async def` function that takes
+no arguments and returns a truthy value when the service is healthy.
+`timeout` is how long an `async` check may run, in seconds (default 2, at
+most 60). See "Custom checks" under "Health Endpoints".
+
+### `run() -> None`
+
+Starts the service and blocks until it stops: it reads the configuration,
+connects to the broker, starts the health server and processes commands
+until SIGTERM or SIGINT, then shuts down gracefully and returns. A start
+that fails exits the process with code 1.
+
+`run()` starts its own event loop: call it from synchronous code, such as
+the `if __name__ == "__main__":` block of your service. Called while an
+event loop is already running in the same thread (from inside an `async
+def` function, or in a notebook), it raises `RuntimeError` and starts
+nothing; if nothing catches the error, the service logs one ERROR line
+that starts `Usage error:` and exits with code 1 (with its traceback only
+when `KBM_LEDSAS_DEBUG=1`).
 
 ---
 
@@ -2375,7 +2438,7 @@ caller sees:
 | `Permanent` | "Processing failed" | Dead-lettered, no retry |
 | `Timeout` | "Processing timed out" | Retried — `KBM_LEDSAS_HANDLER_TIMEOUT` expired, or the handler raised `TimeoutError` |
 | `DeadlineExceeded` | "Processing deadline exceeded" | Dead-lettered, no retry — the deadline had passed when the command arrived, or passed while the handler ran (resend with a new deadline) |
-| `UnexpectedError` | "An unexpected error occurred" | Retried (treat as transient). The caller always sees this generic text, whatever the flag. |
+| `UnexpectedError` | "An unexpected error occurred" | Retried (treat as transient). The caller sees this generic text whatever the flag, unless the exception is an `errors.SDKError` (or a subclass of your own) with a `user_message`, which the caller then sees. |
 | `HandlerNotFound` | "Handler not available" | Dead-lettered, no retry |
 
 ### Custom User Messages
@@ -2896,6 +2959,9 @@ patient health information: keeping it out of the log is your code's job.
    format identifiers or whole objects, and for exception messages built
    from input, and fix them.
 
+Rules 5 and 6 apply when you hand the service over for deployment, to the
+version you hand over.
+
 If you find that your service has written patient health information to a
 log, tell us as soon as you notice, by email to security@kebormed.com (not
 in a public issue), with the service name and the time range but not the
@@ -2984,8 +3050,10 @@ and `BlobRef.model_validate(ref)` check the URI the same way, and every
 `ctx.blob` call checks a `BlobRef` again before it uses or logs its URI, so
 a `BlobRef` the SDK reads holds a URI that passed these checks.
 `ref.copy()` is deprecated: a deprecated alias of `model_copy()` (it
-takes no `include` / `exclude`); type checkers flag it (`deprecated`),
-and the first call logs one WARNING per process (`BlobRef.copy() is
+takes no `include` / `exclude`); pyright in strict mode flags it
+(`reportDeprecated`), and so does mypy with
+`--enable-error-code deprecated` (`mypy --strict` alone does not); the
+first call logs one WARNING per process (`BlobRef.copy() is
 deprecated: use ref.model_copy(update={'uri': ...}) instead. ...`); it
 emits no `DeprecationWarning`. It is removed in a later release; call
 `ref.model_copy(update={"uri": ...})` instead.
@@ -3117,7 +3185,11 @@ async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
 
         # Key the paths on idempotency_key and pass overwrite=True, so a
         # retry or DLQ replay rewrites the same blob instead of failing.
-        result = {"rows": rows, "options": req.get("options", {})}
+        result = {
+            "rows": rows,
+            "options": req.get("options", {}),
+            "readme_lines": len(readme.splitlines()),
+        }
         result_ref = await ctx.blob.upload_json(
             container="results",
             obj=result,

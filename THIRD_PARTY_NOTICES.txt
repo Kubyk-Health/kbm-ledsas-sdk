@@ -145,7 +145,11 @@ above (1. to 8.), annotated with the path that pulls each one:
 Each ships its own license file in the install directory (e.g.
 `venv/lib/python3.11/site-packages/<pkg>-*.dist-info/licenses/LICENSE`;
 packages built with older tools keep it directly in `<pkg>-*.dist-info/`).
+Three of them, requests, yarl and propcache (all Apache-2.0), also ship a
+NOTICE file next to it (`<pkg>-*.dist-info/licenses/NOTICE`). The Apache
+License asks whoever redistributes such a package to keep its NOTICE file:
+an installed copy keeps it in place.
 
 All third-party software is used in accordance with their respective licenses.
 
-Last Updated: 2026-11-15
+Last Updated: 2026-12-01

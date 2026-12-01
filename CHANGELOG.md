@@ -15,6 +15,18 @@ will refuse it") and still accepts it. Read the upgrade notes first: some log re
 or text. The
 [API reference](docs/SDK_API_REFERENCE.md) has the full detail.
 
+In short:
+
+| Change | Who is affected | Action |
+|---|---|---|
+| Some SDK log records change level or text | Log alerts and log searches on those records | Check them against the upgrade notes below |
+| New WARNINGs for values a future release refuses (settings, blob URIs and paths, command bodies) | A service that logs one of them after the upgrade | Fix the value the WARNING names |
+| A broker user name or password with unencoded `@`, `/`, `?`, `#`, quotes, brackets or control characters gets a WARNING | `KBM_LEDSAS_RABBITMQ_URL` | Percent-encode them: `urllib.parse.quote(value, safe='')` |
+| The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin |
+| `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies |
+| Every wrong-typed argument raises `errors.ArgumentTypeError` (a `TypeError` and a `ValueError`) | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` |
+| Part of a broker password with an unencoded `@`, `/`, `?` or `#` could appear in log lines of the previous release (see "Security") | A service that used such a password | Rotate it, and write it percent-encoded |
+
 ### Upgrade notes
 
 - **A broker URL whose credentials cannot be told apart from its host gets one WARNING; a future
@@ -145,13 +157,15 @@ or text. The
   percent-encoded path separator ...`: the name is literal and is stored as written, so never
   percent-decode `BlobRef.path` before using it as a local file path); a command body with a
   duplicate key or `NaN` / `Infinity` (`The command received is not standard JSON: ...`, one per
-  command; a future release dead-letters it on arrival); a `KBM_LEDSAS_BLOB_CONN_STRING` with a
-  space then `#` in a setting the storage client still reads (`KBM_LEDSAS_BLOB_CONN_STRING looks
+  command, also when it is retried; a future release dead-letters it on arrival); a
+  `KBM_LEDSAS_BLOB_CONN_STRING` with a space then `#` in a setting the storage client still reads
+  (`KBM_LEDSAS_BLOB_CONN_STRING looks
   like it carries an inline '# comment' ...`; a comment after the `AccountKey` or in the
   `BlobEndpoint` stops the start, as before). The path and name WARNINGs come once per process,
   the connection-string WARNING once at start. **Action:** remove the whitespace, the encoded
   separators and the comment; send standard JSON (unique keys, finite numbers).
-- **`BlobRef.copy()` (deprecated) is flagged by type checkers and logs one WARNING per process.**
+- **`BlobRef.copy()` (deprecated) is flagged by pyright in strict mode (and by mypy with
+  `--enable-error-code deprecated`) and logs one WARNING per process.**
   The first call logs `BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...})
   instead. ...`; it still works as before and emits no `DeprecationWarning`, so `-W error` and
   test settings that turn warnings into errors are not affected. A later release removes it.
@@ -162,13 +176,6 @@ or text. The
   result whose "error" value has the keys code, message and retryable, ...`): a caller that tells
   an error reply from a result by that shape takes it for a failure. **Action:** raise
   `errors.Permanent` or `errors.Retryable` to reply an error, or name the key otherwise.
-- **The test double `MockBlobOperations` checks the upload arguments as `ctx.blob` does; what
-  `ctx.blob` refuses but the test double accepted gets one WARNING, and a future release refuses
-  it.** A `path` that is not a string, an `overwrite` that is not a bool and `data` that is not
-  bytes are still accepted, with one WARNING per call and argument that names the argument and
-  never its value (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
-  (...)`). **Action:** fix the test that triggers the
-  WARNING.
 
 ### Added
 
@@ -240,7 +247,7 @@ or text. The
   a future release refuses it with a `TypeError`. Before, the transfer ran and each chunk logged a
   `Progress callback error (ignored)` WARNING. An exception raised inside a valid callback is still
   logged and ignored, and the transfer goes on. The in-memory test double `MockBlobOperations`
-  does the same. **Action:** pass a callable or `None`.
+  (internal, see below) does the same. **Action:** pass a callable or `None`.
 - `BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes` or
   `bytearray` still decode them into the URI (as UTF-8), as before, and now log one WARNING per
   process (`BlobRef: the URI was given as bytes or bytearray; ...`); a future release refuses them
@@ -296,8 +303,15 @@ or text. The
   `kbm_ledsas_sdk.runtime.context.TextValuedEnum`; `pyright --verifytypes kbm_ledsas_sdk
   --ignoreexternal` reports 100% type completeness (the module loggers and a few attributes are
   annotated).
-- The test double `MockBlobOperations` raises its argument errors before anything is stored, and
-  raises what `ctx.blob` raises for `upload_text` text that is not a `str`, an `upload_stream`
+- The in-memory test double `MockBlobOperations` is in an internal module
+  (`kbm_ledsas_sdk.transport.mock`, which may change in any release; see "Public vs Internal
+  modules" in the API reference). It now checks the upload arguments as `ctx.blob` does: a `path`
+  that is not a string, an `overwrite` that is not a bool and `data` that is not bytes are still
+  accepted, with one WARNING per process for each method and argument, which names the argument
+  and never its value (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
+  (...)`); a future release refuses them. It raises its argument errors before anything is
+  stored, and raises what `ctx.blob` raises for `upload_text` text that is not a `str`, an
+  `upload_stream`
   source that is not an async iterable or a chunk that is not bytes, and a `download_stream`
   `chunk_size` that is not a positive integer; a path with one leading `/` is accepted, as by
   `ctx.blob`.
@@ -314,6 +328,16 @@ or text. The
 
 ### Fixed
 
+- `ServiceApp.run()` called while an event loop is running (inside an `async def` function, or in
+  a notebook) is refused as before with a `RuntimeError`, but now before anything starts, with a
+  message that says to call it from synchronous code; if nothing catches it, it is one ERROR line
+  (`Usage error: ...`) and exit code 1 instead of a `Fatal error in ServiceApp` traceback.
+- A reply the broker refuses as larger than its `max_message_size` (possible when
+  `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is `0` or above the broker's limit) is replaced by one `Permanent`
+  error reply, so the caller is no longer left without a reply; the command is dead-lettered as
+  before.
+- When the broker cancels the service's command consumer (its queue was deleted, for example), the
+  AMQP client library's own WARNING about it is a DEBUG record now; the SDK's ERROR is unchanged.
 - `errors.SDKError(..., user_message=...)` (and a subclass of your own) raised by a handler now
   replies its `user_message`, as the reference says; it was replaced by the generic
   `UnexpectedError` text. It is still retried like any uncaught exception.
@@ -410,7 +434,8 @@ or text. The
 - Docs: the API reference's `upload_stream` example is keyed on `ctx.idempotency_key` with
   `overwrite=True`, so a retried command no longer fails with `ResourceExistsError`; the README's
   `my_service.py` and `send_command.py` and the API reference's complete programs, `replay_dlq.py`
-  included, pass `mypy --strict`; a health check that returns a falsy value shows a plain
+  included, pass `mypy --strict` and pyright in strict mode; a health check that returns a falsy
+  value shows a plain
   `unhealthy` (only a check that raised or timed out carries a reason); the start error for unset
   connection settings is quoted as written; the SDK's own argument refusals are `Permanent`, the
   same exception raised by your code is retried; the health endpoints start once the broker
@@ -436,6 +461,19 @@ or text. The
   does, so an image started without the env file accepts commands up to 1 MiB, not 16 MiB; `-e`
   overrides it. The release SBOM names the supplier of the SDK and of each dependency, and the
   Python version and platform its hashes were resolved for.
+- Docs: the API reference has a "ServiceApp" section with the signatures of the constructor, the
+  decorators and `run()`, which says to call `run()` from synchronous code; its "Generic Error
+  Messages" table says the caller of an `errors.SDKError` with a `user_message` sees that message;
+  the `BlobRef.copy()` note names the checkers that flag it; the logging rule says when its rules 5
+  and 6 apply. The README installs into a virtual environment, its minimal `Dockerfile` sets
+  `KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576` as the example's does, and its quickstart says what the
+  caller sees without a `user_message`. [COMPATIBILITY.md](COMPATIBILITY.md) names the `pamqp`
+  release each `aiormq` 7.2.x needs; `THIRD_PARTY_NOTICES.txt` names the dependencies that ship a
+  `NOTICE` file.
+- The example's `main.py` replaces a lone surrogate in the name (`"\ud800"` in the command's
+  JSON) with `?` before it echoes it, so the reply can be written; its `send_hello.py` prints its
+  header lines before an error line also when both go to one pipe; its tests no longer read its
+  README (the repository's own tests check it).
 
 ### Security
 

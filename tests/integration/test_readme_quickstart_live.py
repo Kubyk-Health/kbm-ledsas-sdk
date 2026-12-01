@@ -21,7 +21,10 @@ The README's shell block that starts RabbitMQ must also end when the
 container cannot start (its host port taken): checked with Docker, and
 skipped without it. The port is taken by a first container that the same
 Docker daemon publishes on it, so the check holds wherever the daemon binds
-its ports (on this host, or in a virtual machine or on another host).
+its ports (on this host, or in a virtual machine or on another host). Its two
+containers are named ``ledsas-quickstart-test-*``, or ``<prefix>-*`` with
+``LEDSAS_TEST_CONTAINER_PREFIX`` set (for a runner whose container names must
+start with a prefix of its own).
 """
 
 from __future__ import annotations
@@ -56,6 +59,8 @@ DEFAULT_BLOB_CONN_STRING = (
 )
 RABBITMQ_URL = os.environ.get("LEDSAS_TEST_RABBITMQ_URL") or DEFAULT_RABBITMQ_URL
 BLOB_CONN_STRING = os.environ.get("LEDSAS_TEST_BLOB_CONN_STRING") or DEFAULT_BLOB_CONN_STRING
+# Docker container names: [A-Za-z0-9][A-Za-z0-9_.-]* (the suffix adds "-<8 hex>-holder").
+CONTAINER_PREFIX = os.environ.get("LEDSAS_TEST_CONTAINER_PREFIX") or "ledsas-quickstart-test"
 README_EXCHANGE = "cmd.csv-processor.v1"
 README_QUEUE = "queue.csv-processor.v1"
 README_REPLY_EXCHANGE = 'f"reply-ex-quickstart-{uuid.uuid4().hex[:8]}"'
@@ -279,6 +284,11 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
     waiting for a log line that never comes."""
     if not _docker_available():
         pytest.skip("Docker is not available")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,180}", CONTAINER_PREFIX):
+        pytest.fail(
+            "LEDSAS_TEST_CONTAINER_PREFIX must start with a letter or digit and hold only "
+            f"letters, digits, '_', '.' and '-': {CONTAINER_PREFIX!r}"
+        )
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     quickstart = readme[readme.index("## Quickstart") : readme.index("### Send it a command")]
     block = re.search(r"^```bash\n(.*?)^```", quickstart, re.M | re.S).group(1)
@@ -289,7 +299,7 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
         [lines[start]] + [ln for ln in lines[start + 1 : end] if "azurite" not in ln]
     )
     image = re.search(r"\s(rabbitmq:[0-9][\w.-]*)", rabbit_and_wait).group(1)
-    name = f"ledsas-quickstart-test-{uuid.uuid4().hex[:8]}"
+    name = f"{CONTAINER_PREFIX}-{uuid.uuid4().hex[:8]}"
     holder = f"{name}-holder"
     try:
         # The port is taken through the daemon that runs the README's container: a

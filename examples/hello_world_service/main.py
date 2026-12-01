@@ -63,6 +63,9 @@ async def say_hello(ctx, req: dict) -> dict:
     # into the log message string (SDK_API_REFERENCE.md "Logging note" —
     # structured fields go in extra={...}).
     name = str(req.get("name") or "world")[:100]
+    # A JSON string may hold a lone surrogate ("\ud800"), which is not text: the
+    # reply could not be written. Replace each one with "?" before echoing it.
+    name = name.encode("utf-8", "replace").decode("utf-8")
     logger.info("Greeting requested", extra={"correlation_id": ctx.correlation_id})
     return {"greeting": f"hello {name}"}
 

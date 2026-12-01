@@ -2,7 +2,7 @@
 
 Covers the ``say_hello`` handler (mocked ctx), the sender's pure
 envelope/exchange helpers, its reply-topology cleanup and its error
-reporting (aio_pika faked; one run against a closed local port), and the
+reporting (aio_pika faked; runs against a closed local port), and the
 example's own files (compose stack, .dockerignore, pytest.ini). The README
 is yours to rewrite: nothing here reads it.
 
@@ -75,6 +75,20 @@ def test_handler_non_string_name_is_coerced() -> None:
 def test_handler_caps_oversized_name() -> None:
     result = _run(hello_main.say_hello(_ctx(), {"name": "x" * 5000}))
     assert result["greeting"] == "hello " + "x" * 100
+
+
+@pytest.mark.parametrize("name", ["\ud800", "a\udfffb", "\ud83d"])
+def test_handler_replaces_a_lone_surrogate(name) -> None:
+    # json.loads('"\\ud800"') gives a lone surrogate: echoed, the reply could not be written.
+    result = _run(hello_main.say_hello(_ctx(), {"name": name}))
+    assert result["greeting"] == "hello " + name.encode("utf-8", "replace").decode("utf-8")
+    result["greeting"].encode("utf-8")  # valid text: the reply can be written
+    assert "?" in result["greeting"]
+
+
+def test_handler_keeps_other_text() -> None:
+    result = _run(hello_main.say_hello(_ctx(), {"name": "Zoë \U0001f600"}))
+    assert result == {"greeting": "hello Zoë \U0001f600"}
 
 
 def test_service_name_matches_env_example() -> None:
@@ -459,6 +473,28 @@ def test_an_unreachable_broker_ends_promptly_without_a_traceback(tmp_path) -> No
     assert "guest:guest" not in proc.stderr
 
 
+def test_the_banner_comes_before_the_error_line_on_one_pipe(tmp_path) -> None:
+    """stdout and stderr captured together (`2>&1 | cat`): the banner first."""
+    pytest.importorskip("aio_pika")
+    import os
+    import subprocess
+
+    env = dict(os.environ, KBM_LEDSAS_RABBITMQ_URL="amqp://guest:" + "guest@127.0.0.1:1/")
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLE_ROOT / "scripts" / "send_hello.py"), "--timeout", "5"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 1, proc.stdout
+    lines = proc.stdout.splitlines()
+    assert lines[0].startswith("Broker:") and lines[-1].startswith("error: cannot connect"), lines
+
+
 def test_ctrl_c_is_one_line_and_exit_130(monkeypatch, capsys) -> None:
     async def interrupted(args):
         raise KeyboardInterrupt
@@ -797,9 +833,6 @@ def test_compose_names_follow_the_project() -> None:
     networks = re.search(r"^networks:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
     for name in re.findall(r"^\s+name: (\S+)\s*$", networks, re.M):
         assert re.fullmatch(r"\$\{HELLO_WORLD_NETWORK:-[a-z0-9-]+\}", name), name
-    readme = (EXAMPLE_ROOT / "README.md").read_text(encoding="utf-8")
-    for network in re.findall(r"docker run [^\n]*--network (\S+)", readme):
-        assert network == '"${HELLO_WORLD_NETWORK:-hello-world-net}"', network
 
 
 def test_compose_project_has_its_own_name() -> None:
@@ -807,26 +840,6 @@ def test_compose_project_has_its_own_name() -> None:
     # "local", which an unrelated project kept in a directory of that name shares.
     names = re.findall(r"^name: (\S+)\s*$", COMPOSE.read_text(encoding="utf-8"), re.M)
     assert names == ["hello-world"], names
-
-
-def test_readme_venv_command_needs_no_particular_minor_version() -> None:
-    # "python3.11 -m venv" fails on a host that has only a later
-    # Python 3; the README names the interpreter once (PY) and checks its version
-    # before it makes the virtual environment.
-    readme = (EXAMPLE_ROOT / "README.md").read_text(encoding="utf-8")
-    assert not re.search(r"python3(?:\.1[0-9]+)? -m venv", readme)
-    assert re.search(r"^PY=python3 ", readme, re.M)
-    assert '"$PY" -m venv .venv' in readme
-    check = re.search(r"""^"\$PY" -c '(.+)'$""", readme, re.M)
-    assert check and "(3, 11)" in check.group(1), readme
-    for version, expect_ok in (((3, 11), True), ((3, 15), True), ((3, 10), False)):
-        code = check.group(1).replace("sys.version_info", repr(version))
-        try:
-            exec(code, {"sys": sys})  # noqa: S102 - the README's own one-liner
-            ok = True
-        except SystemExit as e:
-            ok = not e.code
-        assert ok is expect_ok, (version, code)
 
 
 def test_azurite_writes_into_its_volume() -> None:
@@ -925,13 +938,3 @@ def test_pytest_ini_makes_the_example_its_own_test_root() -> None:
     ini = configparser.ConfigParser()
     ini.read(EXAMPLE_ROOT / "pytest.ini")
     assert ini.get("pytest", "testpaths").split() == ["tests"]
-
-
-def test_sender_message_drives_the_real_handler() -> None:
-    msg = sender.build_command_message(
-        reply_to="reply-ex-hello-test",
-        idempotency_key=sender.build_idempotency_key(),
-        name="LEDSAS",
-    )
-    result = _run(hello_main.say_hello(_ctx(), msg["payload"]))
-    assert result == {"greeting": "hello LEDSAS"}

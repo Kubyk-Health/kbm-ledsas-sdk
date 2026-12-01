@@ -24,10 +24,13 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 | `aiohttp` | `>=3.14.4,<4.0` (security floor) |
 | `cryptography` | `>=50.0.0` (security floor; transitive) |
 | `azure-core` | `>=1.38.0,<2.0` (security floor; also via `azure-storage-blob`) |
-| `aiormq` | `>=6.8.0,<8.0` (used directly) |
+| `aiormq` | `>=6.8.0,<8.0` (used directly; 7.2.4 at most while `pamqp` is below 5.0: see below) |
 | `pamqp` | `>=3.3.0,<5.0` (used directly) |
 
-pamqp is capped below 5.0 in 0.3.7; aiormq 7.2.5 and later need pamqp 5 and are not yet supported.
+pamqp is capped below 5.0 in 0.3.7, and that cap also holds `aiormq` at 7.2.4 or earlier: aiormq
+7.2.5 needs pamqp 5 and aiormq 7.2.6 needs pamqp 6, so neither installs with 0.3.7, although the
+declared range is `aiormq<8.0`. Asking pip for one of them fails with a resolution error that
+names pamqp. They are not yet supported.
 
 **The release SBOM.** Each GitHub Release carries a CycloneDX SBOM of the wheel's runtime
 dependency closure (`kbm_ledsas_sdk-<version>.cdx.json`), resolved with CPython 3.11 on Linux

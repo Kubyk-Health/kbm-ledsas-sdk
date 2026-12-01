@@ -21,11 +21,18 @@ health endpoints.
 
 ## Installation
 
+In a virtual environment (a current Python refuses `pip install` outside one):
+
 ```bash
+python3 -m venv .venv
+. .venv/bin/activate
 pip install kbm-ledsas-sdk
 ```
 
-Requires Python 3.11 or newer. From a clone: `pip install -e ".[dev]"`.
+Requires Python 3.11 or newer: if `python3 --version` prints an older version, use a newer
+interpreter in the first line (`python3.11 -m venv .venv`, for example). The quickstart below runs
+in a shell where this environment is active (`. .venv/bin/activate`). From a clone:
+`pip install -e ".[dev]"`.
 
 ## Quickstart
 
@@ -65,7 +72,8 @@ RESULTS_CONTAINER = "results"
 async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
     csv_uri = req.get("csv_uri")
     if not csv_uri:
-        # user_message is what the caller sees; the internal message goes to logs.
+        # The caller sees user_message, the log the first argument. With no user_message the
+        # caller sees the first argument too, or a generic text if KBM_LEDSAS_GENERIC_ERRORS=true.
         raise errors.Permanent(
             "Validation: csv_uri missing",
             user_message="csv_uri is required",
@@ -106,7 +114,8 @@ limits what the service's storage credential is used for; it does not authentica
 [API reference](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md#security-model).
 
 Run it against a local RabbitMQ and Azurite (the Azure Blob Storage emulator), from the directory
-where you saved `my_service.py`:
+where you saved `my_service.py`, in a shell where the virtual environment of "Installation" is
+active:
 
 ```bash
 # Both images pinned by tag and digest (Docker uses the digest): the same images on every machine.
@@ -139,8 +148,9 @@ at `http://127.0.0.1:8090/health` and `/ready`.
 
 ### Send it a command
 
-Save this as `send_command.py` and run it in a second shell with the same `export` lines
-while `my_service.py` runs. It creates the `test-container` and `results` containers, uploads
+Save this as `send_command.py` and run it with `python send_command.py` in a second shell, with
+the virtual environment active (`. .venv/bin/activate`) and the same `export` lines, while
+`my_service.py` runs. It creates the `test-container` and `results` containers, uploads
 `test-container/sample.csv`, publishes `ProcessCSV` to the exchange `cmd.csv-processor.v1` with a
 reply exchange of its own (bound for routing key `response`), prints the reply and deletes the
 reply exchange and queue (also on Ctrl+C or a kill). If an `export` line was not run in this
@@ -158,6 +168,7 @@ import signal
 import sys
 import uuid
 from datetime import UTC, datetime
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import aio_pika
@@ -245,8 +256,9 @@ async def main() -> None:
             read_timeout=10,
         )
         for name in ("test-container", "results"):
-            if not blobs.get_container_client(name).exists():
-                blobs.create_container(name)
+            container = blobs.get_container_client(name)
+            if not container.exists():
+                container.create_container()
         blobs.get_blob_client("test-container", "sample.csv").upload_blob(CSV, overwrite=True)
 
         correlation_id = str(uuid.uuid4())
@@ -257,6 +269,7 @@ async def main() -> None:
             f"{reply_exchange}-q", durable=True, arguments={"x-expires": (WAIT + 60) * 1000}
         )
         rx = None
+        reply: dict[str, Any] | None = None
         try:
             rx = await channel.declare_exchange(
                 reply_exchange, aio_pika.ExchangeType.TOPIC, durable=True, auto_delete=True
@@ -288,8 +301,9 @@ async def main() -> None:
                 async with rq.iterator(timeout=WAIT) as replies:
                     async for message in replies:
                         async with message.process():
-                            reply = json.loads(message.body)
-                        if reply["envelope"].get("correlation_id") == correlation_id:
+                            received: dict[str, Any] = json.loads(message.body)
+                        if received["envelope"].get("correlation_id") == correlation_id:
+                            reply = received
                             break
             except TimeoutError:
                 sys.exit(
@@ -301,9 +315,12 @@ async def main() -> None:
             await rq.delete(if_unused=False, if_empty=False)
             if rx is not None:
                 await rx.delete()
+    if reply is None:  # the reply queue went away before the reply came
+        sys.exit("error: the reply queue was closed before the reply arrived")
     failure = reply["payload"].get("error")
     if isinstance(failure, dict) and {"code", "message", "retryable"} <= failure.keys():
-        sys.exit(f"error: {printable(failure['code'])}: {printable(failure['message'])}")
+        fields = cast(dict[str, object], failure)  # a JSON object: its keys are str
+        sys.exit(f"error: {printable(fields['code'])}: {printable(fields['message'])}")
     print(printable(reply["payload"]))  # {'result_uri': 'azblob://results/result-...json'}
 
 
@@ -373,6 +390,9 @@ LABEL org.opencontainers.image.title="" \
       org.opencontainers.image.documentation="" \
       org.opencontainers.image.source="" \
       org.opencontainers.image.vendor=""
+# Commands up to 1 MiB, as in the quickstart (the default, 16 MiB, lets ten parsed commands take
+# about 4 GiB of memory): `docker run -e` or `--env-file` overrides it.
+ENV KBM_LEDSAS_MAX_PAYLOAD_BYTES=1048576
 WORKDIR /app
 USER root
 # /app and the code stay root's: the service cannot change them.
@@ -405,9 +425,9 @@ CMD ["python", "my_service.py"]
 - A failed start (for example the broker not reachable) exits with code 1 and is not retried: run
   the service under a restart policy (`docker run --restart on-failure`, Compose
   `restart: on-failure`, Kubernetes `restartPolicy`).
-- Under a memory limit, lower `KBM_LEDSAS_MAX_PAYLOAD_BYTES` (for example `1048576`; send large data
-  as blob references) or `KBM_LEDSAS_PREFETCH`: the defaults allow about 4 GiB of parsed command
-  bodies, and a start under a smaller limit logs a WARNING.
+- Under a memory limit, keep `KBM_LEDSAS_MAX_PAYLOAD_BYTES` low (the image above sets `1048576`;
+  send large data as blob references) or lower `KBM_LEDSAS_PREFETCH`: the defaults allow about
+  4 GiB of parsed command bodies, and a start under a smaller limit logs a WARNING.
 
 **Pin the base image by digest yourself.** To build the same image every time, ask the registry
 which image the tag names now and put its digest in the `FROM` line:

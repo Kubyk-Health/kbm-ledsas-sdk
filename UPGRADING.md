@@ -11,6 +11,18 @@ changes is mostly in the logs: some records change level or text, and the SDK no
 refuse (this release still accepts it). Each change is listed below with what to do; the
 [CHANGELOG](CHANGELOG.md) has the full list.
 
+In short:
+
+| Change | Who is affected | Action |
+|---|---|---|
+| Some SDK log records change level or text | Log alerts and log searches on those records | Check them against "Log records that change" |
+| New WARNINGs for values a future release refuses | A service that logs one of them after the upgrade | Fix the value the WARNING names ("WARNINGs for values a future release refuses") |
+| A broker user name or password with unencoded `@`, `/`, `?`, `#`, quotes, brackets or control characters gets a WARNING | `KBM_LEDSAS_RABBITMQ_URL` | Percent-encode them ("Configuration") |
+| The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin (checklist, step 1) |
+| `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies ("Error replies") |
+| Every wrong-typed argument raises `errors.ArgumentTypeError` | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` ("Blob calls") |
+| The base image of this release is `0.3.7-current` | Container builds | Build on it; with a digest pin, change the digest too ("Containers") |
+
 ### Checklist
 
 1. Upgrade with `pip install -U --upgrade-strategy eager kbm-ledsas-sdk==0.3.7`, and raise any pin
@@ -142,7 +154,7 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   character in its user name or password. The URL is used ...`), which names no part of the URL.
   **Action:** `urllib.parse.quote(value, safe='')` encodes all of them.
 - **A `progress_callback` that is neither `None` nor callable** (`upload_stream`,
-  `download_stream`, and the test double `MockBlobOperations`) is ignored, with one WARNING per
+  `download_stream`) is ignored, with one WARNING per
   process and call before anything is sent to or read from storage; a future release refuses it
   with a `TypeError`. **Action:** pass a callable or `None`.
 - **`BlobRef.from_uri()`, `BlobRef(uri=...)` and `BlobRef.model_validate()` given `bytes`** are
@@ -171,23 +183,27 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   **Action:** never percent-decode `BlobRef.path` before using it as a local file path, and do not
   write such names.
 - **A command body with a duplicate key or `NaN` / `Infinity`** is processed as before (the last
-  of two equal keys wins), with one WARNING per command (`The command received is not standard
-  JSON: ...`), which names no key and no value; a future release dead-letters it on arrival.
+  of two equal keys wins), with one WARNING per command, also when it is retried (`The command
+  received is not standard JSON: ...`), which names no key and no value; a future release dead-letters it on arrival.
   **Action:** send standard JSON (unique keys, finite numbers).
 - **A `KBM_LEDSAS_BLOB_CONN_STRING` with an inline `# comment`** (a space then `#`) in a setting
   the storage client still reads (`...;EndpointSuffix=core.windows.net # prod`) starts as before,
   with one WARNING (`KBM_LEDSAS_BLOB_CONN_STRING looks like it carries an inline '# comment'
   ...`); a comment after the `AccountKey` or in the `BlobEndpoint` stops the start, as in 0.3.6.
   **Action:** put comments on their own line.
-- **`BlobRef.copy()` (deprecated)** works as before; type checkers now flag it (`deprecated`), and
-  its first call logs one WARNING per process (`BlobRef.copy() is deprecated: use
+- **`BlobRef.copy()` (deprecated)** works as before. pyright in strict mode now flags it, and so
+  does mypy with `--enable-error-code deprecated` (`mypy --strict` alone does not); its first call logs one WARNING per process (`BlobRef.copy() is deprecated: use
   ref.model_copy(update={'uri': ...}) instead. ...`). It emits no `DeprecationWarning`, so `-W
   error` is not affected; a later release removes it. **Action:** call
   `ref.model_copy(update={"uri": ...})`.
-- **The test double `MockBlobOperations` given an argument `ctx.blob` refuses** (a `path` that is
-  not a string, an `overwrite` that is not a bool, `data` that is not bytes) accepts it, as before,
-  with one WARNING per call and argument that names the argument, never its value
-  (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses (...)`). **Action:** fix the test that triggers the WARNING.
+- **The in-memory test double `MockBlobOperations`** is in an internal module
+  (`kbm_ledsas_sdk.transport.mock`; see "Public vs Internal modules" in the API reference), which
+  may change in any release: this guide asks nothing of code that uses it. Given an upload
+  argument that `ctx.blob` refuses (a `path` that is not a string, an `overwrite` that is not a
+  bool, `data` that is not bytes), it accepts it, as before, with one WARNING per process for each
+  method and argument (`MockBlobOperations.upload_bytes accepted an argument that ctx.blob refuses
+  (...)`); a future release refuses it. Its other 0.3.7 changes are in the
+  [CHANGELOG](CHANGELOG.md).
 - Not a future refusal, but new: one WARNING per process when a command's AMQP `reply_to` message
   property differs from `envelope.reply_to`. The reply goes to `envelope.reply_to`, as before.
 - Not a future refusal, but new: one WARNING per process for each command name and version whose
@@ -262,14 +278,6 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   `ServiceApp(service_name=...)`. A value of the right type that is out of range is still a
   `ValueError`. **Action:** catch `errors.ArgumentTypeError` in new code. An exception inside a valid `progress_callback` is still logged and ignored (a
   `progress_callback` that is not callable: see "WARNINGs for values a future release refuses").
-- **The test double `MockBlobOperations`** downloads an upload by its plain
-  `azblob://<container>/<path>` URI too (the latest upload to that path); each upload is still
-  stored under one key of `mock.blobs`, its versioned URI, so `len(mock.blobs)` counts as before.
-  An upload with `overwrite=False` is refused only when a blob with that exact path is stored
-  (0.3.6 also refused `a` once `ab` was stored). Its upload argument errors are now raised before
-  anything is stored, and it raises what `ctx.blob` raises for `upload_text` text that is not a
-  `str`, an `upload_stream` source or chunk of another type and a `download_stream` `chunk_size`
-  that is not a positive integer; a path with one leading `/` is accepted, as by `ctx.blob`.
 
 ### Type checking
 

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 import tomllib
 from pathlib import Path
@@ -1082,6 +1083,41 @@ def test_example_readme_names_the_port_variables_and_the_handler_timeout():
     assert "KBM_LEDSAS_HANDLER_TIMEOUT" in run
 
 
+def test_example_readme_venv_command_needs_no_particular_minor_version():
+    # "python3.11 -m venv" fails on a host that has only a later Python 3; the README
+    # names the interpreter once (PY) and checks its version before it makes the
+    # virtual environment. (Moved from the example's own tests: they never read its README.)
+    assert not re.search(r"python3(?:\.1[0-9]+)? -m venv", EXAMPLE_README)
+    assert re.search(r"^PY=python3 ", EXAMPLE_README, re.M)
+    assert '"$PY" -m venv .venv' in EXAMPLE_README
+    check = re.search(r"""^"\$PY" -c '(.+)'$""", EXAMPLE_README, re.M)
+    assert check and "(3, 11)" in check.group(1), EXAMPLE_README
+    for version, expect_ok in (((3, 11), True), ((3, 15), True), ((3, 10), False)):
+        code = check.group(1).replace("sys.version_info", repr(version))
+        try:
+            exec(code, {"sys": sys})  # noqa: S102 - the README's own one-liner
+            ok = True
+        except SystemExit as e:
+            ok = not e.code
+        assert ok is expect_ok, (version, code)
+
+
+def test_example_readme_docker_run_uses_the_compose_network_variable():
+    # The compose file names its network from HELLO_WORLD_NETWORK; a `docker run
+    # --network` in the README must name the same one. (Moved from the example's tests.)
+    networks = re.findall(r"docker run [^\n]*--network (\S+)", EXAMPLE_README)
+    for network in networks:
+        assert network == '"${HELLO_WORLD_NETWORK:-hello-world-net}"', network
+
+
+def test_the_example_tests_never_read_its_readme():
+    # A copy of the example rewrites its README: its own tests must pass with any README.
+    tests = read("examples/hello_world_service/tests/test_hello_world.py")
+    assert "README" not in tests.replace(
+        "The README\nis yours to rewrite: nothing here reads it.", ""
+    )
+
+
 def test_example_readme_states_what_the_base_image_ships():
     """The base image keeps setuptools, wheel and ensurepip; removing pip does not
     remove every way to install, so the README says to install at build time and
@@ -1711,13 +1747,12 @@ def test_readme_send_command_prints_reply_texts_escaped():
     send = section(section(README, "Quickstart"), "Send it a command", level=3)
     code = re.search(r"^```python\n(.*?)^```", send, re.M | re.S).group(1)
     assert (
-        "sys.exit(f\"error: {printable(failure['code'])}: {printable(failure['message'])}\")"
-        in code
+        "sys.exit(f\"error: {printable(fields['code'])}: {printable(fields['message'])}\")" in code
     )
     assert 'print(printable(reply["payload"]))' in code
     # no reply field reaches the terminal unescaped
     for m in re.finditer(
-        r"\{([^{}]*\b(?:error|failure|reply|payload)(?:\.get\(|\[)[^{}]*)\}", code
+        r"\{([^{}]*\b(?:error|failure|fields|reply|payload)(?:\.get\(|\[)[^{}]*)\}", code
     ):
         assert m.group(1).startswith("printable("), m.group(0)
     start = code.index("def printable(")
@@ -1732,3 +1767,54 @@ def test_the_release_notes_name_the_dev_extra_floors():
     for name in ("pytest", "pytest-asyncio"):
         [floor] = [d for d in dev if re.fullmatch(rf"{re.escape(name)}>=[0-9.]+", d)]
         assert f"`{floor}`" in entry, floor
+
+
+# --------------------------------------------------------------------------- #
+# Workflow timeouts, the example's tests, the live Docker test's container names
+# --------------------------------------------------------------------------- #
+def _workflow_jobs(text: str) -> dict[str, str]:
+    """{job id: its block} of a workflow's top-level ``jobs:`` mapping."""
+    body = re.search(r"^jobs:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):[ \t]*\n", body, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
+
+
+def test_every_workflow_job_has_a_timeout():
+    # A hung step (a broker that never answers, a stuck download) must not hold a runner
+    # for GitHub's 6-hour default.
+    workflows = sorted((ROOT / ".github" / "workflows").glob("*.yml"))
+    assert len(workflows) >= 6
+    for path in workflows:
+        jobs = _workflow_jobs(path.read_text(encoding="utf-8"))
+        assert jobs, path.name
+        for job, block in jobs.items():
+            m = re.search(r"^    timeout-minutes: ([0-9]+)\s*$", block, re.M)
+            assert m and 0 < int(m.group(1)) <= 60, (path.name, job)
+
+
+def test_the_example_tests_have_no_two_identical_tests():
+    import ast
+
+    source = read("examples/hello_world_service/tests/test_hello_world.py")
+    bodies: dict[str, str] = {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+            body = ast.dump(ast.Module(body=node.body, type_ignores=[]))
+            assert body not in bodies, (node.name, bodies.get(body))
+            bodies[body] = node.name
+
+
+def test_the_live_docker_test_takes_its_container_prefix_from_the_environment():
+    # A runner whose container names must start with its own prefix sets one variable
+    # instead of deselecting the test.
+    live = read("tests/integration/test_readme_quickstart_live.py")
+    assert (
+        'CONTAINER_PREFIX = os.environ.get("LEDSAS_TEST_CONTAINER_PREFIX") or '
+        '"ledsas-quickstart-test"'
+    ) in live
+    assert 'name = f"{CONTAINER_PREFIX}-{uuid.uuid4().hex[:8]}"' in live
+    assert "ledsas-quickstart-test-{" not in live
+    text = " ".join(read("CONTRIBUTING.md").split())
+    assert (
+        "set `LEDSAS_TEST_CONTAINER_PREFIX`" in text and "the names are then `<prefix>-*`" in text
+    )

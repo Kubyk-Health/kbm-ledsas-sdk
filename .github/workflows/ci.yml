@@ -17,6 +17,7 @@ jobs:
   test:
     name: test (py${{ matrix.python-version }}${{ matrix.aio-pika == '9' && ', aio-pika 9' || '' }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -80,6 +81,7 @@ jobs:
   integration:
     name: integration (live RabbitMQ)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       # The Azurite image of examples/hello_world_service/deploy/local, pinned by digest
       # (started in a step: a service container cannot take Azurite's arguments).
@@ -126,6 +128,7 @@ jobs:
   build:
     name: build distribution
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

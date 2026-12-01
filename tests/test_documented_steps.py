@@ -497,7 +497,7 @@ def test_each_skipped_number_has_its_own_line():
     [
         "**A storage connection string with an unmatched quote that the storage client still reads**",
         "**A blob URI or upload path that ends with whitespace**",
-        "**The test double `MockBlobOperations` given an argument `ctx.blob` refuses**",
+        "**The in-memory test double `MockBlobOperations`** is in an internal module",
         "handler returns a result shaped like an error reply",
         "**Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`**",
         "`amqp://***:***@<host withheld>`",
@@ -533,7 +533,7 @@ def test_the_upcoming_refusals_stay_warnings_in_this_release():
         "**A command body with a duplicate key or `NaN` / `Infinity`**",
         "`The command received is not standard JSON: ...`",
         "**A `KBM_LEDSAS_BLOB_CONN_STRING` with an inline `# comment`**",
-        "**`BlobRef.copy()` (deprecated)** works as before; type checkers now flag it",
+        "**`BlobRef.copy()` (deprecated)** works as before. pyright in strict mode now flags it",
     ],
 )
 def test_the_upgrade_guide_names_the_new_upcoming_refusals(line):
@@ -612,3 +612,117 @@ def test_the_readme_says_which_log_record_carries_the_deployment_id():
         line for line in README.splitlines() if line.startswith("| `KBM_LEDSAS_DEPLOYMENT_ID`")
     )
     assert "and on the start log record (`Starting <service> service`; other records do not" in row
+
+
+# --------------------------------------------------------------------------- #
+# The installation, the quickstart, the notes and the reference (0.3.7 docs)
+# --------------------------------------------------------------------------- #
+def test_the_installation_makes_a_virtual_environment():
+    # A current Python refuses a bare pip install outside a virtual environment (PEP 668).
+    block = re.search(r"^```bash\n(.*?)^```", section(README, "Installation"), re.M | re.S)
+    assert block and block.group(1).splitlines() == [
+        "python3 -m venv .venv",
+        ". .venv/bin/activate",
+        "pip install kbm-ledsas-sdk",
+    ], block
+    text = flat(section(README, "Quickstart"))
+    assert 'in a shell where the virtual environment of "Installation" is active' in text
+    assert "with the virtual environment active (`. .venv/bin/activate`)" in text
+
+
+def test_the_quickstart_says_what_the_caller_sees_without_a_user_message():
+    # With KBM_LEDSAS_GENERIC_ERRORS unset, the first argument reaches the caller.
+    service = re.search(r"^```python\n(.*?)^```", section(README, "Quickstart"), re.M | re.S).group(
+        1
+    )
+    comment = flat(" ".join(ln.strip().lstrip("# ") for ln in service.splitlines() if "# " in ln))
+    assert (
+        "The caller sees user_message, the log the first argument. With no user_message the "
+        "caller sees the first argument too, or a generic text if KBM_LEDSAS_GENERIC_ERRORS=true."
+    ) in comment
+    assert "the internal message goes to logs" not in service
+
+
+def test_the_upgrade_guide_and_the_notes_open_with_a_short_table():
+    # The actions first, the detail after.
+    for text in (
+        section(read("UPGRADING.md"), "Upgrading to 0.3.7"),
+        section(read("CHANGELOG.md"), "[0.3.7]"),
+    ):
+        head = text.split("###", 1)[0]
+        assert "| Change | Who is affected | Action |" in head, head[:300]
+        rows = [
+            ln for ln in head.splitlines() if ln.startswith("| ") and not ln.startswith("| Change")
+        ]
+        assert len(rows) >= 6, rows
+
+
+def test_the_test_double_is_documented_as_internal_without_an_action():
+    # The API reference calls kbm_ledsas_sdk.transport.* internal, so the notes ask
+    # nothing of code that uses the test double, and its WARNING comes once per process for each
+    # method and argument.
+    for rel in ("UPGRADING.md", "CHANGELOG.md"):
+        text = read(rel)
+        if rel == "CHANGELOG.md":
+            text = section(text, "[0.3.7]")
+        bullets = re.split(r"\n(?=- )", text)
+        mock = [b for b in bullets if "MockBlobOperations" in b]
+        assert mock, rel
+        for b in mock:
+            # an Action for ctx.blob that also names the test double, as internal
+            assert "**Action:**" not in b or "MockBlobOperations` (internal" in flat(b), (
+                rel,
+                b[:200],
+            )
+        joined = flat("\n".join(mock))
+        assert "kbm_ledsas_sdk.transport.mock" in joined, rel
+        assert "one WARNING per process for each method and argument" in joined, rel
+        assert "one WARNING per call and argument" not in flat(text), rel
+    notes = section(read("CHANGELOG.md"), "[0.3.7]")
+    assert "MockBlobOperations" not in section(notes, "Upgrade notes", level=3)
+    assert "`kbm_ledsas_sdk.transport.*`" in API_REF and "may change or go" in flat(API_REF)
+
+
+def test_the_deprecation_note_names_the_checkers_that_flag_it():
+    # mypy --strict alone does not report a deprecated call.
+    for text in (flat(read("UPGRADING.md")), flat(read("CHANGELOG.md")), flat(API_REF)):
+        assert "--enable-error-code deprecated" in text
+    assert "type checkers now flag it (`deprecated`)" not in flat(read("UPGRADING.md"))
+
+
+def test_the_non_standard_json_warning_is_once_per_command_also_on_a_retry():
+    # A retry of the same command does not log the WARNING again.
+    assert "one WARNING per command, also when it is retried" in flat(read("UPGRADING.md"))
+    assert "one per command, also when it is retried" in flat(
+        section(read("CHANGELOG.md"), "[0.3.7]")
+    )
+    assert "a retry or another delivery of the same command" in flat(API_REF)
+
+
+def test_compatibility_names_the_pamqp_release_each_aiormq_needs():
+    # aiormq 7.2.5 needs pamqp 5, 7.2.6 pamqp 6: the pamqp cap holds aiormq at 7.2.4.
+    text = flat(read("COMPATIBILITY.md"))
+    assert "aiormq 7.2.5 needs pamqp 5 and aiormq 7.2.6 needs pamqp 6" in text
+    assert "7.2.4 at most while `pamqp` is below 5.0" in text
+    assert "aiormq 7.2.5 and later need pamqp 5" not in text
+
+
+def test_the_reference_has_a_servicapp_section_with_signatures():
+    # The constructor, the decorators and run(), with the calling context of run().
+    text = section(API_REF, "ServiceApp")
+    for heading in (
+        "### `ServiceApp(service_name: str)`",
+        '### `@app.handler(command_name: str, version: str = "1.0")`',
+        "### `@app.liveness_check(name: str, timeout: float | None = None)`",
+        "### `@app.readiness_check(name: str, timeout: float | None = None)`",
+        "### `run() -> None`",
+    ):
+        assert heading in text, heading
+    assert "it raises `RuntimeError` and starts nothing" in flat(text)
+
+
+def test_the_generic_error_table_names_the_user_message_exception():
+    # An SDKError with a user_message replies the user_message.
+    row = next(ln for ln in API_REF.splitlines() if ln.startswith("| `UnexpectedError` |"))
+    assert "always sees" not in row
+    assert "unless the exception is an `errors.SDKError`" in row and "`user_message`" in row
