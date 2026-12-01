@@ -1296,9 +1296,12 @@ def unwatch_broker_outages(watcher: Any) -> None:
 def broker_record_reported(kind: str, connection: Any) -> bool:
     """True when a transport reports, in the SDK's own records, the event a
     client-library record about ``connection`` describes: ``"close"`` (the
-    broker closed the connection; the SDK logs its own WARNING for it) or
+    broker closed the connection; the SDK logs its own WARNING for it),
     ``"reconnect"`` (a reconnect attempt during an outage the SDK has
-    reported and not yet reported as over). Never raises."""
+    reported and not yet reported as over) or ``"consumer_cancel"`` (the
+    broker cancelled a consumer; ``connection`` is then the record's
+    ``(consumer tag, channel)`` pair, and the SDK logs its own ERROR for a
+    cancel of its command consumer). Never raises."""
     try:
         watchers = list(_broker_outage_watchers)
     except Exception:  # pragma: no cover - a set changed while copied

@@ -3,6 +3,7 @@ Consumes LEDSAS commands from RabbitMQ.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -455,7 +456,8 @@ def _refuse_non_command_envelope(data: Any) -> None:
     raise _RejectOnArrivalError
 
 
-# Said (one WARNING per command) for a command body that is not standard
+# Said (one WARNING per command, not per delivery: see
+# AMQPConsumer._warn_non_standard_once) for a command body that is not standard
 # JSON (RFC 8259) but that earlier releases processed: an object with a
 # duplicate key (only its last value is kept, so a component that keeps the
 # first one reads another command) or a NaN / Infinity number. The command
@@ -587,6 +589,15 @@ class AMQPConsumer:
     # note_channel_closed), oldest first, at most _ACK_TIMED_OUT_KEPT.
     _ack_timed_out: "OrderedDict[str, None] | None" = None
     _ACK_TIMED_OUT_KEPT = 10_000
+    # The commands already warned about as not standard JSON (see
+    # _warn_non_standard_once): message_id plus a digest of the body, so a
+    # redelivery of the same command (a retry, a delivery the broker took
+    # back) is not warned about again, while another command that reuses
+    # the message_id with another body is. Least recently warned first out,
+    # at most _NON_STANDARD_WARNED_KEPT (a key evicted after that many
+    # other such commands is warned about again).
+    _non_standard_warned: "OrderedDict[tuple[str, bytes], None] | None" = None
+    _NON_STANDARD_WARNED_KEPT = 10_000
     # Closes of the consumer channel by the broker at its consumer_timeout.
     consumer_timeout_closes: int = 0
     # The identity fields (see _command_fields) of each command held in
@@ -976,6 +987,34 @@ class AMQPConsumer:
         del self._ack_timed_out[message_id]
         return True
 
+    def _warn_non_standard_once(
+        self, message: AbstractIncomingMessage, command: Command, problems: "list[str]"
+    ) -> None:
+        """The WARNING for a command body that is not standard JSON, once
+        per command: a later delivery of the same command (same message_id,
+        same body: a retry, or a delivery the broker took back and delivered
+        again) is not warned about again in this process. Bounded (see
+        ``_NON_STANDARD_WARNED_KEPT``)."""
+        body = message.body if isinstance(message.body, (bytes, bytearray)) else b""
+        key = (
+            command.envelope.message_id,
+            hashlib.blake2b(bytes(body), digest_size=16).digest(),
+        )
+        warned = self._non_standard_warned
+        if warned is None:
+            warned = self._non_standard_warned = OrderedDict()
+        if key in warned:
+            warned.move_to_end(key)
+            return
+        while len(warned) >= self._NON_STANDARD_WARNED_KEPT:
+            warned.popitem(last=False)
+        warned[key] = None
+        logger.warning(
+            NON_STANDARD_JSON_WARNING_TEXT,
+            "; ".join(problems),
+            extra={**_delivery_fields(message), **_command_fields(command.envelope)},
+        )
+
     def _hold(self, message_id: str, message: AbstractIncomingMessage, envelope: Any) -> None:
         """Keep ``message`` as the pending delivery of the command
         ``message_id`` and remember the command's identity fields."""
@@ -1105,12 +1144,9 @@ class AMQPConsumer:
                 self._note_body_read(time.perf_counter() - read_started, len(message.body))
             problems = non_standard.problems()
             if problems:
-                # Processed as earlier releases did, with one WARNING.
-                logger.warning(
-                    NON_STANDARD_JSON_WARNING_TEXT,
-                    "; ".join(problems),
-                    extra={**_delivery_fields(message), **_command_fields(command.envelope)},
-                )
+                # Processed as earlier releases did, with one WARNING per
+                # command (not per delivery: a retry does not repeat it).
+                self._warn_non_standard_once(message, command, problems)
 
             message_id = command.envelope.message_id
             _warn_amqp_reply_to_once(message, command)

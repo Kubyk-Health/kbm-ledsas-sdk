@@ -12,6 +12,7 @@ import re
 import socket
 import ssl
 from collections.abc import AsyncIterator
+from typing import NoReturn
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import aio_pika
@@ -51,7 +52,12 @@ from kbm_ledsas_sdk.runtime.security import (
 from kbm_ledsas_sdk.runtime.security import (
     url_heartbeat as _url_heartbeat,
 )
-from kbm_ledsas_sdk.transport.base import DeliveryLost, Transport, TransportUnavailable
+from kbm_ledsas_sdk.transport.base import (
+    ERROR_REPLY_SENT,
+    DeliveryLost,
+    Transport,
+    TransportUnavailable,
+)
 from kbm_ledsas_sdk.utils import amqp_text as _amqp_text
 from kbm_ledsas_sdk.utils.logging import (
     _command_fields,
@@ -175,6 +181,12 @@ def _publish_error_text(error: BaseException) -> str:
     become ``***:***``, as in every other record that names the broker."""
     text = _OBJECT_REPR.sub(r"<\1>", str(error))
     return _URL_USERINFO.sub(r"\1***:***@", text)[:300]
+
+
+def _broker_refused_message_size(error: BaseException) -> bool:
+    """The broker refused a publish as larger than its max_message_size
+    (PRECONDITION_FAILED, which closes only that publish's channel)."""
+    return type(error).__name__ == "ChannelPreconditionFailed" and "message size" in str(error)
 
 
 def _describe_error(error: BaseException) -> str:
@@ -375,6 +387,7 @@ class DirectTransport(Transport):
         connect_timeout: float = 15.0,
         heartbeat: int | None = 60,
         publish_channels: int = 4,
+        generic_errors: bool = False,
     ):
         """
         Initialize Direct transport.
@@ -410,6 +423,9 @@ class DirectTransport(Transport):
             publish_channels: How many open channels the publisher keeps
                 for replies and status updates (the handler concurrency,
                 KBM_LEDSAS_CONCURRENCY; at least 1).
+            generic_errors: KBM_LEDSAS_GENERIC_ERRORS: the error reply sent
+                in place of a reply the broker refused as too large (see
+                ``send_response``) carries the generic Permanent text.
         """
         # Held so that no display path (repr of the transport's attributes,
         # pprint, rich.inspect) shows the credentials; see RedactedStr.
@@ -424,6 +440,7 @@ class DirectTransport(Transport):
         self.max_payload_bytes = max_payload_bytes
         self.connect_timeout = connect_timeout
         self.publish_channels: int = max(1, int(publish_channels))
+        self.generic_errors = generic_errors is True
 
         # AMQP components (initialized in start())
         self.connection: aio_pika.Connection | None = None
@@ -917,6 +934,10 @@ class DirectTransport(Transport):
 
         Returns:
             bool: True if published (or skipped), False on publish failure.
+            ``ERROR_REPLY_SENT`` (falsy) when the broker refused the reply
+            as larger than its max_message_size and one Permanent error
+            reply was sent in its place: the caller has its one reply, and
+            the command is dead-lettered.
 
         Raises:
             RuntimeError: If transport not started
@@ -968,16 +989,7 @@ class DirectTransport(Transport):
             )
             return True
         except asyncio.CancelledError as e:
-            # The client library cancels a publish still waiting for the
-            # broker when the connection is closed under it (a heartbeat
-            # timeout while the broker was frozen). Unless this task itself
-            # is being cancelled, that is a reply lost with the connection.
-            task = asyncio.current_task()
-            if (task is not None and task.cancelling()) or not (
-                self._broker_connection_lost or self._connection_down()
-            ):
-                raise
-            await self._reply_lost(response, exchange_name, e)
+            await self._reply_cancelled(response, exchange_name, e)
         except Exception as e:
             if self._unreachable_at_shutdown(e):
                 # Shutdown in progress and the broker cannot be reached (or
@@ -1007,6 +1019,16 @@ class DirectTransport(Transport):
                 return False
             if self._reply_lost_with_connection(e, response.envelope.message_id):
                 await self._reply_lost(response, exchange_name, e)
+            if _broker_refused_message_size(e) and await self._reply_error_in_place(
+                response, exchange_name, e
+            ):
+                # The broker refused the reply as larger than its
+                # max_message_size: one Permanent error reply went in its
+                # place (logged once, ERROR), so the caller has its one
+                # reply; the command is dead-lettered, as for a result over
+                # KBM_LEDSAS_MAX_PAYLOAD_BYTES. (Transport.send_response
+                # documents this falsy sentinel next to its bool results.)
+                return ERROR_REPLY_SENT  # type: ignore[return-value]
             self.reply_publish_failures += 1
             # Point the operator at the actual cause:
             # - unroutable return (Basic.Return): the exchange exists but
@@ -1088,6 +1110,89 @@ class DirectTransport(Transport):
                 },
             )
             return False
+
+    async def _reply_error_in_place(
+        self, response: Response, exchange_name: str, refusal: BaseException
+    ) -> bool:
+        """The broker refused ``response`` as larger than its
+        max_message_size (``KBM_LEDSAS_MAX_PAYLOAD_BYTES`` is 0 or above the
+        broker's limit, so the SDK's own check let it through): publish one
+        small Permanent error reply in its place, as for a result over
+        ``KBM_LEDSAS_MAX_PAYLOAD_BYTES``, and log that once (ERROR). True
+        when it was published; False when it could not be published either
+        (the refusal is then reported as a failed reply publish, as before).
+        Raises ``DeliveryLost`` when the connection was lost meanwhile."""
+        envelope = response.envelope
+        detail = (
+            "returned a result too large to send as a reply (the AMQP broker "
+            "refused it as larger than its max_message_size). Store a large "
+            "result in blob storage and return its reference"
+        )
+        message = f"Handler for {envelope.name} {detail}"
+        if self.generic_errors:
+            from kbm_ledsas_sdk.runtime.handler import GENERIC_ERROR_MESSAGES
+
+            message = GENERIC_ERROR_MESSAGES.get("Permanent", message)
+        error_reply = Response(
+            envelope=envelope,
+            payload={"error": {"code": "Permanent", "message": message, "retryable": False}},
+        )
+        publisher = self.publisher
+        if publisher is None:  # pragma: no cover - checked by send_response
+            return False
+        try:
+            await publisher.publish_response(
+                response=error_reply,
+                exchange_name=exchange_name,
+                routing_key="response",
+            )
+        except asyncio.CancelledError as e:
+            # As for the first publish: a cancel by the client library while
+            # the connection closes is a reply lost with the connection
+            # (DeliveryLost); a cancel of this task propagates.
+            await self._reply_cancelled(response, exchange_name, e)
+        except Exception as e:  # noqa: BLE001 - reported by the caller
+            if self._reply_lost_with_connection(e, envelope.message_id):
+                await self._reply_lost(response, exchange_name, e)
+            logger.debug(
+                "The error reply in place of a reply the broker refused as "
+                "too large was not sent either (%s)",
+                type(e).__name__,
+                extra=_command_fields(envelope),
+            )
+            return False
+        refusal_text = _publish_error_text(refusal)
+        logger.error(
+            "Handler for %s %s %s: replied Permanent instead; the command is "
+            "dead-lettered (broker: %s)",
+            envelope.name,
+            envelope.message_id,
+            detail,
+            refusal_text,
+            extra={
+                **_command_fields(envelope),
+                "exchange": exchange_name,
+                "error": refusal_text,
+            },
+        )
+        return True
+
+    async def _reply_cancelled(
+        self, response: Response, exchange_name: str, error: asyncio.CancelledError
+    ) -> NoReturn:
+        """A reply publish ended with ``CancelledError``. The client library
+        cancels a publish still waiting for the broker when the connection
+        is closed under it (a heartbeat timeout while the broker was
+        frozen): unless this task itself is being cancelled, that is a reply
+        lost with the connection (``_reply_lost`` raises ``DeliveryLost``).
+        Otherwise ``error`` propagates. Always raises."""
+        task = asyncio.current_task()
+        if (task is not None and task.cancelling()) or not (
+            self._broker_connection_lost or self._connection_down()
+        ):
+            raise error
+        await self._reply_lost(response, exchange_name, error)
+        raise error  # pragma: no cover - _reply_lost always raises
 
     async def _reply_lost(
         self, response: Response, exchange_name: str, error: BaseException
@@ -1256,10 +1361,19 @@ class DirectTransport(Transport):
         - ``"reconnect"``: a reconnect attempt while the outage WARNING has
           been logged and the recovery INFO has not.
 
+        - ``"consumer_cancel"``: ``connection`` is the record's
+          ``(consumer tag, channel)`` pair. True when the tag is this
+          transport's command consumer and the channel is the one its cancel
+          callback is registered on: that callback logs the SDK's ERROR for
+          the cancel right after the record (or the cancel was already
+          reported), unless the service is stopping.
+
         Matched by identity only: the robust connection itself (the
         reconnect records name it) or the protocol-level connection under it
         (the close records name that one), never another connection, also
         one of the application's own to the same broker URL."""
+        if kind == "consumer_cancel":
+            return self._reports_consumer_cancel(connection)
         mine = self.connection
         if mine is None or connection is None:
             return False
@@ -1282,6 +1396,22 @@ class DirectTransport(Transport):
         if kind == "reconnect":
             return self._broker_connection_lost
         return False
+
+    def _reports_consumer_cancel(self, subject: object) -> bool:
+        """See ``reports_broker_record`` (``"consumer_cancel"``)."""
+        if not isinstance(subject, tuple) or len(subject) != 2:
+            return False
+        tag, channel = subject
+        on = self._cancel_callback_on
+        if on is None or channel is not on:
+            return False
+        consumer = self.consumer
+        mine = getattr(consumer, "consumer_tag", None)
+        if not isinstance(mine, str) or not mine or tag != mine:
+            return False
+        if self._shutdown_guard.stopping or getattr(consumer, "consuming_stopped", False) is True:
+            return False
+        return True
 
     def _watch_consumer_channel(self, channel: object) -> None:
         """Register on the consumer channel's close callbacks, so that a

@@ -193,7 +193,9 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
         # and one INFO (reconnected). The client library's WARNINGs about
         # the same events (the broker's close of the connection, a
         # connection it found stuck by the heartbeat, each reconnect
-        # attempt) go to DEBUG while the SDK reports that outage,
+        # attempt, and the broker's cancel of the command consumer, which
+        # the SDK reports as one ERROR) go to DEBUG while the SDK reports
+        # them,
         # and are written only where the library's logger lets DEBUG
         # through. Its ERRORs, and any record outside such an outage, keep
         # their level.
@@ -281,6 +283,12 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
         ("aiormq.connection", "Server connection %r was stuck", "close"),
         ("aio_pika.robust_connection", 'Connection attempt to "%s" failed', "reconnect"),
         ("aio_pika.robust_connection", 'Connection attempt to "%s" cancelled', "reconnect"),
+        # aiormq 7.x: the broker cancelled a consumer (Basic.Cancel: its
+        # queue was deleted, or the node that holds it is down). Logged with
+        # the channel's repr; for the command consumer the SDK logs its own
+        # ERROR right after it (from the library's cancel callback). The
+        # subject is the (consumer tag, channel) pair.
+        ("aiormq.channel", "Consumer %r cancelled by the broker on %r", "consumer_cancel"),
     )
 
     @classmethod
@@ -308,6 +316,8 @@ class _SuppressExpectedAMQPErrors(logging.Filter):
             return False
         for name, prefix, kind in cls._OUTAGE_RECORDS:
             if record.name == name and record.msg.startswith(prefix):
+                if kind == "consumer_cancel":
+                    return len(args) >= 2 and broker_record_reported(kind, args[:2])
                 return broker_record_reported(kind, args[0])
         return False
 
@@ -472,9 +482,23 @@ C = TypeVar("C", bound=Callable[[], object])
 
 # The latest refused handler registration, reported as one line if it
 # reaches sys.excepthook (see ServiceApp._report_if_uncaught): a weak
-# reference to the app and the error's identity (id, type, message), so
-# neither the error nor its traceback frames are kept alive by it.
-_uncaught_registration: "tuple[weakref.ReferenceType[Any], int, type, str] | None" = None
+# reference to the app, the error's identity (id, type, message) and the
+# label of the line, so neither the error nor its traceback frames are kept
+# alive by it.
+_uncaught_registration: "tuple[weakref.ReferenceType[Any], int, type, str, str] | None" = None
+
+# The refusal of ServiceApp.run() called inside a running event loop (from
+# a coroutine, or where a loop is already running, such as a notebook).
+# Earlier releases refused it too (the event loop runner refuses to start a
+# second loop), with a traceback; the SDK now refuses it before anything
+# starts, as one RuntimeError (the same class) whose message keeps the
+# runner's words "cannot be called from a running event loop".
+RUN_IN_RUNNING_LOOP_TEXT = (
+    "ServiceApp.run() cannot be called from a running event loop: it starts "
+    "its own event loop and blocks until the service stops. Call app.run() "
+    'from synchronous code (for example under if __name__ == "__main__":), '
+    "not from an async function."
+)
 # The hook the SDK installed (None: none installed).
 _installed_hook: "Callable[..., None] | None" = None
 
@@ -660,7 +684,7 @@ class ServiceApp:
 
         return decorator
 
-    def _report_if_uncaught(self, error: BaseException) -> None:
+    def _report_if_uncaught(self, error: BaseException, label: str = "Configuration error") -> None:
         """A refused registration (``@app.handler``, ``@app.liveness_check``,
         ``@app.readiness_check``) or a refused ``ServiceApp(service_name=...)``
         is raised where the module is imported, so nothing catches it and
@@ -674,13 +698,18 @@ class ServiceApp:
         called after the ERROR line, for this error too. Any other uncaught
         exception goes to the hook that was installed before, unchanged.
         One SDK hook per process (none is added when a later hook already
-        wraps it); it reports the latest refused registration only, once."""
+        wraps it); it reports the latest refused registration only, once.
+
+        ``label`` starts the ERROR line ("Configuration error" for a refused
+        registration or name; "Usage error" for ``run()`` called inside a
+        running event loop)."""
         global _uncaught_registration, _installed_hook
         _uncaught_registration = (
             weakref.ref(self),
             id(error),
             type(error),
             str(error),
+            label,
         )
         current = sys.excepthook
         if _installed_hook is not None and (
@@ -714,16 +743,18 @@ class ServiceApp:
             if sys.excepthook is hook:
                 sys.excepthook = previous
                 _installed_hook = None
+            label = pending[4]
             try:
                 app._ensure_sdk_logging()
                 if _is_truthy(_read_env("KBM_LEDSAS_DEBUG")):
                     logger.error(
-                        "Configuration error: %s",
+                        "%s: %s",
+                        label,
                         value,
                         exc_info=(exc_type, value, traceback),
                     )
                 else:
-                    logger.error("Configuration error: %s", value)
+                    logger.error("%s: %s", label, value)
             except Exception:  # pragma: no cover - never lose the error
                 previous(exc_type, value, traceback)
                 return
@@ -821,6 +852,16 @@ class ServiceApp:
         5. Runs main execution loop
         6. Shuts down gracefully on SIGTERM/SIGINT
 
+        Call it from synchronous code: it starts its own event loop.
+
+        Raises:
+            RuntimeError: ``run()`` was called inside a running event loop
+                (from an async function, or where a loop already runs, as
+                in a notebook). Nothing is started. If nothing catches it,
+                it is reported as one ERROR line ("Usage error: ...", the
+                traceback with ``KBM_LEDSAS_DEBUG=1``) and the exit code
+                is 1.
+
         Example:
             if __name__ == "__main__":
                 app = ServiceApp("my_service")
@@ -831,6 +872,19 @@ class ServiceApp:
 
                 app.run()
         """
+        # Inside a running event loop the service cannot start its own:
+        # refused here, before anything starts (no settings read, no
+        # coroutine created), as one RuntimeError reported as one line if
+        # nothing catches it. Earlier releases refused it too, with the
+        # event loop runner's RuntimeError and a logged traceback.
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            refusal = RuntimeError(RUN_IN_RUNNING_LOOP_TEXT)
+            self._report_if_uncaught(refusal, label="Usage error")
+            raise refusal
         # Set when the service exits 1 after a reported failure. The exit
         # happens after the except block, so the SystemExit does not carry
         # the error as its __context__ (a configuration error's settings

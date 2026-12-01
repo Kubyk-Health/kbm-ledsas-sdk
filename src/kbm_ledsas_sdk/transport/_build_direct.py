@@ -362,4 +362,5 @@ def build_transport(config: SDKConfig) -> Transport:
         connect_timeout=config.connect_timeout,
         heartbeat=config.heartbeat,
         publish_channels=config.concurrency,
+        generic_errors=getattr(config, "generic_errors", False) is True,
     )
