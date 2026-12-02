@@ -1823,7 +1823,8 @@ def test_the_live_docker_test_takes_its_container_prefix_from_the_environment():
 
 def test_both_dockerfiles_expose_the_health_port():
     """The README's and the example's Dockerfile record the health server's default port with
-    EXPOSE (documentation only), and say it publishes nothing and needs a wider bind address."""
+    EXPOSE, and say that it does not publish the port by itself (`-p` does, and so does `-P`)
+    and that the default bind address keeps it unreachable from outside the container."""
     readme = section(read("README.md"), "Container base image")
     readme_dockerfile = re.search(r"^```dockerfile\n(.*?)^```", readme, re.M | re.S).group(1)
     example = read("examples/hello_world_service/Dockerfile")
@@ -1836,8 +1837,12 @@ def test_both_dockerfiles_expose_the_health_port():
         assert "EXPOSE 8090" in lines
         assert lines.index("EXPOSE 8090") == len(lines) - 2  # just before CMD, after USER
         assert lines[-1].startswith("CMD ")
-        assert "KBM_LEDSAS_HEALTH_HOST=0.0.0.0" in text
-        assert "publishes" in text and "nothing" in text
+        flat = " ".join(line.lstrip("# ") for line in text.splitlines())
+        # EXPOSE alone publishes nothing, but `docker run -P` does: say both, and the bind address
+        assert "does not publish it by itself" in flat
+        assert "-p 8090:8090` publishes it, and so does `" in flat and "-P`" in flat
+        assert "KBM_LEDSAS_HEALTH_HOST is the default 127.0.0.1" in flat and "0.0.0.0" in flat
+        assert "publishes nothing" not in flat
 
 
 def test_the_readme_sender_comment_says_where_the_greeting_is():

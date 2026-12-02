@@ -411,8 +411,9 @@ RUN PIP_ROOT_USER_ACTION=ignore python -m pip uninstall --yes pip \
  && ! python -c "import pip" 2>/dev/null \
  && ! find / -xdev \( -path '*/site-packages/pip' -o -name 'pip-*.dist-info' \) -print | grep .
 USER 1000:1000
-# The health server's port (KBM_LEDSAS_HEALTH_PORT); a note for the image's users, it publishes
-# nothing. Probes from outside the container also need KBM_LEDSAS_HEALTH_HOST=0.0.0.0.
+# The health server's port (KBM_LEDSAS_HEALTH_PORT). EXPOSE does not publish it by itself:
+# `docker run -p 8090:8090` publishes it, and so does `-P`. It stays unreachable from outside the
+# container while KBM_LEDSAS_HEALTH_HOST is the default 127.0.0.1 (set 0.0.0.0 for such probes).
 EXPOSE 8090
 CMD ["python", "my_service.py"]
 ```

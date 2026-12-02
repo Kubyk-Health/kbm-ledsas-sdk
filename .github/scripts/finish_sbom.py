@@ -149,7 +149,8 @@ REQUIRED_EXTRA = "cdx:python:package:required-extra"
 
 def required_extras(report: dict) -> dict[str, set[str]]:
     """The extras of each package that a package of this environment requires, no extra of
-    its own (the marker evaluated as in ``needs``): normalised name -> extras."""
+    its own (the marker evaluated as in ``needs``): normalised name -> extras, normalised
+    like package names (``foo_bar`` and ``foo-bar`` are the same extra)."""
     from packaging.markers import default_environment
     from packaging.requirements import Requirement
 
@@ -159,7 +160,7 @@ def required_extras(report: dict) -> dict[str, set[str]]:
         for text in (item.get("metadata") or {}).get("requires_dist") or []:
             req = Requirement(text)
             if req.extras and (req.marker is None or req.marker.evaluate(env)):
-                wanted.setdefault(_norm(req.name), set()).update(e.lower() for e in req.extras)
+                wanted.setdefault(_norm(req.name), set()).update(_norm(e) for e in req.extras)
     return wanted
 
 
@@ -175,7 +176,7 @@ def prune_required_extras(raw: dict, report: dict) -> list[str]:
         name = _norm(comp.get("name", ""))
         kept = []
         for prop in props:
-            if prop.get("name") == REQUIRED_EXTRA and str(prop.get("value", "")).lower() not in (
+            if prop.get("name") == REQUIRED_EXTRA and _norm(str(prop.get("value", ""))) not in (
                 wanted.get(name, set())
             ):
                 dropped.append(f"{comp.get('bom-ref', name)}[{prop.get('value')}]")

@@ -285,3 +285,32 @@ def test_a_wheel_without_a_publisher_fails_the_sbom(tmp_path):
     wheel = _wheel(tmp_path / "kbm_ledsas_sdk-1.0.0-py3-none-any.whl", "help@example.org")
     _doc, problems = finish.finish(_raw_sbom(), SBOM_REPORT, wheel, "1.0.0")
     assert any("names no Author" in p for p in problems), problems
+
+
+def test_the_sbom_compares_extra_names_normalised():
+    """``foo_bar``, ``Foo.Bar`` and ``foo-bar`` name the same extra, as for package names."""
+    finish = load("finish_sbom")
+    extra = "cdx:python:package:required-extra"
+    raw = {
+        "components": [
+            {"bom-ref": "a==1", "name": "a", "properties": [{"name": extra, "value": "foo_bar"}]},
+            {"bom-ref": "b==1", "name": "b", "properties": [{"name": extra, "value": "Foo.Bar"}]},
+            {"bom-ref": "c==1", "name": "c", "properties": [{"name": extra, "value": "foo_baz"}]},
+        ],
+    }
+    report = {
+        "install": [
+            {
+                "metadata": {
+                    "name": "app",
+                    "requires_dist": ["a[foo-bar]", "b[foo_bar]", "c[foo-bar]"],
+                }
+            }
+        ]
+    }
+    assert finish.prune_required_extras(raw, report) == ["c==1[foo_baz]"]
+    assert [c.get("properties") for c in raw["components"]] == [
+        [{"name": extra, "value": "foo_bar"}],
+        [{"name": extra, "value": "Foo.Bar"}],
+        None,
+    ]

@@ -2227,8 +2227,9 @@ count (`N thread(s) of the default executor still running after a handler
 timeout: work started with asyncio.to_thread or loop.run_in_executor cannot
 be cancelled, ...`, field `running_threads`). The count takes in every
 busy thread of the default executor, started by this command or by another
-one: the WARNING can also name a command whose handler started none. At shutdown the process exits only once such
-threads have finished: with any still running, the SDK logs `Waiting for N
+one: the WARNING can also name a command whose handler started none. At
+shutdown the process exits only once such threads have finished: with any
+still running, the SDK logs `Waiting for N
 worker thread(s) started with asyncio.to_thread or loop.run_in_executor
 ...` (field `running_threads`) before `ServiceApp shutdown complete`. A
 subprocess also keeps running unless the handler stops it. For work that can outlast `KBM_LEDSAS_HANDLER_TIMEOUT`, make it
@@ -2806,7 +2807,9 @@ grace period, then sends SIGKILL. An idle service exits within about a
 second; a busy one waits for its handlers, up to
 `KBM_LEDSAS_HANDLER_TIMEOUT`. After a stop by SIGTERM or SIGINT the
 process exits with code 0, so a restart policy such as `on-failure` does
-not start it again; a failed start exits with code 1. A command still running at the SIGKILL gets
+not start it again; a failed start exits with code 1. A lost broker
+connection does not end the process: the SDK reconnects (see "Broker
+outages are SDK log events"). A command still running at the SIGKILL gets
 no reply and runs again after the restart. Set the grace period above the
 longest handler run plus about 10 s: `docker stop -t <seconds>` (Docker's
 default is 10 s), `stop_grace_period:` in Compose,
