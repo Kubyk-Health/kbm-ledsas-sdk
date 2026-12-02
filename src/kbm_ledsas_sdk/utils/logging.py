@@ -5,6 +5,7 @@ Provides JSON-formatted logging (default) and human-readable text logging,
 with W3C trace context integration.
 """
 
+import bisect
 import json
 import logging
 import math
@@ -886,6 +887,7 @@ def redact_secrets(text: str) -> str:
     for secret in tuple(_REGISTERED_SECRETS):
         if secret in text:
             text = text.replace(secret, "***")
+    text = _mask_split_secrets(text)
     pattern = _url_fragment_pattern
     if pattern is not None:
         text = pattern.sub("***", text)
@@ -894,7 +896,8 @@ def redact_secrets(text: str) -> str:
 
 def mask_configured_secrets(text: str) -> str:
     """``text`` with only the secrets the SDK is configured with masked
-    (``***``; see :func:`register_secret`), and no pattern-based masking:
+    (``***``, also where the text splits one with a line break; see
+    :func:`register_secret`), and no pattern-based masking:
     for texts a handler wrote for the caller (a ``user_message``, a status
     ``stage`` / ``note``), which reach the caller as written otherwise."""
     if not isinstance(text, str) or not _REGISTERED_SECRETS:
@@ -903,12 +906,133 @@ def mask_configured_secrets(text: str) -> str:
     for secret in sorted(_REGISTERED_SECRETS, key=len, reverse=True):
         if secret in text:
             text = text.replace(secret, "***")
-    return text
+    return _mask_split_secrets(text)
+
+
+# What may split a configured secret where a text quotes it: whitespace
+# (a line break or a wrapped line's indentation), control and format
+# characters (invisible), and the escaped forms of a line break or a tab as
+# a repr() or a JSON text writes them (a backslash then n, r or t). A
+# configured secret is also masked with any run of these between its
+# characters (see _mask_split_secrets).
+_SECRET_SPLIT = re.compile(
+    "(?:[\\s\x00-\x1f\x7f-\x9f\u2028\u2029" + _FORMAT_CHARS + "]|\\\\[nrt])+"
+)
+
+
+# The skeletons of the configured secrets (each registered form without
+# its separators, 6+ characters), with the characters each needs, rebuilt
+# only when the registry changes (see _split_secret_skeletons).
+_skeleton_cache: "tuple[frozenset[str], tuple[tuple[str, str], ...]]" = (frozenset(), ())
+# At most this many characters of a skeleton are looked up in a text before
+# the separators are removed (the rarest kinds first).
+_SKELETON_PROBE_CHARS = 16
+
+
+def _probe_order(char: str) -> "tuple[int, str]":
+    # Punctuation and symbols first, then digits, upper case, lower case: the
+    # kinds least likely to be in ordinary text are looked up first.
+    if char.isalpha():
+        return (3 if char.islower() else 2, char)
+    return (1 if char.isdigit() else 0, char)
+
+
+def _split_secret_skeletons() -> "tuple[tuple[str, str], ...]":
+    """``((skeleton, probe characters), ...)`` for the configured secrets,
+    from a snapshot of the registry; recomputed only when the registry
+    holds other values than at the last call."""
+    global _skeleton_cache
+    snapshot = frozenset(tuple(_REGISTERED_SECRETS))
+    if snapshot == _skeleton_cache[0]:
+        return _skeleton_cache[1]
+    skeletons = set()
+    for secret in snapshot:
+        skeleton = _SECRET_SPLIT.sub("", secret)
+        if len(skeleton) >= _REGISTERED_SECRET_MIN_LENGTH and skeleton != "***":
+            skeletons.add(skeleton)
+    built = tuple(
+        (skeleton, "".join(sorted(set(skeleton), key=_probe_order)[:_SKELETON_PROBE_CHARS]))
+        for skeleton in sorted(skeletons)
+    )
+    _skeleton_cache = (snapshot, built)
+    return built
+
+
+def _mask_split_secrets(text: str) -> str:
+    """``text`` with each configured secret (see :func:`register_secret`)
+    masked (``***``) also where the text splits it with whitespace, a line
+    break, a control or format character, or an escaped line break or tab
+    (``_SECRET_SPLIT``) between its characters: from its first character to
+    its last, whatever lies between. Runs after the exact masking.
+
+    Linear in the length of the text: a secret can only match where the
+    text holds each of its characters and is at least as long (checked
+    first, with ``in`` and ``len``; this never skips a real match); only
+    then are the separators removed once, each candidate secret is searched
+    in what remains with ``str.find``, and a match is mapped back to the
+    text through the start of each piece between separators. The registry
+    is read from a snapshot. Raises nothing of its own; an error propagates
+    to the caller's fail-closed handling."""
+    if not _REGISTERED_SECRETS:
+        return text
+    skeletons = _split_secret_skeletons()
+    candidates = [
+        skeleton
+        for skeleton, probe in skeletons
+        if len(skeleton) <= len(text) and all(c in text for c in probe)
+    ]
+    if not candidates or not _SECRET_SPLIT.search(text):
+        return text
+    joined = _SECRET_SPLIT.sub("", text)
+    found = [s for s in candidates if s in joined]
+    if not found:
+        return text
+    # piece_starts[i]: where piece i starts in ``joined``; piece_origins[i]:
+    # where it starts in ``text``.
+    piece_starts: list[int] = []
+    piece_origins: list[int] = []
+    position = 0
+    length = 0
+    for match in _SECRET_SPLIT.finditer(text):
+        if match.start() > position:
+            piece_starts.append(length)
+            piece_origins.append(position)
+            length += match.start() - position
+        position = match.end()
+    if position < len(text):
+        piece_starts.append(length)
+        piece_origins.append(position)
+
+    def origin(index: int) -> int:
+        piece = bisect.bisect_right(piece_starts, index) - 1
+        return piece_origins[piece] + (index - piece_starts[piece])
+
+    spans = []
+    for skeleton in found:
+        start = joined.find(skeleton)
+        while start != -1:
+            spans.append((origin(start), origin(start + len(skeleton) - 1) + 1))
+            start = joined.find(skeleton, start + len(skeleton))
+    spans.sort()
+    out = []
+    end = 0
+    for first, last in spans:
+        if first < end:  # overlaps the span just masked: extend it
+            end = max(end, last)
+            continue
+        out.append(text[end:first])
+        out.append("***")
+        end = last
+    out.append(text[end:])
+    return "".join(out)
 
 
 def register_secret(value: Any) -> None:
     """Mask ``value`` (and its percent-encoded and percent-decoded forms)
-    wherever a record or a reply text quotes it, in addition to the
+    wherever a record or a reply text quotes it, also split by whitespace,
+    a line break, a control or format character, or an escaped line break
+    or tab between its characters (see :func:`_mask_split_secrets`), in
+    addition to the
     pattern-based masking (see :func:`redact_secrets`). The SDK registers
     the secrets it is configured with (the broker password, the storage
     account key or SAS signature) when its configuration is read; values

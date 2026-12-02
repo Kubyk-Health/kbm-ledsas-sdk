@@ -894,18 +894,6 @@ def _check_tls_verification(query: str, allow_insecure: bool) -> None:
         )
 
 
-# The earlier text for a broker URL holding an
-# '@' after a '/' (see AMBIGUOUS_URL_WARNING_TEXT and
-# AMBIGUOUS_CLEARTEXT_REFUSED_TEXT, which replaced it); kept for callers
-# that quote it.
-AMBIGUOUS_AT_TEXT = (
-    "The broker URL holds an '@' after a '/': if the password holds an "
-    "unencoded '/', that '/' ends the host part early and part of the "
-    "password is read as the host. Percent-encode the credentials ('/' -> "
-    "%2F, '@' -> %40), e.g. with urllib.parse.quote(password, safe='')."
-)
-
-
 def has_at_after_first_slash(url: str) -> bool:
     """True when the host of ``url`` cannot be told apart from its
     credentials: the same rule as :func:`broker_url_is_ambiguous` (an

@@ -440,7 +440,7 @@ class DirectTransport(Transport):
         self.max_payload_bytes = max_payload_bytes
         self.connect_timeout = connect_timeout
         self.publish_channels: int = max(1, int(publish_channels))
-        self.generic_errors = generic_errors is True
+        self.generic_errors: bool = generic_errors is True
 
         # AMQP components (initialized in start())
         self.connection: aio_pika.Connection | None = None

@@ -377,6 +377,15 @@ def _connection_string_problem(connection_string: str, service_client) -> str | 
         try:
             base64.b64decode(key, validate=True)
         except (binascii.Error, ValueError):
+            if any(c in "'\"" for c in account_key):
+                # Refused as before; the cause named is the quote (a value
+                # quoted on one side only, or a quote read into the key),
+                # not a lost '='.
+                return (
+                    "its AccountKey contains a quote character, so it is not "
+                    "valid base64; quote the whole value with one matching "
+                    "pair of quotes, or not at all"
+                )
             return (
                 "its AccountKey is not valid base64; a trailing '=' or '==' "
                 "may have been cut off when it was copied"

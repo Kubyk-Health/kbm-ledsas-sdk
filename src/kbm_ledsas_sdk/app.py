@@ -582,6 +582,11 @@ class ServiceApp:
         # "<name> <message_id>" of the commands given back unstarted; logged
         # once (INFO) when the drain ends.
         self._released_unstarted: list[str] = []
+        # The same for the commands given back at shutdown that had already
+        # run in this process and were waiting to be retried (a retry count
+        # above 0, or a retry backoff cut short): logged on their own line,
+        # since "without running them" would not be true of them.
+        self._released_retrying: list[str] = []
         # While the execution loop runs, an unstarted command is given back
         # only after the transport has stopped receiving new commands (set
         # by _stop_receiving_commands), so the broker cannot hand it
@@ -1402,18 +1407,15 @@ class ServiceApp:
             # broker cannot hold the drain until the platform kills us.
             await self._begin_transport_shutdown()
 
-            # Stop receiving new commands before giving any back, so the
-            # broker delivers them to another instance, not to this one;
-            # this also opens the gate for the waiting commands.
-            await self._stop_receiving_commands()
-            if leftover is not None:
-                await self._release_unstarted(leftover)
-
-            # Wait for active tasks to complete
-            if active_tasks:
+            # Said before the consumer is cancelled: that cancel is a broker
+            # round trip (up to the shutdown step bound when the broker does
+            # not answer), and the running commands go on meanwhile.
+            draining = bool(active_tasks)
+            if draining:
                 # Only the commands holding a worker are running; the others
                 # were waiting for one and are given back without running
-                # (named by the "Gave back" line below).
+                # (named by the "Gave back" line below). No new command
+                # gets a worker from here on (_stop_starting_commands).
                 running_now = sum(1 for t in active_tasks if t in self._tasks_with_worker)
                 unstarted_now = len(active_tasks) - running_now
                 if unstarted_now:
@@ -1433,6 +1435,17 @@ class ServiceApp:
                         running_now,
                         extra={"running_commands": running_now},
                     )
+
+            # Stop receiving new commands before giving any back, so the
+            # broker delivers them to another instance, not to this one;
+            # this also opens the gate for the waiting commands.
+            await self._stop_receiving_commands()
+            if leftover is not None:
+                await self._release_unstarted(leftover)
+
+            # Wait for active tasks to complete (the ones announced above;
+            # some may have ended during the cancel).
+            if draining:
                 await self._drain_active_tasks(set(active_tasks))
                 if self._cancelled_at_shutdown:
                     # Not "completed": the cancelled ones were given back
@@ -1458,6 +1471,20 @@ class ServiceApp:
                     extra={"released_commands": len(self._released_unstarted)},
                 )
                 self._released_unstarted = []
+            if self._released_retrying:
+                shown = self._released_retrying[:20]
+                more = len(self._released_retrying) - len(shown)
+                logger.info(
+                    "Gave back %d command(s) waiting to be retried, without "
+                    "running them again (%s); each already ran at least once, "
+                    "and the broker delivers them again: %s%s",
+                    len(self._released_retrying),
+                    self._stop_reason(),
+                    ", ".join(shown),
+                    f" (and {more} more)" if more > 0 else "",
+                    extra={"released_retrying_commands": len(self._released_retrying)},
+                )
+                self._released_retrying = []
             self._in_execution_loop = False
 
     # How often the drain checks whether the transport can still reach the
@@ -1530,7 +1557,7 @@ class ServiceApp:
         loop runs, it waits until the transport has stopped receiving new
         commands (``_give_back_ready``)."""
         envelope = command.envelope
-        self._released_unstarted.append(f"{envelope.name} {envelope.message_id}")
+        self._note_given_back(envelope)
         if self._transport_lost:
             return
         if self._in_execution_loop:
@@ -1579,11 +1606,31 @@ class ServiceApp:
                     for command in given_back:
                         envelope = getattr(command, "envelope", None)
                         if envelope is not None:
-                            self._released_unstarted.append(
-                                f"{envelope.name} {envelope.message_id}"
-                            )
+                            self._note_given_back(envelope)
         finally:
             self._give_back_ready.set()
+
+    def _note_given_back(self, envelope: Any, *, retrying: bool = False) -> None:
+        """Count a command given back at shutdown for the drain's INFO
+        lines: with the commands not run (``_released_unstarted``), or,
+        when it already ran in this process and was waiting to be retried
+        (``retrying``, or the transport's retry count for it is above 0),
+        with those (``_released_retrying``; once each: the backoff cut
+        short and the redelivery it caused are the same command)."""
+        entry = f"{envelope.name} {envelope.message_id}"
+        if not retrying:
+            count = None
+            get_count = getattr(self.transport, "get_retry_count", None)
+            if callable(get_count):
+                try:
+                    count = get_count(envelope.message_id)
+                except Exception:
+                    count = None
+            retrying = isinstance(count, int) and not isinstance(count, bool) and count > 0
+        if not retrying:
+            self._released_unstarted.append(entry)
+        elif entry not in self._released_retrying:
+            self._released_retrying.append(entry)
 
     def _stopped_taking_commands(self) -> bool:
         return self._stop_starting_commands or self._shutdown_event.is_set()
@@ -1701,11 +1748,6 @@ class ServiceApp:
                 return
 
             try:
-                logger.info(
-                    f"Handling command {envelope.name}",
-                    extra=_command_fields(envelope),
-                )
-
                 # Create execution context
                 allowed = getattr(self.config, "allowed_containers", None)
                 ctx = ExecutionContext(
@@ -1757,8 +1799,21 @@ class ServiceApp:
                     and attempts_used > max_retries
                 )
                 if lost_attempts_exhausted:
+                    # Not "Handling command": the handler is not run.
+                    logger.info(
+                        f"Not running command {envelope.name} again: every "
+                        "attempt ended with the connection to the AMQP "
+                        "broker lost, and its attempts are spent",
+                        extra=_command_fields(envelope),
+                    )
                     outcome = self.registry.connection_lost_outcome(envelope)
                 else:
+                    # Logged only when the handler is about to run, so the
+                    # log holds one such record per run.
+                    logger.info(
+                        f"Handling command {envelope.name}",
+                        extra=_command_fields(envelope),
+                    )
                     # Execute handler (returns Response with success or error).
                     # While it runs, a second stop signal may cancel this task
                     # (_stop_now); from the moment it returns, the reply and the
@@ -1821,6 +1876,10 @@ class ServiceApp:
                     )
                     await self._backoff_unless_shutdown(delay)
                     await self.transport.nack(envelope.message_id, requeue=True)
+                    if self._shutdown_event.is_set():
+                        # The backoff was cut short by the stop: this command
+                        # ran and is given back to be retried elsewhere.
+                        self._note_given_back(envelope, retrying=True)
                     return
 
                 # Terminal outcome: reply once (only if reply_to is set).

@@ -796,6 +796,20 @@ class AMQPConsumer:
                 except Exception as e:
                     if guard is not None and guard.stopping and is_broker_unreachable(e):
                         guard.mark_unreachable(e)
+                        # Said at INFO (the "no longer receives" line is
+                        # not logged in this case); the error itself stays
+                        # at DEBUG. Names no part of the broker URL.
+                        if isinstance(e, asyncio.TimeoutError) and timeout is not None:
+                            why = f"the broker did not answer within {timeout:g} s"
+                        else:
+                            why = "the broker could not be reached"
+                        logger.info(
+                            "AMQP consumer cancel not confirmed (%s); the "
+                            "broker stops delivering to this service when the "
+                            "connection closes",
+                            why,
+                            extra={"pending_messages": len(self.pending_messages)},
+                        )
                     logger.debug(
                         "Cancel of the AMQP consumer not confirmed",
                         exc_info=True,

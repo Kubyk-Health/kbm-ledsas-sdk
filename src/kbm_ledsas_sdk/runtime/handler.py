@@ -995,6 +995,8 @@ class HandlerRegistry:
                 Such a handler could never be invoked: a command with that
                 name or version fails envelope validation and is
                 dead-lettered, so the SDK refuses it at registration.
+            errors.ArgumentTypeError: If ``handler`` is not callable (a
+                ``TypeError`` that is also a ``ValueError``).
             TypeError: If ``handler`` is not an ``async def`` function
                 (a plain ``def``, a lambda, or an async generator), or it
                 cannot be called with the two arguments the SDK passes
@@ -1007,7 +1009,12 @@ class HandlerRegistry:
         _check_command_name_and_version(command_name, version)
         not_async = _not_async_reason(handler)
         if not_async is not None:
-            raise TypeError(
+            # Not callable at all: an argument of the wrong type, so
+            # ArgumentTypeError (a TypeError, as before, and a ValueError),
+            # as the health-check decorators raise for the same mistake.
+            # A callable that is not an 'async def' keeps the TypeError.
+            error_class = TypeError if callable(handler) else ArgumentTypeError
+            raise error_class(
                 f"Handler for {command_name} v{version} must be an async "
                 f"function ('async def'): {not_async}. The SDK awaits every "
                 f"handler; run blocking code inside it with "
