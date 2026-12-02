@@ -1819,3 +1819,72 @@ def test_the_live_docker_test_takes_its_container_prefix_from_the_environment():
     assert (
         "set `LEDSAS_TEST_CONTAINER_PREFIX`" in text and "the names are then `<prefix>-*`" in text
     )
+
+
+def test_both_dockerfiles_expose_the_health_port():
+    """The README's and the example's Dockerfile record the health server's default port with
+    EXPOSE (documentation only), and say it publishes nothing and needs a wider bind address."""
+    readme = section(read("README.md"), "Container base image")
+    readme_dockerfile = re.search(r"^```dockerfile\n(.*?)^```", readme, re.M | re.S).group(1)
+    example = read("examples/hello_world_service/Dockerfile")
+    default_port = re.search(
+        r"^\| `KBM_LEDSAS_HEALTH_PORT` \|[^|]*\| `(\d+)` \|$", read("README.md"), re.M
+    )
+    assert default_port and default_port.group(1) == "8090"
+    for text in (readme_dockerfile, example):
+        lines = [line for line in text.splitlines() if line and not line.startswith("#")]
+        assert "EXPOSE 8090" in lines
+        assert lines.index("EXPOSE 8090") == len(lines) - 2  # just before CMD, after USER
+        assert lines[-1].startswith("CMD ")
+        assert "KBM_LEDSAS_HEALTH_HOST=0.0.0.0" in text
+        assert "publishes" in text and "nothing" in text
+
+
+def test_the_readme_sender_comment_says_where_the_greeting_is():
+    local = section(read("README.md"), "Local development")
+    line = next(line for line in local.splitlines() if "scripts/send_hello.py Ada" in line)
+    assert line.endswith('# ends with "greeting: hello Ada"')
+    sender = read("examples/hello_world_service/scripts/send_hello.py")
+    assert 'print("=== Response ===")' in sender or "=== Response ===" in sender
+
+
+def test_contributing_lists_the_checks_a_release_pull_request_adds():
+    releases = section(read("CONTRIBUTING.md"), "Releases (maintainers)")
+    assert "three checks that no pull-request workflow runs" in releases
+    assert "`actionlint .github/workflows/*.yml`" in releases
+    assert "pip install dist/*.whl" in releases and "import kbm_ledsas_sdk" in releases
+    assert "`Generate SBOM` job of `.github/workflows/release.yml`" in releases
+    release_yml = read(".github/workflows/release.yml")
+    assert "name: Generate SBOM" in release_yml
+    assert ".github/scripts/finish_sbom.py" in release_yml
+    for workflow in ("ci.yml", "dco.yml", "secret-scan.yml", "codeql.yml"):
+        assert "actionlint" not in read(f".github/workflows/{workflow}")
+
+
+def test_upgrading_says_the_thread_warning_counts_every_default_executor_thread():
+    flat = " ".join(read("UPGRADING.md").split())
+    assert "when a handler times out while threads of the default executor still run" in flat
+    assert (
+        "started with `asyncio.to_thread` or `loop.run_in_executor` by this command or by another one"
+        in flat
+    )
+    assert "times out while threads it started" not in flat
+
+
+def test_the_payload_setting_action_does_not_suggest_leaving_it_unset():
+    for rel in ("UPGRADING.md", "CHANGELOG.md"):
+        flat = " ".join(read(rel).split())
+        entry = flat.split("`KBM_LEDSAS_MAX_PAYLOAD_BYTES` above 10 MiB, or `0`", 1)[1]
+        action = entry.split("**Action:**", 1)[1].split(" - ", 1)[0]
+        assert "set it to `10485760` or less, and send large data in a blob." in action, rel
+        assert "leave it unset" not in action, rel
+
+
+def test_upgrading_names_the_heartbeat_warning_and_the_refused_url_case():
+    flat = " ".join(read("UPGRADING.md").split())
+    assert "one WARNING at start when AMQP heartbeats are off (`KBM_LEDSAS_HEARTBEAT=0`" in flat
+    assert "the setting works as before" in flat
+    assert (
+        "A broker URL the start refuses (for example an unencoded backslash in the user name) gets only "
+        "that refusal: no short-password WARNING before it."
+    ) in flat

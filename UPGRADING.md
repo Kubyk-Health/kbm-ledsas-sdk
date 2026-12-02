@@ -115,10 +115,14 @@ In short:
 - **New records:** one INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set
   (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A
   future release lowers the default to the documented limit of one command, 10 MiB ...`); one
-  WARNING (once per process for each command name) when a handler times out while threads it
-  started with `asyncio.to_thread` or `loop.run_in_executor` still run (`N thread(s) of the default
-  executor still running after a handler timeout: ...`, field `running_threads`), and `Waiting for
-  N worker thread(s) ...` at shutdown while such threads run.
+  WARNING (once per process for each command name) when a handler times out while threads of the
+  default executor still run (`N thread(s) of the default executor still running after a handler
+  timeout: ...`, field `running_threads`; the count takes in every such thread, started with
+  `asyncio.to_thread` or `loop.run_in_executor` by this command or by another one), with `Waiting
+  for N worker thread(s) ...` at shutdown while such threads run; and one WARNING at start when AMQP
+  heartbeats are off (`KBM_LEDSAS_HEARTBEAT=0`, or `?heartbeat=0` in the broker URL: `AMQP
+  heartbeats are off (KBM_LEDSAS_HEARTBEAT=0): a broker or network path that stops answering
+  without closing the connection is not detected, ...`); the setting works as before.
 
 ### WARNINGs for values a future release refuses
 
@@ -133,7 +137,7 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 - **`KBM_LEDSAS_MAX_PAYLOAD_BYTES` above 10 MiB, or `0`,** gets one WARNING at start: a future
   release lets this setting only lower the 10 MiB limit of one command. Left unset, it is not
   warned on, and a future release lowers the largest accepted command to 10 MiB. **Action:** set
-  it to `10485760` or less, or leave it unset, and send large data in a blob.
+  it to `10485760` or less, and send large data in a blob.
 - **An integer setting written with characters other than the ASCII digits 0-9** (and an optional
   leading `-`) is still read, with one WARNING per setting. **Action:** write plain ASCII digits.
 - **A broker URL with an `@` after the first `/`, `?` or `#`** that follows `amqp://` / `amqps://`
@@ -251,8 +255,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 - **A configured secret shorter than six characters** (the broker password, or the `AccountKey` /
   `SharedAccessKey` value or SAS `sig` in `KBM_LEDSAS_BLOB_CONN_STRING`) gets one WARNING at start
   that names the setting, never the value. Not reported: RabbitMQ's default `guest` / `guest`, and
-  any broker password for a broker on `localhost`, `127.0.0.1` or `::1`.
-  **Action:** use a longer secret.
+  any broker password for a broker on `localhost`, `127.0.0.1` or `::1`. A broker URL the start
+  refuses (for example an unencoded backslash in the user name) gets only that refusal: no
+  short-password WARNING before it. **Action:** use a longer secret.
 - **The health address is checked before the service connects to the broker,** so a health port in
   use now stops the start before any command is received (it stopped it before too, but only
   after connecting).

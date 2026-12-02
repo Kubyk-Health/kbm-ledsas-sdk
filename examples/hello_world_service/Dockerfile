@@ -63,4 +63,11 @@ RUN PIP_ROOT_USER_ACTION=ignore python -m pip uninstall --yes pip \
 # Back to kbmuser, by number: Kubernetes runAsNonRoot can verify a numeric user
 # only (with a name it refuses the pod unless runAsUser is set).
 USER 1000:1000
+
+# The port of the health server (KBM_LEDSAS_HEALTH_PORT, 8090 by default). EXPOSE
+# only records it for the image's users and tools; it publishes nothing (use
+# `docker run -p` or your orchestrator's port settings). Probes from outside the
+# container also need KBM_LEDSAS_HEALTH_HOST=0.0.0.0 (the SDK listens on
+# 127.0.0.1 by default).
+EXPOSE 8090
 CMD ["python", "main.py"]

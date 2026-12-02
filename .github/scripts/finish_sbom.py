@@ -16,6 +16,12 @@ the result:
   parent's requirement on the child holds without an extra (its marker
   evaluated for this interpreter, extra ``""``), from the pip report's
   ``requires_dist``;
+- a component's ``cdx:python:package:required-extra`` property only for an
+  extra some package of the environment requires (the requirement's marker
+  evaluated the same way): ``cyclonedx-py environment`` records the extras of
+  every requirement in the metadata, also one behind an extra nobody
+  installed (``azure-storage-blob`` asks for ``azure-core[aio]`` only under
+  its own ``aio`` extra);
 - who supplies what (the NTIA minimum elements): the SDK's publisher, read
   from the wheel's ``Author`` / ``Author-email`` metadata, as the SBOM's
   author, supplier and manufacturer and as the supplier of
@@ -138,6 +144,50 @@ def needs(requires_dist: list[str], child: str) -> bool:
     return False
 
 
+REQUIRED_EXTRA = "cdx:python:package:required-extra"
+
+
+def required_extras(report: dict) -> dict[str, set[str]]:
+    """The extras of each package that a package of this environment requires, no extra of
+    its own (the marker evaluated as in ``needs``): normalised name -> extras."""
+    from packaging.markers import default_environment
+    from packaging.requirements import Requirement
+
+    env = {**default_environment(), "extra": ""}
+    wanted: dict[str, set[str]] = {}
+    for item in report.get("install", []):
+        for text in (item.get("metadata") or {}).get("requires_dist") or []:
+            req = Requirement(text)
+            if req.extras and (req.marker is None or req.marker.evaluate(env)):
+                wanted.setdefault(_norm(req.name), set()).update(e.lower() for e in req.extras)
+    return wanted
+
+
+def prune_required_extras(raw: dict, report: dict) -> list[str]:
+    """Drop the ``required-extra`` properties no package of this environment requires (see
+    the module docstring); return them as "component[extra]" lines."""
+    wanted = required_extras(report)
+    dropped = []
+    for comp in raw.get("components", []):
+        props = comp.get("properties")
+        if not props:
+            continue
+        name = _norm(comp.get("name", ""))
+        kept = []
+        for prop in props:
+            if prop.get("name") == REQUIRED_EXTRA and str(prop.get("value", "")).lower() not in (
+                wanted.get(name, set())
+            ):
+                dropped.append(f"{comp.get('bom-ref', name)}[{prop.get('value')}]")
+            else:
+                kept.append(prop)
+        if kept:
+            comp["properties"] = kept
+        else:
+            del comp["properties"]
+    return dropped
+
+
 def prune_edges(raw: dict, report: dict) -> list[str]:
     """Drop the dependency edges no package declares for this environment (see the
     module docstring); return them as "parent -> child" lines."""
@@ -198,6 +248,8 @@ def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, li
             problems.append(f"no hash for {comp.get('name')} {comp.get('version')}")
     for edge in prune_edges(raw, report):
         print(f"SBOM: dropped the edge {edge} (no requirement for this environment)")
+    for extra in prune_required_extras(raw, report):
+        print(f"SBOM: dropped the required extra {extra} (no requirement for this environment)")
     publisher = wheel_publisher(wheel)
     if not publisher:
         problems.append(

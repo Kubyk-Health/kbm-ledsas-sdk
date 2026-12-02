@@ -229,6 +229,15 @@ names. The merge commit takes the message prepared with the release, pasted unch
 of GitHub's default; a message typed at merge time is never used. The `Release` workflow
 refuses a tagged commit without a `Signed-off-by:` trailer for its author.
 
+Before the release pull request is opened, the maintainer runs, on its branch, the "Pull request
+checks" above and three checks that no pull-request workflow runs:
+
+- `actionlint` on the workflows (`actionlint .github/workflows/*.yml`);
+- an install of the built wheel into a new virtual environment, outside the clone:
+  `python -m venv /tmp/wheel-check && /tmp/wheel-check/bin/pip install dist/*.whl && (cd /tmp && /tmp/wheel-check/bin/python -c "import kbm_ledsas_sdk; print(kbm_ledsas_sdk.__version__)")`;
+- the steps of the `Generate SBOM` job of `.github/workflows/release.yml` on that wheel, which end
+  with `.github/scripts/finish_sbom.py` (it checks the SBOM it writes).
+
 Before tagging:
 
 1. Change every `blob/v<previous>/` and `tree/v<previous>/` link in `README.md`,

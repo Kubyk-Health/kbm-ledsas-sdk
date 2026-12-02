@@ -98,7 +98,7 @@ In short:
   (`KBM_LEDSAS_MAX_PAYLOAD_BYTES=33554432 (32 MiB) lets in commands above the documented limit of
   one command, 10 MiB ...`). The default (the variable left unset) is not warned on: a future
   release lowers the largest accepted command to the documented 10 MiB. **Action:** set it to
-  `10485760` or less, or leave it unset, and send large data in a blob.
+  `10485760` or less, and send large data in a blob.
 - **The minimum pydantic version is 2.8.2** (was 2.8.0): pydantic 2.8.0 needs pydantic-core
   2.20.0, which has no wheel for Python 3.13 or later on macOS on Apple silicon, so an install of
   the lowest allowed versions there built pydantic-core from source or failed; a
@@ -198,11 +198,15 @@ In short:
   "Logging"): six rules that keep patient health information, secrets and whole objects out of
   your service's logs, the SDK records that carry exception text and blob URIs, and how to tell us
   if a log held such data.
-- One WARNING (once per process for each command name) when a handler times out while threads it
-  started with `asyncio.to_thread` or `loop.run_in_executor` still run, with their count (field
-  `running_threads`): such threads cannot be cancelled, so a retry may run while they do. When the
+- One WARNING (once per process for each command name) when a handler times out while threads of
+  the default executor still run, with their count (field `running_threads`). The count takes in
+  every such thread, started with `asyncio.to_thread` or `loop.run_in_executor` by this command or
+  by another one. Such threads cannot be cancelled, so a retry may run while they do. When the
   service stops with such threads running, it logs `Waiting for N worker thread(s) ...` before it
   waits for them.
+- One WARNING at start when AMQP heartbeats are off (`KBM_LEDSAS_HEARTBEAT=0`, or `?heartbeat=0` in
+  `KBM_LEDSAS_RABBITMQ_URL`): a broker or network path that stops answering without closing the
+  connection is then not detected. The setting works as before.
 - One INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set: commands up to 16 MiB are
   accepted (the default), and a future release lowers the default to the documented limit of one
   command, 10 MiB (`set it to 10485760 to apply that limit now`). The default is unchanged.
@@ -328,6 +332,14 @@ In short:
 
 ### Fixed
 
+- `Envelope`'s optional fields (`deadline`, `priority`, `job_id`) are optional for type checkers
+  too: mypy --strict and pyright strict no longer require them as arguments. Nothing changes at run
+  time.
+- An invalid `KBM_LEDSAS_SERVICE_NAME` is reported with the service-name rule, as for
+  `ServiceApp(service_name=...)` (`a service name is 1 to 64 characters: letters, digits, '.', '_'
+  and '-', starting with a letter or digit`), instead of the pattern it is checked with.
+- The package docstring's example (`help(kbm_ledsas_sdk)`) is fully annotated: it passes mypy
+  --strict and pyright strict.
 - `@app.handler` given something that is not callable (`app.handler("X")(5)`) raises
   `errors.ArgumentTypeError`, as the other SDK calls do for an argument of the wrong type. It is a
   `TypeError`, as before, and also a `ValueError`, so `except TypeError` still catches it.
@@ -380,8 +392,7 @@ In short:
   releases with known vulnerabilities). Removing pip in your image removes only the installed copy
   the build uses; a virtual environment gets its own pip, which that removal does not reach. Do not
   create a virtual environment or run `ensurepip` in the image; install everything at build
-  time. The example service's README of 0.3.6 said the base image ships without them (the 0.3.6
-  release notes carry the correction).
+  time. The example service's README of 0.3.6 said the base image ships without them.
 - Docs: the retry count is kept by each service process. With several replicas a failing command
   runs up to `replicas × KBM_LEDSAS_MAX_RETRIES + 1` times before it is dead-lettered, and its one
   reply comes that much later ("Several replicas" under "Retry Mechanism" in the API reference).
@@ -398,7 +409,8 @@ In short:
 - Docs: the dead-letter replay recipe decodes AMQP properties and header names that are not UTF-8
   as the service does, so such a command is replayed instead of stopping the run; the replay and
   sender recipes report a virtual host that does not exist in one `error:` line instead of a
-  traceback.
+  traceback. The replay recipe works with `pamqp` 3.3 to 6, so a virtual environment of its own
+  needs only `pip install aio-pika`.
 - Docs: the verbose health example shows one body per endpoint; `BlobRef.path` is documented with
   its leading `/`; the Transport-security refusals are described as never repeating the user name or
   password (the cleartext refusal names the host); the text log format pads the level name to 8
@@ -508,7 +520,9 @@ In short:
   `%3F`), and do not set `KBM_LEDSAS_ALLOW_INSECURE_AMQP` to get past a connection error.
 - A configured secret (the broker password, the storage `AccountKey` or SAS signature) is also
   masked where an error text, a log record, a `user_message` or a status text splits it across lines
-  or with other whitespace, a control or format character, or an escaped `\n`, `\r` or `\t`.
+  or with other whitespace, a control or format character, or an escaped `\n`, `\r` or `\t`, and
+  in any percent-encoding of it: any of its characters as `%XX`, with upper- or lower-case hex
+  digits (for example `urllib.parse.quote(key)`, which keeps `/`), a space also as `+`.
 - The sample callers (the example's `send_hello.py`, the README's `send_command.py`, and the
   sender and `replay_dlq.py` recipes of the API reference) no longer print any part of the broker
   user name or password; before, a password with an unencoded `/` could appear in their output.

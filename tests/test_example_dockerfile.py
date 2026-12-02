@@ -168,7 +168,9 @@ def test_pip_is_removed_as_the_last_root_step(text, instructions):
     assert len(removal) == 1
     after = instructions[removal[0] + 1 :]
     assert [line for _, line in after][:1] == [f"USER {SERVICE_USER}"]
-    assert [_word(line) for _, line in after[1:]] == ["CMD"]
+    # then only the health port's EXPOSE (documentation, it runs nothing) and the CMD
+    assert [_word(line) for _, line in after[1:]] == ["EXPOSE", "CMD"]
+    assert after[1][1] == "EXPOSE 8090"
 
 
 def test_final_user_is_kbmuser_by_number(instructions):

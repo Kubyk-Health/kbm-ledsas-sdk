@@ -102,7 +102,7 @@ How every value is read:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. |
+| `KBM_LEDSAS_SERVICE_NAME` | Constructor arg required; env optional | Service name for queue binding. Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. `ServiceApp(service_name=...)` is always required and checked by the constructor: a non-string raises `errors.ArgumentTypeError`, a `TypeError` that is also a `ValueError` (`ServiceApp(service_name=None): the service name must be a string, got NoneType`), an invalid one `ValueError` (`ServiceApp(service_name='bad name'): a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`). A non-empty env value **overrides** the constructor value and renames the exchange and queue (`cmd.<name>.v1` / `queue.<name>.v1`), with one WARNING at start when they differ. An empty or blank value (`KBM_LEDSAS_SERVICE_NAME=` in a `.env` file or `docker run -e`) is read as unset. An invalid value stops the start with `Configuration error: KBM_LEDSAS_SERVICE_NAME='bad name': a service name is 1 to 64 characters: letters, digits, '.', '_' and '-', starting with a letter or digit`, the rule `ServiceApp(service_name=...)` states. |
 | `KBM_LEDSAS_RABBITMQ_URL` | Required | RabbitMQ connection URL (see "Transport security") |
 | `KBM_LEDSAS_BLOB_CONN_STRING` | Required | Azure Blob connection string, required even if your handlers never call `ctx.blob`. A value the storage client cannot read stops the start with `Configuration error: KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage connection string (...)` (the value is not repeated). So does a string that carries no credential, neither an `AccountKey` nor a `SharedAccessSignature` (or an empty one): storage would refuse every request with HTTP 403. So does an `AccountKey` the storage client cannot decode (for example one whose trailing `=` was lost in a copy); a key that decodes but is not the account's key is not caught here, and every storage request then fails with HTTP 403. A `BlobEndpoint` that is not an `http://` or `https://` URL with a host is refused at start too, with the same `Configuration error`. A value that starts or ends with a quote that is not part of a matching pair is read in one of two ways. Where the storage client reads the quote into the first or the last setting (`"DefaultEndpointsProtocol=https;...` or `...;EndpointSuffix=core.windows.net"`), it gets one WARNING at start (`KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that is not part of a matching pair: ...`), which names no part of the value; storage calls are then likely to fail, and a future release refuses such a value at start. Where the storage client cannot read it (a quote after the last `;`, as in `DefaultEndpointsProtocol=...;"`, or one in front of a first setting the string needs, as in `"BlobEndpoint=...`), the start stops with the `Configuration error` above, which then adds `It starts or ends with a quote character: quote the whole value with one matching pair of quotes, or not at all.`; a quote after the `AccountKey` stops it with `its AccountKey contains a quote character, so it is not valid base64; quote the whole value with one matching pair of quotes, or not at all` (the value is not repeated). The previous release stopped the start in these cases too, without the quote hint. A shared access signature (SAS) connection string (`BlobEndpoint=https://<account>.blob.core.windows.net;SharedAccessSignature=<token>`) works too and can be limited to the containers and permissions the service needs. |
 | `KBM_LEDSAS_ALLOWED_CONTAINERS` | _(unset)_ | Comma-separated containers `ctx.blob` may use (`input,results`); see "Container allowlist". Unset, empty or blank: no restriction. |
@@ -122,7 +122,7 @@ How every value is read:
 | `KBM_LEDSAS_TENANT` | _(unset)_ | Optional tenant for topology names (see "AMQP Topology"). Validated `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, 1..64 chars. |
 | `KBM_LEDSAS_DEBUG` | `0` | If `1` (or `true`), print the full traceback of a configuration error at start instead of the one-line message. |
 | `KBM_LEDSAS_CONNECT_TIMEOUT` | `15` | Seconds one connection attempt to the broker may take (`1` to `300`), at start and on every reconnect. The SDK first logs `Connecting to the AMQP broker at amqp://***:***@<host>:<port>/ (timeout 15s, heartbeat 60s)` (the URL's user name and password, every value of its query string and its fragment are masked: `amqps://***:***@host:5671/vhost?heartbeat=***`). A broker that does not answer fails the start within this time (`Could not connect to the AMQP broker at ...: no answer within 15s (KBM_LEDSAS_CONNECT_TIMEOUT) ...`, then the closing ERROR line `ServiceApp exiting (startup failure already reported above). Reason class: ...` and exit code 1) instead of after the operating system's 75 s to 2+ minutes. |
-| `KBM_LEDSAS_HEARTBEAT` | `60` | AMQP heartbeat interval in seconds that the SDK asks the broker for (`0` to `600`; `0` turns heartbeats off, and with it the detection of a broker that stops answering). The default `60` is the interval earlier releases already used. A dead broker or network path is detected after `3 × (interval + 1)` seconds (183 s at the default 60) plus up to half an interval, and the SDK reconnects (see "Broker outages are SDK log events"). Until then `/ready` keeps answering `200`: a broker that stops answering without closing the connection (a paused container, a network path that drops packets) takes a readiness probe that long to see. Where failover time matters, lower the interval (at `15`, about 48 to 56 s). A handler that blocks the event loop longer than about two heartbeat intervals loses the connection, and the redelivery counts toward `KBM_LEDSAS_MAX_RETRIES` (see "Blocking code is not timed out"): run blocking work with `asyncio.to_thread(...)` rather than raising the heartbeat. A `?heartbeat=` in `KBM_LEDSAS_RABBITMQ_URL` wins over this setting (only in lowercase: the AMQP client library ignores another spelling such as `?HEARTBEAT=`, and the SDK then adds its own); its value must be a whole number from `0` to `600`, else `Configuration error: KBM_LEDSAS_RABBITMQ_URL: ?heartbeat='abc' is not a whole number of seconds between 0 and 600 (0 turns heartbeats off, so a broker that stops answering is not detected)`. |
+| `KBM_LEDSAS_HEARTBEAT` | `60` | AMQP heartbeat interval in seconds that the SDK asks the broker for (`0` to `600`; `0` turns heartbeats off, and with it the detection of a broker that stops answering). `0` is used as set, with one WARNING at start: `AMQP heartbeats are off (KBM_LEDSAS_HEARTBEAT=0): a broker or network path that stops answering without closing the connection is not detected, so the SDK does not reconnect and /ready keeps answering 200. Set a heartbeat interval from 1 to 600 seconds (KBM_LEDSAS_HEARTBEAT, 60 by default).` (it says `(KBM_LEDSAS_RABBITMQ_URL sets heartbeat=0)` when the URL's `?heartbeat=0` sets it). The default `60` is the interval earlier releases already used. A dead broker or network path is detected after `3 × (interval + 1)` seconds (183 s at the default 60) plus up to half an interval, and the SDK reconnects (see "Broker outages are SDK log events"). Until then `/ready` keeps answering `200`: a broker that stops answering without closing the connection (a paused container, a network path that drops packets) takes a readiness probe that long to see. Where failover time matters, lower the interval (at `15`, about 48 to 56 s). A handler that blocks the event loop longer than about two heartbeat intervals loses the connection, and the redelivery counts toward `KBM_LEDSAS_MAX_RETRIES` (see "Blocking code is not timed out"): run blocking work with `asyncio.to_thread(...)` rather than raising the heartbeat. A `?heartbeat=` in `KBM_LEDSAS_RABBITMQ_URL` wins over this setting (only in lowercase: the AMQP client library ignores another spelling such as `?HEARTBEAT=`, and the SDK then adds its own); its value must be a whole number from `0` to `600`, else `Configuration error: KBM_LEDSAS_RABBITMQ_URL: ?heartbeat='abc' is not a whole number of seconds between 0 and 600 (0 turns heartbeats off, so a broker that stops answering is not detected)`. |
 | `KBM_LEDSAS_DEPLOYMENT_ID` | _(unset)_ | Your build or deployment identifier (for example the commit id), reported as `deployment_id` by `/health` and `/ready` and on the start record of the log (see "Deployment id"). The SDK does not set it. Surrounding whitespace and one matched pair of surrounding quotes are removed, and a blank value counts as unset. |
 | `KBM_LASTCOMMITID` | _(unset)_ | Older alias of `KBM_LEDSAS_DEPLOYMENT_ID`, read only when that is unset or blank; prefer `KBM_LEDSAS_DEPLOYMENT_ID`. |
 
@@ -891,11 +891,14 @@ dead-letter queue, publish its body again to the command exchange with a
 `message_id` for every command"), then acknowledge it. Run the recipe,
 with the service running, as
 `python replay_dlq.py csv-processor` (with a tenant,
-`<tenant>.<service>`); it reads `KBM_LEDSAS_RABBITMQ_URL`. Save it as `replay_dlq.py`:
+`<tenant>.<service>`); it reads `KBM_LEDSAS_RABBITMQ_URL`. It needs only
+`aio-pika`: run it with the service's Python, or in a virtual environment
+of its own after `pip install aio-pika` (it works with `pamqp` 3.3 to 6,
+the AMQP frame decoder `aio-pika` installs). Save it as `replay_dlq.py`:
 
 ```python
 import asyncio, json, logging, os, re, sys, uuid
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlsplit
 import aio_pika
 from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
@@ -911,25 +914,28 @@ def install_tolerant_decoders() -> None:
     # reply_to, ...) or header names are not UTF-8. The client library's
     # decoder refuses such a message and drops the connection, so the
     # recipe decodes them as the service does: each byte that is not UTF-8
-    # is kept (surrogateescape), and the body can be replayed.
+    # is kept (surrogateescape), and the body can be replayed. The two
+    # wrappers pass on any further argument the decoder is called with
+    # (pamqp 6 passes the nesting depth of a table), so the recipe works with
+    # pamqp 3.3 to 6.
     short_str, field_table = decode.short_str, decode.field_table
 
-    def tolerant_short_str(value: bytes) -> tuple[int, str]:
+    def tolerant_short_str(value: bytes, *more: Any, **named: Any) -> tuple[int, str]:
         try:
-            return short_str(value)
+            return short_str(value, *more, **named)
         except UnicodeDecodeError:
             return value[0] + 1, bytes(value[1:value[0] + 1]).decode("utf-8", "surrogateescape")
 
-    def tolerant_field_table(value: bytes) -> tuple[int, FieldTable]:
+    def tolerant_field_table(value: bytes, *more: Any, **named: Any) -> tuple[int, FieldTable]:
         try:
-            return field_table(value)
+            return field_table(value, *more, **named)
         except UnicodeDecodeError:
             data: FieldTable = {}
             end, offset = 4 + int.from_bytes(value[0:4], "big"), 4
             while offset < end:
                 key_end = offset + 1 + value[offset]
                 key = bytes(value[offset + 1:key_end]).decode("utf-8", "surrogateescape")
-                consumed, data[key] = decode.embedded_value(value[key_end:])
+                consumed, data[key] = decode.embedded_value(value[key_end:], *more, **named)
                 offset = key_end + consumed
             return end, data
 
@@ -2011,7 +2017,7 @@ traceback and in its stack.
 | `AccountKey=` / `account_key=`, `SharedAccessSignature=`, `SharedAccessKey=`, `Password=` / `Pwd=` values, quoted or not | `AccountKey="***"`, `'account_key': '***'` |
 | a `Bearer` token | `Authorization: Bearer ***` |
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
-| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-encoded or percent-decoded, also where the text splits it with whitespace or a line break, a control or format character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded, reversed, split by other characters) is not recognised: keep secrets out of error texts | `***` |
+| the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-decoded, or percent-encoded in any way (any of its characters as `%XX`, with upper- or lower-case hex digits, as `urllib.parse.quote` writes it with or without `safe=''`; a space also as `+`), also where the text splits it with whitespace or a line break, a control or format character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded twice, base64-encoded, reversed, split by other characters, or split inside the escapes of one encoded character) is not recognised: keep secrets out of error texts | `***` |
 
 A dict, list, tuple or set field is masked in a copy, item by item (a
 part nested too deeply becomes `<withheld: too deeply nested or too large
@@ -2215,11 +2221,13 @@ Cancelling a handler stops only its coroutine. Work it started with
 `asyncio.to_thread(...)` or in an executor **keeps running** after the
 timeout: it uses CPU and memory for a result nobody receives, holds an
 executor thread, and the retry starts a second copy beside it. When a
-handler times out while such threads still run, the SDK logs one WARNING
-(once per process for each command name) with their count (`N thread(s)
-of the default executor still running after a handler timeout: work
-started with asyncio.to_thread or loop.run_in_executor cannot be cancelled,
-...`, field `running_threads`). At shutdown the process exits only once such
+handler times out while threads of the default executor still run, the
+SDK logs one WARNING (once per process for each command name) with their
+count (`N thread(s) of the default executor still running after a handler
+timeout: work started with asyncio.to_thread or loop.run_in_executor cannot
+be cancelled, ...`, field `running_threads`). The count takes in every
+busy thread of the default executor, started by this command or by another
+one: the WARNING can also name a command whose handler started none. At shutdown the process exits only once such
 threads have finished: with any still running, the SDK logs `Waiting for N
 worker thread(s) started with asyncio.to_thread or loop.run_in_executor
 ...` (field `running_threads`) before `ServiceApp shutdown complete`. A
@@ -2796,7 +2804,9 @@ before the service started ...`, instead of waiting up to
 **Shutdown in containers.** A container runtime sends SIGTERM, waits a
 grace period, then sends SIGKILL. An idle service exits within about a
 second; a busy one waits for its handlers, up to
-`KBM_LEDSAS_HANDLER_TIMEOUT`. A command still running at the SIGKILL gets
+`KBM_LEDSAS_HANDLER_TIMEOUT`. After a stop by SIGTERM or SIGINT the
+process exits with code 0, so a restart policy such as `on-failure` does
+not start it again; a failed start exits with code 1. A command still running at the SIGKILL gets
 no reply and runs again after the restart. Set the grace period above the
 longest handler run plus about 10 s: `docker stop -t <seconds>` (Docker's
 default is 10 s), `stop_grace_period:` in Compose,

@@ -365,7 +365,7 @@ cp .env.example .env                                            # the local sett
 and, in a second shell in the same directory:
 
 ```bash
-(set -a; . ./.env; set +a; exec .venv/bin/python scripts/send_hello.py Ada)   # prints "greeting: hello Ada"
+(set -a; . ./.env; set +a; exec .venv/bin/python scripts/send_hello.py Ada)   # ends with "greeting: hello Ada"
 ```
 
 ## Container base image
@@ -411,6 +411,9 @@ RUN PIP_ROOT_USER_ACTION=ignore python -m pip uninstall --yes pip \
  && ! python -c "import pip" 2>/dev/null \
  && ! find / -xdev \( -path '*/site-packages/pip' -o -name 'pip-*.dist-info' \) -print | grep .
 USER 1000:1000
+# The health server's port (KBM_LEDSAS_HEALTH_PORT); a note for the image's users, it publishes
+# nothing. Probes from outside the container also need KBM_LEDSAS_HEALTH_HOST=0.0.0.0.
+EXPOSE 8090
 CMD ["python", "my_service.py"]
 ```
 

@@ -3,7 +3,8 @@
 - ``.github/scripts/normalize_sdist.py``: the sdist's archive headers name no
   account and no build time, and two builds give the same bytes;
 - ``.github/scripts/finish_sbom.py``: the SBOM keeps only the dependency edges
-  the packages declare without an extra; it names who supplies the SDK and each
+  the packages declare without an extra, and a component's required-extra property
+  only for an extra a package of the environment requires; it names who supplies the SDK and each
   dependency (names only, no e-mail address) and the platform the closure was
   resolved for (its CycloneDX 1.6 validation runs in the release workflow).
 """
@@ -122,6 +123,52 @@ def test_the_sbom_drops_edges_that_only_an_extra_declares():
         "pamqp==4.0.1": None,
         "azure-core==1.0": ["requests==2.0"],
         "root-component": ["aiohttp==3.0", "pamqp==4.0.1"],
+    }
+
+
+def test_the_sbom_keeps_a_required_extra_only_when_a_package_requires_it():
+    finish = load("finish_sbom")
+    extra = "cdx:python:package:required-extra"
+    raw = {
+        "components": [
+            # azure-storage-blob asks for azure-core[aio] only under its own "aio" extra
+            {
+                "bom-ref": "azure-core==1.0",
+                "name": "azure-core",
+                "properties": [{"name": extra, "value": "aio"}, {"name": "other", "value": "kept"}],
+            },
+            {
+                "bom-ref": "uvicorn==1.0",
+                "name": "uvicorn",
+                "properties": [{"name": extra, "value": "standard"}],
+            },
+            {
+                "bom-ref": "pamqp==4.0.1",
+                "name": "pamqp",
+                "properties": [{"name": extra, "value": "codegen"}],
+            },
+            {"bom-ref": "aiormq==7.0", "name": "aiormq"},
+        ],
+    }
+    report = {
+        "install": [
+            {
+                "metadata": {
+                    "name": "azure-storage-blob",
+                    "requires_dist": ["azure-core>=1.30", 'azure-core[aio]>=1.30; extra == "aio"'],
+                }
+            },
+            {"metadata": {"name": "app", "requires_dist": ["Uvicorn[Standard]>=0.1", "pamqp"]}},
+        ]
+    }
+    dropped = finish.prune_required_extras(raw, report)
+    assert dropped == ["azure-core==1.0[aio]", "pamqp==4.0.1[codegen]"]
+    props = {c["name"]: c.get("properties") for c in raw["components"]}
+    assert props == {
+        "azure-core": [{"name": "other", "value": "kept"}],
+        "uvicorn": [{"name": extra, "value": "standard"}],
+        "pamqp": None,
+        "aiormq": None,
     }
 
 
