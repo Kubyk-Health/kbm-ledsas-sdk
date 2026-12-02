@@ -13,8 +13,10 @@ Quick Start:
     https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/docs/SDK_API_REFERENCE.md, has the full API):
 
     import logging
+    from typing import Any
+
     import kbm_ledsas_sdk
-    from kbm_ledsas_sdk import ServiceApp, errors
+    from kbm_ledsas_sdk import ExecutionContext, ServiceApp, errors
 
     # Your own log records in the SDK's JSON format, extra= fields
     # included. The SDK writes its own records itself, in
@@ -26,7 +28,7 @@ Quick Start:
     app = ServiceApp(service_name="word-counter")
 
     @app.handler("CountWords")
-    async def handle(ctx, req: dict) -> dict:
+    async def handle(ctx: ExecutionContext, req: dict[str, Any]) -> dict[str, Any]:
         text = req.get("text")
         if not isinstance(text, str):
             # user_message is what the caller sees; the internal
@@ -42,7 +44,7 @@ Quick Start:
     # /ready answers; it does not hold back commands, so do warm-up work
     # (loading a model, ...) before app.run().
     @app.liveness_check("worker_alive")
-    def _():
+    def _() -> bool:
         return True
 
     if __name__ == "__main__":

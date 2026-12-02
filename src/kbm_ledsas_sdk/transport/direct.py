@@ -589,6 +589,7 @@ class DirectTransport(Transport):
             # KBM_LEDSAS_LOG_LEVEL=DEBUG is exactly the level a stuck
             # user turns on; the URL in plaintext would put their
             # broker credentials in their log aggregator.
+            self._warn_heartbeat_off()
             logger.info(
                 "Connecting to the AMQP broker at %s (timeout %gs, heartbeat %s)",
                 _scrub_url_credentials(self.rabbitmq_url),
@@ -1510,6 +1511,25 @@ class DirectTransport(Transport):
         """``60s`` / ``off`` for the connect record."""
         value = self._effective_heartbeat()
         return "off" if value == 0 else f"{value}s"
+
+    def _warn_heartbeat_off(self) -> None:
+        """One WARNING when heartbeats are off (``KBM_LEDSAS_HEARTBEAT=0``,
+        or ``heartbeat=0`` in the broker URL's query): the service then
+        does not notice a broker that stops answering without closing the
+        connection. Names the setting, no part of the URL. The value is
+        used, as before."""
+        if self._effective_heartbeat() != 0:
+            return
+        from_url = _url_heartbeat(urlsplit(str(self.rabbitmq_url)).query) is not None
+        logger.warning(
+            "AMQP heartbeats are off (%s): a broker or network path that "
+            "stops answering without closing the connection is not "
+            "detected, so the SDK does not reconnect and /ready keeps "
+            "answering 200. Set a heartbeat interval from 1 to 600 seconds "
+            "(KBM_LEDSAS_HEARTBEAT, 60 by default).",
+            "KBM_LEDSAS_RABBITMQ_URL sets heartbeat=0" if from_url else "KBM_LEDSAS_HEARTBEAT=0",
+            extra={"heartbeat": 0},
+        )
 
     def _heartbeat_timeout_text(self) -> str:
         """How long the client library waits for a frame before it closes

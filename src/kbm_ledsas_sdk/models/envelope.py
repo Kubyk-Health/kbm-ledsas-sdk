@@ -163,7 +163,7 @@ class Envelope(_ValidatedCopyModel, frozen=True):
     )
 
     deadline: datetime | None = Field(
-        None,
+        default=None,
         description=(
             "Handler should finish before this time: an ISO 8601 / RFC "
             "3339 timestamp string with a timezone"
@@ -211,7 +211,7 @@ class Envelope(_ValidatedCopyModel, frozen=True):
     # strict: an integer only ("5", 5.0 and true are refused instead of
     # being converted).
     priority: int | None = Field(
-        None,
+        default=None,
         description="Message priority (an integer 0-9, higher is more urgent)",
         ge=0,
         le=9,
@@ -219,7 +219,7 @@ class Envelope(_ValidatedCopyModel, frozen=True):
     )
 
     job_id: str | None = Field(
-        None,
+        default=None,
         description=(
             "Optional caller-chosen job identifier for business-level "
             "tracking. Like correlation_id, it is echoed exactly as the "

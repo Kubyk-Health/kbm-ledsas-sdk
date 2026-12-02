@@ -17,6 +17,7 @@ from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote as _url_quote
+from urllib.parse import quote_plus as _url_quote_plus
 from urllib.parse import unquote as _url_unquote
 
 # The datefmt older releases passed for the JSON ``timestamp`` (local time,
@@ -896,8 +897,9 @@ def redact_secrets(text: str) -> str:
 
 def mask_configured_secrets(text: str) -> str:
     """``text`` with only the secrets the SDK is configured with masked
-    (``***``, also where the text splits one with a line break; see
-    :func:`register_secret`), and no pattern-based masking:
+    (``***``, also where the text splits one with a line break or
+    percent-encodes any of its characters; see :func:`register_secret`),
+    and no pattern-based masking:
     for texts a handler wrote for the caller (a ``user_message``, a status
     ``stage`` / ``note``), which reach the caller as written otherwise."""
     if not isinstance(text, str) or not _REGISTERED_SECRETS:
@@ -915,17 +917,28 @@ def mask_configured_secrets(text: str) -> str:
 # a repr() or a JSON text writes them (a backslash then n, r or t). A
 # configured secret is also masked with any run of these between its
 # characters (see _mask_split_secrets).
-_SECRET_SPLIT = re.compile(
-    "(?:[\\s\x00-\x1f\x7f-\x9f\u2028\u2029" + _FORMAT_CHARS + "]|\\\\[nrt])+"
+_SECRET_SPLIT_PATTERN = "(?:[\\s\x00-\x1f\x7f-\x9f  " + _FORMAT_CHARS + "]|\\\\[nrt])+"
+_SECRET_SPLIT = re.compile(_SECRET_SPLIT_PATTERN)
+# One pass over a text for its searchable view (see _searchable_view): a run
+# of separators (group 1, dropped) or a run of percent escapes, upper- or
+# lower-case hex (group 2, decoded).
+_SECRET_VIEW_TOKEN = re.compile("(" + _SECRET_SPLIT_PATTERN + ")|((?:%[0-9A-Fa-f]{2})+)")
+# The separators inside the decoded text of a run of escapes (an encoded
+# line break splits a secret as a raw one does).
+_DECODED_SPLIT = re.compile(_SECRET_SPLIT_PATTERN)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+# The skeletons of the configured secrets (the searchable view of each
+# registered form, 6+ characters), with the characters each needs (as
+# written or as a percent escape), rebuilt only when the registry changes
+# (see _split_secret_skeletons).
+_skeleton_cache: "tuple[frozenset[str], tuple[tuple[str, tuple[tuple[str, ...], ...]], ...]]" = (
+    frozenset(),
+    (),
 )
-
-
-# The skeletons of the configured secrets (each registered form without
-# its separators, 6+ characters), with the characters each needs, rebuilt
-# only when the registry changes (see _split_secret_skeletons).
-_skeleton_cache: "tuple[frozenset[str], tuple[tuple[str, str], ...]]" = (frozenset(), ())
 # At most this many characters of a skeleton are looked up in a text before
-# the separators are removed (the rarest kinds first).
+# its searchable view is built (the rarest kinds first).
 _SKELETON_PROBE_CHARS = 16
 
 
@@ -937,21 +950,132 @@ def _probe_order(char: str) -> "tuple[int, str]":
     return (1 if char.isdigit() else 0, char)
 
 
-def _split_secret_skeletons() -> "tuple[tuple[str, str], ...]":
-    """``((skeleton, probe characters), ...)`` for the configured secrets,
-    from a snapshot of the registry; recomputed only when the registry
-    holds other values than at the last call."""
+def _probe_forms(char: str) -> "tuple[str, ...]":
+    """How a text can hold ``char`` of a skeleton: as written, or as the
+    percent escape of its first UTF-8 byte (each hex digit in either
+    case)."""
+    code = ord(char)
+    if 0xDC80 <= code <= 0xDCFF:  # an escaped byte that is not UTF-8
+        first = code - 0xDC00
+    else:
+        first = char.encode("utf-8", "surrogatepass")[0]
+    hexed = f"{first:02X}"
+    forms = {char}
+    for high in {hexed[0], hexed[0].lower()}:
+        for low in {hexed[1], hexed[1].lower()}:
+            forms.add(f"%{high}{low}")
+    return tuple(sorted(forms))
+
+
+def _decode_escapes(run: str, origin: int, piece: Any) -> None:
+    """Hand ``piece(chunk, origin, width)`` the decoded text of ``run`` (one
+    or more ``%XX`` escapes starting at ``origin`` in the text), without the
+    separators it decodes to: a UTF-8 sequence becomes its character, any
+    other byte a stand-in character of its own (U+DC80-U+DCFF, as Python's
+    surrogateescape writes it); ``width`` is the number of text characters
+    each decoded character stands for."""
+    data = bytes.fromhex(run.replace("%", ""))
+    if data.isascii():
+        _decoded_pieces(data.decode("ascii"), origin, 3, piece)
+        return
+    index = 0
+    plain = 0  # where the current run of ASCII bytes started
+    while index < len(data):
+        byte = data[index]
+        if byte < 0x80:
+            index += 1
+            continue
+        if index > plain:
+            _decoded_pieces(data[plain:index].decode("ascii"), origin + 3 * plain, 3, piece)
+        size = (
+            2
+            if 0xC2 <= byte <= 0xDF
+            else 3 if 0xE0 <= byte <= 0xEF else 4 if 0xF0 <= byte <= 0xF4 else 1
+        )
+        char = ""
+        if size > 1:
+            try:
+                char = data[index : index + size].decode("utf-8")
+            except UnicodeDecodeError:
+                char = ""
+        if len(char) != 1:
+            char, size = chr(0xDC00 + byte), 1
+        if not _DECODED_SPLIT.fullmatch(char):
+            piece(char, origin + 3 * index, 3 * size)
+        index += size
+        plain = index
+    if plain < len(data):
+        _decoded_pieces(data[plain:].decode("ascii"), origin + 3 * plain, 3, piece)
+
+
+def _decoded_pieces(decoded: str, origin: int, width: int, piece: Any) -> None:
+    position = 0
+    for match in _DECODED_SPLIT.finditer(decoded):
+        if match.start() > position:
+            piece(decoded[position : match.start()], origin + width * position, width)
+        position = match.end()
+    if position < len(decoded):
+        piece(decoded[position:], origin + width * position, width)
+
+
+def _searchable_view(text: str) -> "tuple[str, list[int], list[int], list[int]]":
+    """``(view, starts, origins, widths)``: ``text`` without its separators
+    (``_SECRET_SPLIT``) and with each percent escape (``%XX``, upper- or
+    lower-case hex) decoded, in one pass; piece ``i`` of the view starts at
+    ``starts[i]`` and comes from ``text[origins[i]:]``, each of its
+    characters standing for ``widths[i]`` characters of the text (1 as
+    written, 3 for an escape, 3 per byte for an encoded UTF-8 sequence).
+    Linear in the length of the text."""
+    parts: list[str] = []
+    starts: list[int] = []
+    origins: list[int] = []
+    widths: list[int] = []
+    length = 0
+
+    def piece(chunk: str, origin: int, width: int) -> None:
+        nonlocal length
+        parts.append(chunk)
+        starts.append(length)
+        origins.append(origin)
+        widths.append(width)
+        length += len(chunk)
+
+    position = 0
+    for match in _SECRET_VIEW_TOKEN.finditer(text):
+        if match.start() > position:
+            piece(text[position : match.start()], position, 1)
+        escapes = match.group(2)
+        if escapes is not None:
+            _decode_escapes(escapes, match.start(), piece)
+        position = match.end()
+    if position < len(text):
+        piece(text[position:], position, 1)
+    return "".join(parts), starts, origins, widths
+
+
+def _split_secret_skeletons() -> "tuple[tuple[str, tuple[tuple[str, ...], ...]], ...]":
+    """``((skeleton, probe), ...)`` for the configured secrets, from a
+    snapshot of the registry: each registered form's searchable view (see
+    :func:`_searchable_view`), with the forms a text can hold each of its
+    probe characters in; recomputed only when the registry holds other
+    values than at the last call."""
     global _skeleton_cache
     snapshot = frozenset(tuple(_REGISTERED_SECRETS))
     if snapshot == _skeleton_cache[0]:
         return _skeleton_cache[1]
     skeletons = set()
     for secret in snapshot:
-        skeleton = _SECRET_SPLIT.sub("", secret)
+        skeleton = _searchable_view(_SECRET_SPLIT.sub("", secret))[0]
         if len(skeleton) >= _REGISTERED_SECRET_MIN_LENGTH and skeleton != "***":
             skeletons.add(skeleton)
     built = tuple(
-        (skeleton, "".join(sorted(set(skeleton), key=_probe_order)[:_SKELETON_PROBE_CHARS]))
+        (
+            skeleton,
+            tuple(
+                _probe_forms(c)
+                for c in sorted(set(skeleton), key=_probe_order)[:_SKELETON_PROBE_CHARS]
+            ),
+        )
         for skeleton in sorted(skeletons)
     )
     _skeleton_cache = (snapshot, built)
@@ -962,57 +1086,74 @@ def _mask_split_secrets(text: str) -> str:
     """``text`` with each configured secret (see :func:`register_secret`)
     masked (``***``) also where the text splits it with whitespace, a line
     break, a control or format character, or an escaped line break or tab
-    (``_SECRET_SPLIT``) between its characters: from its first character to
-    its last, whatever lies between. Runs after the exact masking.
+    (``_SECRET_SPLIT``) between its characters, and where it percent-encodes
+    any of its characters (``%2F`` or ``%2f`` for ``/``, as
+    ``urllib.parse.quote`` writes it with or without ``safe=''``, or any
+    other choice of characters): from its first character to its last,
+    whatever lies between. Runs after the exact masking.
 
     Linear in the length of the text: a secret can only match where the
-    text holds each of its characters and is at least as long (checked
-    first, with ``in`` and ``len``; this never skips a real match); only
-    then are the separators removed once, each candidate secret is searched
-    in what remains with ``str.find``, and a match is mapped back to the
-    text through the start of each piece between separators. The registry
-    is read from a snapshot. Raises nothing of its own; an error propagates
-    to the caller's fail-closed handling."""
+    text holds each of its characters (as written or as an escape) and is
+    at least as long (checked first, with ``in`` and ``len``; this never
+    skips a real match); only then is the searchable view built once (see
+    :func:`_searchable_view`), each candidate secret is searched in it with
+    ``str.find``, and a match is mapped back to the text through the start
+    and the width of each piece, so the masked span covers every character
+    of the text the match came from. A ``%`` right before a secret whose
+    first characters are hex digits (``%`` then ``ab12...``) is read as an
+    escape by the view; such a secret is also found from its third (or
+    second) character on where the text holds its first characters as
+    written right before. The registry is read from a snapshot. Raises
+    nothing of its own; an error propagates to the caller's fail-closed
+    handling."""
     if not _REGISTERED_SECRETS:
         return text
     skeletons = _split_secret_skeletons()
     candidates = [
         skeleton
         for skeleton, probe in skeletons
-        if len(skeleton) <= len(text) and all(c in text for c in probe)
+        if len(skeleton) <= len(text)
+        and all(any(form in text for form in forms) for forms in probe)
     ]
-    if not candidates or not _SECRET_SPLIT.search(text):
+    if not candidates or not _SECRET_VIEW_TOKEN.search(text):
         return text
-    joined = _SECRET_SPLIT.sub("", text)
-    found = [s for s in candidates if s in joined]
-    if not found:
-        return text
-    # piece_starts[i]: where piece i starts in ``joined``; piece_origins[i]:
-    # where it starts in ``text``.
-    piece_starts: list[int] = []
-    piece_origins: list[int] = []
-    position = 0
-    length = 0
-    for match in _SECRET_SPLIT.finditer(text):
-        if match.start() > position:
-            piece_starts.append(length)
-            piece_origins.append(position)
-            length += match.start() - position
-        position = match.end()
-    if position < len(text):
-        piece_starts.append(length)
-        piece_origins.append(position)
+    view, piece_starts, piece_origins, piece_widths = _searchable_view(text)
+
+    def piece_of(index: int) -> int:
+        return bisect.bisect_right(piece_starts, index) - 1
 
     def origin(index: int) -> int:
-        piece = bisect.bisect_right(piece_starts, index) - 1
-        return piece_origins[piece] + (index - piece_starts[piece])
+        piece = piece_of(index)
+        return piece_origins[piece] + (index - piece_starts[piece]) * piece_widths[piece]
+
+    def after(index: int) -> int:
+        # Just past the text characters view character ``index`` came from.
+        piece = piece_of(index)
+        return piece_origins[piece] + (index - piece_starts[piece] + 1) * piece_widths[piece]
 
     spans = []
-    for skeleton in found:
-        start = joined.find(skeleton)
+    for skeleton in candidates:
+        start = view.find(skeleton)
         while start != -1:
-            spans.append((origin(start), origin(start + len(skeleton) - 1) + 1))
-            start = joined.find(skeleton, start + len(skeleton))
+            spans.append((origin(start), after(start + len(skeleton) - 1)))
+            start = view.find(skeleton, start + len(skeleton))
+        if "%" not in text:
+            continue
+        # A '%' before the secret took its first one or two characters
+        # into an escape: find the rest, with those characters as written
+        # right before it in the text.
+        for cut in (1, 2):
+            head, tail = skeleton[:cut], skeleton[cut:]
+            if not all(c in _HEX_DIGITS for c in head):
+                break
+            start = view.find(tail)
+            while start != -1:
+                at = origin(start)
+                if at >= cut and text[at - cut : at] == head:
+                    spans.append((at - cut, after(start + len(tail) - 1)))
+                start = view.find(tail, start + 1)
+    if not spans:
+        return text
     spans.sort()
     out = []
     end = 0
@@ -1031,8 +1172,9 @@ def register_secret(value: Any) -> None:
     """Mask ``value`` (and its percent-encoded and percent-decoded forms)
     wherever a record or a reply text quotes it, also split by whitespace,
     a line break, a control or format character, or an escaped line break
-    or tab between its characters (see :func:`_mask_split_secrets`), in
-    addition to the
+    or tab between its characters, and with any of its characters
+    percent-encoded (upper- or lower-case hex; a space also as ``+``) (see
+    :func:`_mask_split_secrets`), in addition to the
     pattern-based masking (see :func:`redact_secrets`). The SDK registers
     the secrets it is configured with (the broker password, the storage
     account key or SAS signature) when its configuration is read; values
@@ -1042,6 +1184,7 @@ def register_secret(value: Any) -> None:
     forms = {value}
     try:
         forms.add(_url_quote(value, safe=""))
+        forms.add(_url_quote_plus(value, safe=""))
         forms.add(_url_unquote(value))
     except Exception:  # pragma: no cover - quote/unquote do not fail on text
         pass
@@ -1101,8 +1244,8 @@ def register_connection_secrets(rabbitmq_url: Any, blob_conn_string: Any) -> Non
     for a loopback host (``localhost``, ``127.0.0.1``, ``::1``: a broker on
     the developer's own machine, such as ``admin:admin@localhost``). The
     host is the one the client library connects to
-    (runtime.security.client_library_host); a URL that library cannot read
-    counts as remote.
+    (runtime.security.client_library_host). A broker URL that library
+    cannot read is not reported: the transport start refuses it.
 
     The password is taken both up to the ``@`` that ends the user info as
     the masking reads it (:func:`_userinfo_end`: a password holding an
@@ -1126,6 +1269,7 @@ def register_connection_secrets(rabbitmq_url: Any, blob_conn_string: Any) -> Non
         # Imported here: runtime.security imports this module.
         from kbm_ledsas_sdk.runtime.security import (
             LOOPBACK_HOSTS,
+            _client_library_refuses,
             ambiguous_url_fragments,
             client_library_host,
         )
@@ -1133,9 +1277,14 @@ def register_connection_secrets(rabbitmq_url: Any, blob_conn_string: Any) -> Non
         at = _userinfo_end(rest)
         if at > 0:
             user, colon, password = rest[:at].partition(":")
+            # Not for a URL the client library refuses: the transport start
+            # refuses it (runtime.security.check_client_library_reads), and
+            # the library reads no host from it, so a loopback URL would
+            # look remote here.
             if (
                 colon
                 and (user, password) != _WELL_KNOWN_BROKER_ACCOUNT
+                and not _client_library_refuses(rabbitmq_url)
                 and not _is_loopback(client_library_host(rabbitmq_url), LOOPBACK_HOSTS)
             ):
                 _report_short_secret("KBM_LEDSAS_RABBITMQ_URL", "broker password", password)

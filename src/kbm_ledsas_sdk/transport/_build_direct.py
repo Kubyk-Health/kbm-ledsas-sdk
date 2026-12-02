@@ -288,7 +288,7 @@ def warn_payload_setting_above_message_limit(config: SDKConfig) -> None:
     logger.warning(
         "%s=%s lets in commands above the documented limit of one command, "
         "%s (envelope and payload together): %s at start. Set it to %d or "
-        "less, or leave it unset, and send large data in a blob",
+        "less and send large data in a blob",
         _PAYLOAD_SETTING,
         shown,
         _mib(limits.MESSAGE_MAX_BYTES),
