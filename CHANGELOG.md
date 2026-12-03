@@ -24,7 +24,7 @@ In short:
 | A broker user name or password with unencoded `@`, `/`, `?`, `#`, quotes, brackets or control characters gets a WARNING | `KBM_LEDSAS_RABBITMQ_URL` | Percent-encode them: `urllib.parse.quote(value, safe='')` |
 | The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin |
 | `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies |
-| Every wrong-typed argument raises `errors.ArgumentTypeError` (a `TypeError` and a `ValueError`) | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` |
+| A wrong-typed argument of an SDK call or an error class raises `errors.ArgumentTypeError` (a `TypeError` and a `ValueError`) | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` |
 | Part of a broker password with an unencoded `@`, `/`, `?` or `#` could appear in log lines of the previous release (see "Security") | A service that used such a password | Rotate it, and write it percent-encoded |
 
 ### Upgrade notes
@@ -286,13 +286,17 @@ In short:
 - Typing: `ServiceApp.service_name` and the fields of `BlobRef`, `Envelope`, `Command`, `Response`
   and `Status` are read-only for type checkers too (they already were at run time); `upload_json`
   accepts dicts with non-`str` keys, as `json.dumps` writes them.
-- One argument type error for every SDK call: a wrong-typed argument raises
-  `errors.ArgumentTypeError` everywhere (the `ctx.blob` uploads' `data`, `overwrite`, `container`,
+- One argument type error for every SDK call and error class: a wrong-typed argument of these
+  raises `errors.ArgumentTypeError` (the `ctx.blob` uploads' `data`, `overwrite`, `container`,
   `path`, `stream` and its chunks, `upload_json`'s root, `upload_text`'s text, `download_stream`'s
   `chunk_size`, `blob_ref`, `ctx.emit_status`'s `stage`, `progress` and `note`, a health check that
-  is not callable, `ServiceApp(service_name=...)`). It is a `TypeError` and a `ValueError`, so an
-  `except TypeError` (or, for `chunk_size`, `except ValueError`) written for an earlier release
-  still catches it. A value of the right type that is out of range is still a `ValueError`.
+  is not callable, `ServiceApp(service_name=...)`, and the `message` and `user_message` of
+  `errors.SDKError`, `Retryable`, `Permanent` and `DeadlineExceeded` and the `message` and
+  `container` of `ContainerNotAllowed`, which raised a plain `TypeError`). It is a `TypeError` and a
+  `ValueError`, so an `except TypeError` (or, for `chunk_size`, `except ValueError`) written for an
+  earlier release still catches it. A value of the right type that is out of range is still a
+  `ValueError`, and the models keep pydantic's error: `BlobRef.from_uri` given something other
+  than a string raises a pydantic `ValidationError` (a `ValueError`), as before.
 - The cleartext refusal no longer calls a loopback address other than `localhost`, `127.0.0.1` or
   `::1` (such as `127.0.0.2`) "non-loopback": `amqp:// to host '127.0.0.2' would transmit
   credentials in cleartext: only localhost, 127.0.0.1 and ::1 are exempt from this check. ...`
@@ -332,6 +336,15 @@ In short:
 
 ### Fixed
 
+- A command whose AMQP headers nest tables or arrays deeper than the SDK decodes is dead-lettered
+  once, before its body is read, with one ERROR naming the header (never its value); consumption
+  goes on. Such a message (a headers table nested a few hundred levels deep) made the frame
+  decoder raise `RecursionError`: the connection closed, the broker delivered the message again
+  on every reconnect, and the service consumed nothing more until its queue was purged.
+- A command that used up its retries and whose final error reply cannot be sent (its reply
+  exchange is gone) also logs the `Max retries (N) exceeded, sending to DLQ` ERROR, after the
+  reply failure's own ERROR `Failed to send response to reply_to exchange ...`; an alert on the
+  `Max retries` line now counts it.
 - `Envelope`'s optional fields (`deadline`, `priority`, `job_id`) are optional for type checkers
   too: mypy --strict and pyright strict no longer require them as arguments. Nothing changes at run
   time.
@@ -406,6 +419,14 @@ In short:
   about 3 minutes. A sender whose wait is also the command's AMQP `expiration` must raise it for
   those cases (for example to 240 s), or the command is dead-lettered between two attempts, with
   no reply. The figures were 7.5 s, 40 s and "allow 30 s or more".
+- Docs: the dead-letter replay recipe has no default service name or broker URL: without a
+  service name it stops with one `error:` line and exit code 2, and a name outside the
+  service-name rule or an unset `KBM_LEDSAS_RABBITMQ_URL` is one `error:` line before it connects
+  (a malformed name printed a traceback, and the defaults could replay another service's dead
+  letters on a local broker). The sender recipe stops the same way when `KBM_LEDSAS_RABBITMQ_URL`
+  is not set. "Logging note" names the keys `json_log_formatter()` keeps for itself (`timestamp`,
+  `level`, `logger`, `message`: an `extra=` field with one of these names is left out), and "What
+  to alert on" says that a final reply that cannot be sent logs its own ERROR before `Max retries`.
 - Docs: the dead-letter replay recipe decodes AMQP properties and header names that are not UTF-8
   as the service does, so such a command is replayed instead of stopping the run; the replay and
   sender recipes report a virtual host that does not exist in one `error:` line instead of a
@@ -452,6 +473,11 @@ In short:
   `KeyError`) and when `my_service.py` is not running (it waited 60 s), and it publishes its
   command as persistent, as the example does. The README's "Local development" follows the
   example's own "Run it locally" steps instead of a second recipe.
+- The README's `send_command.py` reads `KBM_LEDSAS_RABBITMQ_URL` and `KBM_LEDSAS_BLOB_CONN_STRING`
+  as the SDK does: surrounding spaces and one matched pair of quotes (`"..."` or `'...'`, as
+  `docker run --env-file` passes them) are removed. The example's `send_hello.py` stops at once
+  with one `error:` line when the service is not running (nothing consumes its command queue),
+  instead of waiting for `--timeout`.
 - Docs: the README, the example and [UPGRADING.md](UPGRADING.md) show how to pin the base image by
   digest yourself (`docker buildx imagetools inspect`, then `FROM ...@sha256:<digest>`) and that a
   dependency bot can move the digest; [COMPATIBILITY.md](COMPATIBILITY.md) says the base image

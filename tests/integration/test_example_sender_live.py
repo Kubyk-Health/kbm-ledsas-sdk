@@ -1,11 +1,13 @@
 """The example's ``scripts/send_hello.py`` against a live RabbitMQ, with a
-service that declared its command exchange and queue and then stopped.
+service that declared its command exchange and queue.
 
-The command it sends expires after ``--timeout`` (a service started later
-never runs it), and the reply exchange and queue it declares are gone when
-it ends, after a timeout and after a SIGTERM. The broker is
-``LEDSAS_TEST_RABBITMQ_URL`` when set, else
-``amqp://guest:guest@127.0.0.1:5672/`` (see CONTRIBUTING.md).
+With the service stopped (nothing consumes its queue) the sender stops at
+once with one ``error:`` line and publishes nothing. With the service
+running but busy (its one consumer holds another command), the command it
+sends expires after ``--timeout`` (a service free later never runs it), and
+the reply exchange and queue it declares are gone when it ends, after a
+timeout and after a SIGTERM. The broker is ``LEDSAS_TEST_RABBITMQ_URL`` when
+set, else ``amqp://guest:guest@127.0.0.1:5672/`` (see CONTRIBUTING.md).
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -53,6 +56,40 @@ def stopped_service():
         yield service, queue
     finally:
         asyncio.run(declare(False))
+
+
+@pytest.fixture
+def busy_service(stopped_service):
+    """The service running and busy: one consumer of its queue holds a command it never
+    acknowledges and takes no other (prefetch 1), so the next command waits in the queue."""
+    service, queue = stopped_service
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    async def consume() -> aio_pika.abc.AbstractConnection:
+        connection = await aio_pika.connect(RABBITMQ_URL, timeout=10)
+        channel = await connection.channel()
+        await channel.set_qos(prefetch_count=1)
+        held = asyncio.Event()
+
+        async def hold(message: aio_pika.abc.AbstractIncomingMessage) -> None:
+            held.set()  # never acknowledged: the consumer stays busy
+
+        await (await channel.declare_queue(queue, passive=True)).consume(hold)
+        exchange = await channel.get_exchange(f"cmd.{service}.v1", ensure=True)
+        await exchange.publish(aio_pika.Message(b"{}"), routing_key="command")
+        await asyncio.wait_for(held.wait(), timeout=10)
+        return connection
+
+    connection = asyncio.run_coroutine_threadsafe(consume(), loop).result(timeout=30)
+    try:
+        yield service, queue
+    finally:
+        asyncio.run_coroutine_threadsafe(connection.close(), loop).result(timeout=30)
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=10)
+        loop.close()
 
 
 def _start(service: str, *args: str) -> subprocess.Popen[str]:
@@ -96,8 +133,25 @@ def _reply_names(stdout: str) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
-def test_the_command_expires_and_nothing_is_left(stopped_service):
+def test_a_stopped_service_stops_the_sender_at_once(stopped_service):
     service, command_queue = stopped_service
+    began = time.monotonic()
+    sender = _start(service, "--timeout", "60")
+    out, err = sender.communicate(timeout=30)
+    assert sender.returncode == 1, (out, err)
+    assert err.strip() == (
+        f"error: the service is not running (nothing consumes {command_queue}): "
+        "start it first (python main.py)"
+    ), err
+    assert time.monotonic() - began < 20  # it used to wait the whole --timeout
+    assert asyncio.run(_messages(command_queue)) == 0  # nothing was published
+    exchange, queue = _reply_names(out)
+    assert not asyncio.run(_exists("queue", queue))
+    assert not asyncio.run(_exists("exchange", exchange))
+
+
+def test_the_command_expires_and_nothing_is_left(busy_service):
+    service, command_queue = busy_service
     sender = _start(service, "--timeout", "2")
     out, err = sender.communicate(timeout=30)
     assert sender.returncode == 1, (out, err)
@@ -109,8 +163,8 @@ def test_the_command_expires_and_nothing_is_left(stopped_service):
     assert not asyncio.run(_exists("exchange", exchange))
 
 
-def test_sigterm_leaves_nothing_behind(stopped_service):
-    service, _ = stopped_service
+def test_sigterm_leaves_nothing_behind(busy_service):
+    service, _ = busy_service
     sender = _start(service, "--timeout", "30")
     deadline = time.monotonic() + 15
     lines = []

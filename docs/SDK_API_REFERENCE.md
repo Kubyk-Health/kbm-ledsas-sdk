@@ -476,6 +476,15 @@ as before. Your own `aio-pika` code in
 the same process then receives such a value as a `str` with lone
 surrogates instead of an error that closes its connection.
 
+**AMQP headers nested too deeply are dead-lettered too.** The decoder the
+service installs reads tables and arrays in the AMQP headers only down to
+a fixed nesting depth, far deeper than real headers go. A message whose
+headers nest deeper is dead-lettered once, before its body is read (no
+retry, no reply), with one ERROR naming the header (`headers[<name>]`,
+never its value); consumption goes on and the connection stays up. Your
+own `aio-pika` code in the same process receives such a table or array as
+a placeholder text instead of its value.
+
 **Memory.** A parsed body stays in memory until its command finishes and
 takes far more memory than its size (CPython 3.11 and 3.13, a 15.7 MB
 body: about 380 MB (24 times the body) for only empty arrays or objects; about 15
@@ -891,7 +900,9 @@ dead-letter queue, publish its body again to the command exchange with a
 `message_id` for every command"), then acknowledge it. Run the recipe,
 with the service running, as
 `python replay_dlq.py csv-processor` (with a tenant,
-`<tenant>.<service>`); it reads `KBM_LEDSAS_RABBITMQ_URL`. It needs only
+`<tenant>.<service>`); it reads `KBM_LEDSAS_RABBITMQ_URL`, and stops
+before connecting when that is not set or the service name is missing or
+not a service name. It needs only
 `aio-pika`: run it with the service's Python, or in a virtual environment
 of its own after `pip install aio-pika` (it works with `pamqp` 3.3 to 6,
 the AMQP frame decoder `aio-pika` installs). Save it as `replay_dlq.py`:
@@ -946,8 +957,8 @@ def install_tolerant_decoders() -> None:
     decode.short_str, decode.field_table = tolerant_short_str, tolerant_field_table
 
 # The service name (with a tenant: "<tenant>.<service>"), from the command line.
-SERVICE = sys.argv[1] if len(sys.argv) > 1 else "csv-processor"
-URL = os.environ.get("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/")
+SERVICE = sys.argv[1] if len(sys.argv) > 1 else ""
+URL = os.environ.get("KBM_LEDSAS_RABBITMQ_URL", "").strip()
 # False: a message that is not a readable command stays in the queue.
 # True: it is saved to a file in the current directory (readable by your
 # user only; it can hold personal data), then removed.
@@ -1044,7 +1055,7 @@ async def replay(url: str) -> None:
         try:
             dlq = await channel.declare_queue(f"dlq.queue.{SERVICE}.v1", passive=True)
             exchange = await channel.get_exchange(f"cmd.{SERVICE}.v1", ensure=True)
-        except aio_pika.exceptions.ChannelNotFoundEntity:
+        except (aio_pika.exceptions.ChannelNotFoundEntity, ValueError):
             sys.exit(f"error: no dead-letter queue dlq.queue.{SERVICE}.v1 or command "
                      f"exchange cmd.{SERVICE}.v1 on this broker; check the service "
                      f"name (and tenant) and that the service has started once")
@@ -1112,7 +1123,15 @@ async def replay(url: str) -> None:
         if unreadable and not REMOVE_UNREADABLE:
             print(f"{len(unreadable)} message(s) are not readable commands; left in the queue")
 
-asyncio.run(replay(URL))
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        print("error: usage: python replay_dlq.py <service>", file=sys.stderr)
+        sys.exit(2)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,128}", SERVICE):
+        sys.exit(f"error: {SERVICE!r} is not a service name")
+    if not URL:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL is not set")
+    asyncio.run(replay(URL))
 ```
 
 What the recipe does:
@@ -1153,6 +1172,13 @@ What the recipe does:
   password holds an unencoded `@`, `/`, `#`, `?` or `\` (part of it would
   be read as the host) is refused before connecting, with how to
   percent-encode it.
+- Before connecting: without a service name (or with more than one
+  argument), one `error:` line that shows the usage, exit code 2; a
+  service name outside the service-name rule (1 to 64 letters, digits,
+  `.`, `_` and `-`, starting with a letter or digit; with a tenant,
+  `<tenant>.<service>`) or an unset `KBM_LEDSAS_RABBITMQ_URL`, one
+  `error:` line, exit code 1. It has no default service name or broker
+  URL, so it never replays the dead letters of another service or broker.
 
 ### Sending Messages to a Service
 
@@ -1177,8 +1203,8 @@ import aio_pika
 # sender reports it in one line below.
 logging.getLogger("aiormq").setLevel(logging.CRITICAL)
 
-# Same broker as the service.
-URL = os.environ.get("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/")
+# Same broker as the service; no default, so the sender never reaches another broker.
+URL = os.environ.get("KBM_LEDSAS_RABBITMQ_URL", "").strip()
 EXCHANGE = "cmd.csv-processor.v1"  # cmd.{service_name}.v1
 
 
@@ -1216,6 +1242,8 @@ def broker_of(url: str) -> str:
 
 
 async def main() -> None:
+    if not URL:
+        sys.exit("error: KBM_LEDSAS_RABBITMQ_URL is not set")
     broker = broker_of(URL)
     try:
         connection = await aio_pika.connect(URL, timeout=10)
@@ -1291,7 +1319,9 @@ asyncio.run(main())
 - Publisher confirms, `on_return_raises=True` and `mandatory=True` make an
   undeliverable command fail the sender (exit code 1, one `error:` line)
   instead of vanishing; so do an unreachable broker, refused credentials
-  and a virtual host that does not exist.
+  and a virtual host that does not exist. An unset
+  `KBM_LEDSAS_RABBITMQ_URL` stops it before connecting, with one `error:`
+  line: it has no default broker URL.
 - No message names any part of the user name or password (`broker_of`
   above): write them percent-encoded in `KBM_LEDSAS_RABBITMQ_URL`; a URL
   whose password holds an unencoded `@`, `/`, `#`, `?` or `\` is refused
@@ -1416,7 +1446,14 @@ records without one), or keep JSON, which carries every field.
 
 `kbm_ledsas_sdk.json_log_formatter()` returns the SDK's JSON formatter, so
 your records come out in the SDK's shape **with** your `extra={...}`
-fields (a plain percent-format formatter never shows them).
+fields (a plain percent-format formatter never shows them). It keeps four
+keys for itself, `timestamp`, `level`, `logger` and `message`: an
+`extra=` field with one of these names is left out of the record, so give
+such a field another name (`event_time`, for example). On a record with a
+traceback, `exception` holds the traceback and replaces an `extra=` field
+of that name. Python's `logging` itself refuses, with a `KeyError`, an
+`extra=` key that names a `LogRecord` attribute (`name`, `msg`, `args`,
+`levelname`, ...), `message` or `asctime`.
 **Signature:** `json_log_formatter(datefmt: str | None = None)`. Without
 `datefmt` the `timestamp` is UTC, ISO 8601 with milliseconds and a `Z`
 (see "Timestamps"); a `datefmt` (`time.strftime` format) writes it in the
@@ -2148,17 +2185,21 @@ errors.ContainerNotAllowed(message: str, container: str)
 
 One rule for wrong-typed arguments: every SDK call (the `ctx.blob` calls,
 `ctx.emit_status`, `@app.handler`, `@app.liveness_check`,
-`@app.readiness_check` and `ServiceApp(service_name=...)`) refuses an
+`@app.readiness_check`, `ServiceApp(service_name=...)` and the
+constructors of the error classes above) refuses an
 argument of the wrong type (a command name that is not a string, a timeout
 that is not a number, a check that is not callable, an `overwrite` that is
 not a bool, ...): they raise `errors.ArgumentTypeError`, a `TypeError` that
 is also a `ValueError`, so an existing `except TypeError` or `except
 ValueError` still catches it. A value of the right type that is out of
-range raises `ValueError`.
+range raises `ValueError`. The models keep pydantic's error: a
+`BlobRef.from_uri` argument that is not a string raises a pydantic
+`ValidationError` (a `ValueError`; see "Validation" under `BlobRef`).
 
 `errors.Retryable`, `errors.Permanent`, `errors.DeadlineExceeded` (and
-`errors.SDKError`) refuse a `message`, and `errors.ContainerNotAllowed` a
-`message` or a `container`, that is not a `str` with a `TypeError`
+`errors.SDKError`) refuse a `message` or a `user_message`, and
+`errors.ContainerNotAllowed` a `message` or a `container`, that is not a
+`str` (`user_message`: a `str` or `None`) with an `errors.ArgumentTypeError`
 (`Permanent: message must be a str, got int`); raised in a handler, it is
 replied as `Permanent` and not retried. `errors.ArgumentTypeError` takes
 its arguments as `TypeError` does.
@@ -2859,7 +2900,11 @@ carries `error_class`, `error_message` and `attempt`.
   its retries, including one ended after lost connections; it is logged
   once the dead-letter has been sent: when the dead-letter cannot be sent
   (lost connection, unreachable broker at shutdown), neither is this line;
-  a WARNING says so and the last attempt runs again on the redelivery;
+  a WARNING says so and the last attempt runs again on the redelivery.
+  When the command's final error reply cannot be sent (see "Reply and
+  status failures"), that failure logs its own ERROR `Failed to send
+  response to reply_to exchange ...` first, and this line follows once
+  the command is dead-lettered;
 - the ERROR saying the broker cancelled the command consumer (see
   "Default checks");
 - the ERROR lines of non-retryable failures (or the WARNINGs, to see

@@ -125,7 +125,8 @@ STUB = textwrap.dedent("""
 
 
     async def connect(url, timeout=None):
-        open(os.environ["STUB_CONNECTED"], "w").close()
+        with open(os.environ["STUB_CONNECTED"], "w") as connected:
+            connected.write(url)
         return _Connection()
     """)
 STUB_EXCEPTIONS = textwrap.dedent("""
@@ -210,6 +211,34 @@ def test_send_command_stops_at_once_when_the_service_is_not_running(tmp_path, qu
     assert connected and line.startswith(expected), line
     assert elapsed < 20, elapsed  # it used to wait the whole WAIT (60 s)
     assert "storage" not in line  # stopped before any storage request
+
+
+@pytest.mark.parametrize("value", ['"{}"', "'{}'", ' "{}" '], ids=["double", "single", "spaces"])
+def test_send_command_reads_a_quoted_url_as_the_sdk_does(tmp_path, value):
+    # docker run --env-file passes an env file's quotes on; the SDK removes one matched pair.
+    proc, _, connected = run_send_command(
+        tmp_path, "idle", KBM_LEDSAS_RABBITMQ_URL=value.format(BROKER)
+    )
+    line = one_error_line(proc)
+    assert connected and line.startswith("error: my_service.py is not running"), line
+    assert (tmp_path / "connected").read_text(encoding="utf-8") == BROKER
+
+
+@pytest.mark.parametrize("value", ['"{}', "\"{}'", "{}'"], ids=["open", "mixed", "close"])
+def test_send_command_keeps_an_unmatched_quote(tmp_path, value):
+    url = value.format(BROKER)
+    proc, _, connected = run_send_command(tmp_path, "idle", KBM_LEDSAS_RABBITMQ_URL=url)
+    line = one_error_line(proc)
+    if url.startswith('"'):
+        assert not connected and "must start with amqp:// or amqps://" in line, line
+    else:  # the scheme is read; the quote stays part of the URL, as in the SDK
+        assert (tmp_path / "connected").read_text(encoding="utf-8") == url
+
+
+@pytest.mark.parametrize("name", ["KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_BLOB_CONN_STRING"])
+def test_send_command_takes_an_empty_quoted_setting_as_not_set(tmp_path, name):
+    proc, _, connected = run_send_command(tmp_path, "consumed", **{name: '""'})
+    assert one_error_line(proc).startswith(f"error: {name} is not set") and not connected
 
 
 def test_send_command_publishes_a_persistent_command():
@@ -499,7 +528,7 @@ def test_each_skipped_number_has_its_own_line():
         "**A blob URI or upload path that ends with whitespace**",
         "**The in-memory test double `MockBlobOperations`** is in an internal module",
         "handler returns a result shaped like an error reply",
-        "**Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`**",
+        "**A wrong-typed argument of an SDK call or an error class raises `errors.ArgumentTypeError`**",
         "`amqp://***:***@<host withheld>`",
         "**The SDK's log formatters write the connection settings as `**redacted**`**",
         "`from kbm_ledsas_sdk import TextValuedEnum` for your own annotations",

@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: test (py${{ matrix.python-version }}${{ matrix.aio-pika == '9' && ', aio-pika 9' || '' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -81,7 +81,7 @@ jobs:
 
   integration:
     name: integration (live RabbitMQ)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # The Azurite image of examples/hello_world_service/deploy/local, pinned by digest
@@ -128,7 +128,7 @@ jobs:
 
   build:
     name: build distribution
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     needs: test
     steps:

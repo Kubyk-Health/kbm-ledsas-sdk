@@ -21,7 +21,7 @@ In short:
 | The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin (checklist, step 1) |
 | The `[dev]` extra needs `pytest>=9.0.3`, `pytest-asyncio>=1.3` and `black>=26.10.1` | A project that installs `kbm-ledsas-sdk[dev]` with lower pins of them | Raise the pins (checklist, step 1) |
 | `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies ("Error replies") |
-| Every wrong-typed argument raises `errors.ArgumentTypeError` | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` ("Blob calls") |
+| A wrong-typed argument of an SDK call or an error class raises `errors.ArgumentTypeError` | Code that checks the exact exception class | None for `except TypeError` / `except ValueError` ("Blob calls") |
 | The base image of this release is `0.3.7-current` | Container builds | Build on it; with a digest pin, change the digest too ("Containers") |
 
 ### Checklist
@@ -112,6 +112,12 @@ In short:
 - **A quoted broker URL followed by an inline `# comment`** in an env file is refused, as before,
   with a message that names the comment (`It looks like it carries an inline '# comment' after the
   closing quote: ...`) instead of the quote hint.
+- **A command that used up its retries and whose final error reply cannot be sent** (its reply
+  exchange is gone) logs the `Max retries (N) exceeded, sending to DLQ` ERROR too, after the
+  reply failure's own ERROR `Failed to send response to reply_to exchange ...`. **Action:** none;
+  an alert on `Max retries` now counts such a command.
+- **A command whose AMQP headers nest tables or arrays too deeply** is dead-lettered once with
+  one ERROR naming the header, and consumption goes on (such a message stopped the consumer).
 - **New records:** one INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set
   (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A
   future release lowers the default to the documented limit of one command, 10 MiB ...`); one
@@ -281,14 +287,17 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
 
 ### Blob calls
 
-- **Every wrong-typed argument of an SDK call raises `errors.ArgumentTypeError`** (a `TypeError`
-  that is also a `ValueError`, so an `except TypeError` or `except ValueError` written for 0.3.6
-  still catches it), before anything is sent to storage: a blob `path`, `container`, `overwrite`,
-  upload `data`, `upload_stream` source and chunks, `upload_json` root, `upload_text` text,
-  `download_stream` `chunk_size` (was a plain `ValueError`), `blob_ref`, `ctx.emit_status`'s
-  `stage` / `progress` / `note`, a health check or a handler that is not callable, and
-  `ServiceApp(service_name=...)`. A value of the right type that is out of range is still a
-  `ValueError`. **Action:** catch `errors.ArgumentTypeError` in new code. An exception inside a valid `progress_callback` is still logged and ignored (a
+- **A wrong-typed argument of an SDK call or an error class raises `errors.ArgumentTypeError`** (a
+  `TypeError` that is also a `ValueError`, so an `except TypeError` or `except ValueError` written
+  for 0.3.6 still catches it), before anything is sent to storage: a blob `path`, `container`,
+  `overwrite`, upload `data`, `upload_stream` source and chunks, `upload_json` root, `upload_text`
+  text, `download_stream` `chunk_size` (was a plain `ValueError`), `blob_ref`, `ctx.emit_status`'s
+  `stage` / `progress` / `note`, a health check or a handler that is not callable,
+  `ServiceApp(service_name=...)`, the `message` / `user_message` of `errors.SDKError`, `Retryable`,
+  `Permanent` and `DeadlineExceeded`, and the `message` / `container` of `ContainerNotAllowed` (a
+  plain `TypeError` in 0.3.6). A value of the right type that is out of range is still a
+  `ValueError`, and the models keep pydantic's error: `BlobRef.from_uri` given something other
+  than a string raises a pydantic `ValidationError` (a `ValueError`), as in 0.3.6. **Action:** catch `errors.ArgumentTypeError` in new code. An exception inside a valid `progress_callback` is still logged and ignored (a
   `progress_callback` that is not callable: see "WARNINGs for values a future release refuses").
 
 ### Type checking

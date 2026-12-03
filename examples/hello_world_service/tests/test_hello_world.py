@@ -354,6 +354,71 @@ def test_a_service_that_never_started_is_named(monkeypatch, capsys) -> None:
     assert "(KBM_LEDSAS_RABBITMQ_URL is unset: the default)" in out.out
 
 
+def _command_queue(fake, *, consumers: int = 0, missing: bool = False) -> list[str]:
+    """The service's command queue as the broker reports it: ``consumers`` consumers, or
+    not there. Returns the names the sender looked up passively."""
+    looked_up: list[str] = []
+
+    async def declare_queue(name, passive=False, **kwargs):
+        if not passive:
+            return fake.rq  # the reply queue
+        looked_up.append(name)
+        if missing:
+            raise _FakeNotFound("NOT_FOUND - no queue")
+        return SimpleNamespace(declaration_result=SimpleNamespace(consumer_count=consumers))
+
+    fake.channel.declare_queue = AsyncMock(side_effect=declare_queue)
+    return looked_up
+
+
+@pytest.mark.parametrize(
+    "missing, expected",
+    [
+        (
+            False,
+            "error: the service is not running (nothing consumes queue.hello-world.v1): "
+            "start it first (python main.py)",
+        ),
+        (
+            True,
+            "error: the queue queue.hello-world.v1 does not exist: start the service first "
+            "(python main.py)",
+        ),
+    ],
+    ids=["no-consumer", "no-queue"],
+)
+def test_a_service_that_is_not_running_stops_the_run_at_once(
+    monkeypatch, capsys, missing, expected
+) -> None:
+    # A stopped service leaves its exchange and queue: the sender used to wait --timeout.
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, missing=missing)
+    for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_SERVICE_NAME", "KBM_LEDSAS_TENANT"):
+        monkeypatch.delenv(name, raising=False)
+    assert sender.main(["--timeout", "60"]) == 1
+    out = capsys.readouterr()
+    assert out.err.strip() == expected
+    assert looked_up == ["queue.hello-world.v1"]
+    assert "Publishing SayHello" not in out.out
+    fake.channel.declare_exchange.assert_not_called()  # no reply topology
+    fake.connection.close.assert_awaited()
+
+
+def test_a_running_service_gets_the_command(monkeypatch) -> None:
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, consumers=1)
+    with pytest.raises(TimeoutError):  # the fake never replies
+        _run(_publish_and_wait())
+    assert looked_up == ["queue.hello-world.v1"]
+    fake.channel.declare_exchange.assert_awaited()
+
+
+def test_the_command_queue_follows_the_tenant() -> None:
+    env = sender.Env(environ={"KBM_LEDSAS_SERVICE_NAME": "Svc", "KBM_LEDSAS_TENANT": "acme"})
+    assert env.command_queue == "queue.acme.Svc.v1"
+    assert sender.Env(environ={}).command_queue == "queue.hello-world.v1"
+
+
 @pytest.mark.parametrize(
     "error, text",
     [

@@ -205,7 +205,8 @@ git rebase --signoff HEAD~N              # last N commits
 2. Make your change with tests, in focused, signed-off commits.
 3. Run the "Pull request checks" locally: at least `ruff`, `black`, the strict `mypy` check of the
    public modules, the typed consumer, the documented calls, `pytest -m "not integration" -W error`,
-   the example service tests and the reproducible build (each one blocks the merge).
+   the example service tests, the integration tests (none skipped), the reproducible build and the
+   secret scans (each one blocks the merge; the integration tests and the secret scans need Docker).
 4. Open a PR against `main` and fill in the template. A maintainer ([CODEOWNERS](CODEOWNERS))
    reviews, usually within a few business days. A contribution is squash-merged: the
    maintainer writes the squash commit's message from the pull request's title and description

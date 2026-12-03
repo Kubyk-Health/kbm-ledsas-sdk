@@ -1893,3 +1893,44 @@ def test_upgrading_names_the_heartbeat_warning_and_the_refused_url_case():
         "A broker URL the start refuses (for example an unencoded backslash in the user name) gets only "
         "that refusal: no short-password WARNING before it."
     ) in flat
+
+
+def test_the_pull_request_checklist_names_every_blocking_check():
+    # CONTRIBUTING's "Pull request checks" table lists the integration tests and the secret
+    # scans as blocking; the template's checklist and "Pull request process" name them too.
+    template = " ".join(read(".github/PULL_REQUEST_TEMPLATE.md").split())
+    process = " ".join(section(read("CONTRIBUTING.md"), "Pull request process").split())
+    for text in (template, process):
+        assert "the integration tests" in text and "none skipped" in text, text
+        assert "the secret scans" in text, text
+    table = section(read("CONTRIBUTING.md"), "Pull request checks")
+    assert "Integration tests against RabbitMQ and Azurite, none skipped" in table
+    assert "Secret scans of the tree and the PR's commits" in table
+
+
+@pytest.mark.parametrize("workflow", ["release.yml", "ci.yml"])
+def test_the_release_and_ci_jobs_run_on_a_pinned_runner(workflow):
+    # The release builds and publishes on a named runner image, and CI checks on the same one.
+    jobs = _workflow_jobs(read(f".github/workflows/{workflow}"))
+    assert jobs
+    for job, block in jobs.items():
+        assert re.search(r"^    runs-on: ubuntu-24\.04\s*$", block, re.M), (workflow, job)
+        assert "ubuntu-latest" not in block, (workflow, job)
+
+
+def test_the_argument_type_rule_names_the_calls_it_covers():
+    from kbm_ledsas_sdk import errors
+    from kbm_ledsas_sdk.models import BlobRef
+
+    for rel in ("CHANGELOG.md", "UPGRADING.md"):
+        flat = " ".join(read(rel).split())
+        assert "`errors.ArgumentTypeError` everywhere" not in flat, rel
+        assert "Every wrong-typed argument raises" not in flat, rel
+        assert (
+            "the models keep pydantic's error: `BlobRef.from_uri` given something other than a "
+            "string raises a pydantic `ValidationError` (a `ValueError`)"
+        ) in flat, rel
+    with pytest.raises(ValueError) as raised:
+        BlobRef.from_uri(123)  # type: ignore[arg-type]
+    assert not isinstance(raised.value, TypeError)
+    assert issubclass(errors.ArgumentTypeError, TypeError)

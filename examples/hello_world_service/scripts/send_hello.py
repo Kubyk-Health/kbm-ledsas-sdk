@@ -48,9 +48,10 @@ password.
 
 Every failure prints one ``error:`` line: an invalid broker URL, a broker
 that cannot be reached or does not answer, refused credentials, a service
-that has not started (no command exchange), no reply in time, or an error
-reply (``error: <code>: <message>``). ``--timeout`` bounds the whole run,
-the connection attempt included.
+that has not started (no command exchange) or is not running (nothing
+consumes its command queue: the script stops at once instead of waiting),
+no reply in time, or an error reply (``error: <code>: <message>``).
+``--timeout`` bounds the whole run, the connection attempt included.
 
 Exit codes: 0 = greeting received; 1 = timeout / error / error reply;
 2 = invalid arguments; 130 = interrupted (Ctrl+C); 143 = terminated
@@ -330,6 +331,11 @@ class Env:
     def command_exchange(self) -> str:
         return build_command_exchange_name(self.tenant, self.service_name)
 
+    @property
+    def command_queue(self) -> str:
+        """The service's command queue: ``queue.`` instead of ``cmd.``."""
+        return "queue." + self.command_exchange.removeprefix("cmd.")
+
 
 # ---------------------------------------------------------------------------
 # Live send/receive (imports aio_pika lazily so the helpers above can be
@@ -404,6 +410,20 @@ async def _publish_and_wait(
                 "service first (python main.py), and check KBM_LEDSAS_SERVICE_NAME "
                 "and KBM_LEDSAS_TENANT"
             ) from None
+        # A stopped service leaves its exchange and queue on the broker: stop at
+        # once when nothing consumes the queue, instead of waiting --timeout.
+        try:
+            queue = await channel.declare_queue(env.command_queue, passive=True)
+        except aio_pika.exceptions.ChannelNotFoundEntity:
+            raise SendError(
+                f"the queue {env.command_queue} does not exist: start the service "
+                "first (python main.py)"
+            ) from None
+        if not queue.declaration_result.consumer_count:
+            raise SendError(
+                f"the service is not running (nothing consumes {env.command_queue}): "
+                "start it first (python main.py)"
+            )
 
         rx = None
         rq = None

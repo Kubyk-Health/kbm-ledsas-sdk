@@ -156,7 +156,8 @@ reply exchange of its own (bound for routing key `response`), prints the reply a
 reply exchange and queue (also on Ctrl+C or a kill). If an `export` line was not run in this
 shell, the service is not running (a stopped service leaves its exchange and queue on the broker:
 the script checks that something consumes the queue), or it replies with an error, the script
-prints one `error:` line and exits with status 1.
+prints one `error:` line and exits with status 1. It reads the two settings as the service does:
+surrounding spaces and one matched pair of quotes around a value are removed.
 
 ```python
 import asyncio
@@ -192,6 +193,14 @@ def printable(value: object) -> str:
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)
 
 
+def setting(name: str) -> str:
+    """The value as the SDK reads it: surrounding spaces and one matched pair of quotes removed."""
+    value = os.environ.get(name, "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    return value
+
+
 def broker_of(url: str) -> str:
     """The broker as host:port, for messages: never a piece of the user name or password."""
     scheme, sep, rest = url.partition("://")
@@ -222,9 +231,9 @@ async def main() -> None:
         with contextlib.suppress(NotImplementedError):
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
     for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_BLOB_CONN_STRING"):
-        if not os.environ.get(name, "").strip():
+        if not setting(name):
             sys.exit(f"error: {name} is not set: run the export lines of the quickstart in this shell")
-    url = os.environ["KBM_LEDSAS_RABBITMQ_URL"]
+    url = setting("KBM_LEDSAS_RABBITMQ_URL")
     broker = broker_of(url)
     try:
         connection = await aio_pika.connect(url, timeout=10)
@@ -254,7 +263,7 @@ async def main() -> None:
             sys.exit("error: my_service.py is not running (nothing consumes queue.csv-processor.v1)")
         # One quick retry and short timeouts: storage that cannot be reached fails in seconds.
         blobs = BlobServiceClient.from_connection_string(
-            os.environ["KBM_LEDSAS_BLOB_CONN_STRING"],
+            setting("KBM_LEDSAS_BLOB_CONN_STRING"),
             retry_total=1,
             initial_backoff=1,
             connection_timeout=5,
