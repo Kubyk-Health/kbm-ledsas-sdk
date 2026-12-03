@@ -1,8 +1,9 @@
 """The documented steps and claims hold, as written.
 
 - The README's ``send_command.py``: one ``error:`` line at once when a connection setting is
-  not set, or when the service is not running (its exchange and queue left on the broker, no
-  consumer); the command is published as persistent.
+  not set, and within about 5 s when the service is not running (its exchange and queue left on
+  the broker, no consumer; a service that starts consuming within those 5 s gets the command);
+  the command is published as persistent.
 - The README's "Local development" steps are those of the example's "Run it locally".
 - How to pin the base image by digest yourself: shown wherever the docs build on the base
   image; no digest of an image that is not yet published is written down.
@@ -85,7 +86,8 @@ STUB = textwrap.dedent("""
 
     from . import exceptions
 
-    QUEUE = os.environ["STUB_QUEUE"]  # "consumed", "idle" or "missing"
+    QUEUE = os.environ["STUB_QUEUE"]  # "consumed", "idle", "missing" or "late"
+    LOOKS = 0  # passive looks at the command queue
 
 
     class ExchangeType(str, enum.Enum):
@@ -102,15 +104,27 @@ STUB = textwrap.dedent("""
 
 
     class _Channel:
+        is_closed = False
+
         async def get_exchange(self, name, ensure=True):
             return object()
 
         async def declare_queue(self, name, passive=False, **kwargs):
+            global LOOKS
             assert passive and name == "queue.csv-processor.v1", (name, passive)
+            LOOKS += 1
+            with open(os.environ["STUB_CONNECTED"] + ".looks", "w") as looks:
+                looks.write(str(LOOKS))
             if QUEUE == "missing":
+                self.is_closed = True  # a missing queue closes the channel
                 raise exceptions.ChannelNotFoundEntity("NOT_FOUND - no queue")
-            count = 1 if QUEUE == "consumed" else 0
+            # "late": the service starts consuming at the third look
+            count = 1 if QUEUE == "consumed" or (QUEUE == "late" and LOOKS >= 3) else 0
             return types.SimpleNamespace(declaration_result=types.SimpleNamespace(consumer_count=count))
+
+        async def close(self):
+            assert not self.is_closed, "closed twice"
+            self.is_closed = True
 
 
     class _Connection:
@@ -205,12 +219,23 @@ def test_send_command_names_a_missing_setting_before_connecting(tmp_path, name, 
         ("missing", "error: no queue queue.csv-processor.v1: start my_service.py first"),
     ],
 )
-def test_send_command_stops_at_once_when_the_service_is_not_running(tmp_path, queue, expected):
+def test_send_command_stops_promptly_when_the_service_is_not_running(tmp_path, queue, expected):
     proc, elapsed, connected = run_send_command(tmp_path, queue)
     line = one_error_line(proc)
     assert connected and line.startswith(expected), line
-    assert elapsed < 20, elapsed  # it used to wait the whole WAIT (60 s)
+    assert 4.5 < elapsed < 20, elapsed  # 5 s of grace; it used to wait the whole WAIT (60 s)
     assert "storage" not in line  # stopped before any storage request
+    looks = int((tmp_path / "connected.looks").read_text(encoding="utf-8"))
+    assert 5 <= looks <= 13, looks  # looked again every 0.5 s
+
+
+def test_send_command_waits_for_a_service_that_starts_consuming_a_moment_later(tmp_path):
+    # my_service.py started just before the sender: its queue is declared, its consumer not yet.
+    proc, elapsed, connected = run_send_command(tmp_path, "late")
+    line = one_error_line(proc)
+    # The third look finds the consumer: the script goes on to storage (here unreachable).
+    assert connected and line.startswith("error: storage: "), line
+    assert int((tmp_path / "connected.looks").read_text(encoding="utf-8")) == 3
 
 
 @pytest.mark.parametrize("value", ['"{}"', "'{}'", ' "{}" '], ids=["double", "single", "spaces"])
@@ -252,7 +277,7 @@ def test_send_command_publishes_a_persistent_command():
 def test_send_command_prose_names_the_new_stops():
     send = flat(section(section(README, "Quickstart"), "Send it a command", level=3))
     assert "If an `export` line was not run in this shell, the service is not running" in send
-    assert "the script checks that something consumes the queue" in send
+    assert "the script checks that something consumes the queue, for up to 5 seconds" in send
 
 
 # --------------------------------------------------------------------------- #

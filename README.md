@@ -155,9 +155,9 @@ the virtual environment active (`. .venv/bin/activate`) and the same `export` li
 reply exchange of its own (bound for routing key `response`), prints the reply and deletes the
 reply exchange and queue (also on Ctrl+C or a kill). If an `export` line was not run in this
 shell, the service is not running (a stopped service leaves its exchange and queue on the broker:
-the script checks that something consumes the queue), or it replies with an error, the script
-prints one `error:` line and exits with status 1. It reads the two settings as the service does:
-surrounding spaces and one matched pair of quotes around a value are removed.
+the script checks that something consumes the queue, for up to 5 seconds), or it replies with an
+error, the script prints one `error:` line and exits with status 1. It reads the two settings as
+the service does: surrounding spaces and one matched pair of quotes around a value are removed.
 
 ```python
 import asyncio
@@ -254,13 +254,28 @@ async def main() -> None:
             command_exchange = await channel.get_exchange("cmd.csv-processor.v1", ensure=True)
         except ChannelNotFoundEntity:
             sys.exit("error: no exchange cmd.csv-processor.v1: start my_service.py first")
-        # A stopped service leaves its exchange and queue: check that something consumes the queue.
-        try:
-            queue = await channel.declare_queue("queue.csv-processor.v1", passive=True)
-        except ChannelNotFoundEntity:
-            sys.exit("error: no queue queue.csv-processor.v1: start my_service.py first")
-        if not queue.declaration_result.consumer_count:
-            sys.exit("error: my_service.py is not running (nothing consumes queue.csv-processor.v1)")
+        # A stopped service leaves its exchange and queue: check that something consumes the queue,
+        # for up to 5 s (a service started a moment before), each look on a channel of its own (a
+        # missing queue closes the channel it is looked up on).
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + 5
+        while True:
+            check = await connection.channel()
+            try:
+                queue = await check.declare_queue("queue.csv-processor.v1", passive=True)
+                consumers, missing = queue.declaration_result.consumer_count, False
+            except ChannelNotFoundEntity:
+                consumers, missing = 0, True
+            finally:
+                if not check.is_closed:
+                    await check.close()
+            if consumers:
+                break
+            if loop.time() >= give_up:
+                if missing:
+                    sys.exit("error: no queue queue.csv-processor.v1: start my_service.py first")
+                sys.exit("error: my_service.py is not running (nothing consumes queue.csv-processor.v1)")
+            await asyncio.sleep(0.5)
         # One quick retry and short timeouts: storage that cannot be reached fails in seconds.
         blobs = BlobServiceClient.from_connection_string(
             setting("KBM_LEDSAS_BLOB_CONN_STRING"),

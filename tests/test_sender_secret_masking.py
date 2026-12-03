@@ -299,6 +299,8 @@ FAKE_AIO_PIKA = textwrap.dedent("""
 
 
     class _Channel:
+        is_closed = False
+
         async def get_exchange(self, name, ensure=True):
             return object()
 
@@ -307,6 +309,9 @@ FAKE_AIO_PIKA = textwrap.dedent("""
             return types.SimpleNamespace(
                 declaration_result=types.SimpleNamespace(consumer_count=1)
             )
+
+        async def close(self):
+            self.is_closed = True
 
 
     class _Connection:

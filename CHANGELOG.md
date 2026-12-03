@@ -478,7 +478,9 @@ In short:
   `docker run --env-file` passes them) are removed. The example's `send_hello.py` stops with one
   `error:` line when nothing consumes the service's command queue for 5 seconds (a service started
   a moment before has that time to consume), instead of waiting for `--timeout`; it still uses its
-  local default broker when `KBM_LEDSAS_RABBITMQ_URL` is not set.
+  local default broker when `KBM_LEDSAS_RABBITMQ_URL` is not set. The README's `send_command.py`
+  gives the service the same 5 seconds to start consuming before it reports that `my_service.py`
+  is not running.
 - Docs: the README, the example and [UPGRADING.md](UPGRADING.md) show how to pin the base image by
   digest yourself (`docker buildx imagetools inspect`, then `FROM ...@sha256:<digest>`) and that a
   dependency bot can move the digest; [COMPATIBILITY.md](COMPATIBILITY.md) says the base image
