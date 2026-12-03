@@ -476,14 +476,55 @@ as before. Your own `aio-pika` code in
 the same process then receives such a value as a `str` with lone
 surrogates instead of an error that closes its connection.
 
-**AMQP headers nested too deeply are dead-lettered too.** The decoder the
-service installs reads tables and arrays in the AMQP headers only down to
-a fixed nesting depth, far deeper than real headers go. A message whose
-headers nest deeper is dead-lettered once, before its body is read (no
-retry, no reply), with one ERROR naming the header (`headers[<name>]`,
-never its value); consumption goes on and the connection stays up. Your
-own `aio-pika` code in the same process receives such a table or array as
-a placeholder text instead of its value.
+**AMQP headers nest at most 64 levels deep.** The headers table is level
+1, a table or array inside it level 2, and so on; the service's frame
+decoder walks tables and arrays without recursion. A header nested more
+than 64 levels deep does not stop the message: it gets one WARNING
+(`AMQP message header headers[<name>] is nested more than 64 levels
+deep. The command is processed; a future release dead-letters such a
+message. Nest header values at most 64 levels deep.`), and the message
+goes on to the usual checks (size, JSON, envelope) like any other. The
+WARNING comes once per message in each service process: a retry or
+another delivery of the same message (the same message id and body) to
+that process does not log it again while it is among the 10,000 such
+messages the process saw most recently (an older one is warned about
+again). A future release dead-letters such a message on arrival. A header
+nested deeper than this SDK decodes is dead-lettered once, before its
+body is read (no retry, no reply), with one ERROR naming the header
+(`AMQP message header headers[<name>] is nested too deeply to decode;
+dead-lettering`); consumption goes on and the connection stays up. At
+Python's default recursion limit, this SDK dead-letters a header deeper
+than 333 levels when it is a chain of tables only, or 499 levels when it
+is a chain of arrays only; a mix of tables and arrays falls between the
+two. Earlier releases could not decode a header nested that deep: the
+connection closed on every delivery of such a message.
+
+**AMQP values that cannot be decoded are dead-lettered too.** A message
+is dead-lettered once, before its body is read (no retry, no reply), when
+its `timestamp` property or a timestamp in its headers (also inside an
+array) is outside what Python's `datetime` can represent, its
+`delivery_mode` is not 0, 1 or 2, its `expiration` is not a number, or a
+header value has a type AMQP does not define. It gets one ERROR naming
+the property or header and never its value (`AMQP message property
+timestamp cannot be decoded; dead-lettering`; a header as `header
+headers[<name>]`); consumption goes on and the connection stays up. A
+message with a header nested too deeply to decode and a value that
+cannot be decoded gets one ERROR holding both texts, joined by `; `.
+Such a value used to close the connection on every delivery, or to leave
+the delivery unacknowledged. Every such record (this one, the two about
+nesting and the one about UTF-8 above) names at most five properties or
+headers (then `and N more`), each cut at 128 characters, with control
+characters written as `\xNN` escapes, zero-width, direction and line or
+paragraph separator characters as `\uNNNN` escapes, and a backslash
+doubled, and carries their full count (`undecodable_count`,
+`over_deep_count`, `deep_headers_count`). Your own `aio-pika` code in
+the same process receives, instead of an error that closes its
+connection: such a timestamp (property or header) as a placeholder
+`datetime`; a header value of a type AMQP does not define (with the rest
+of its table or array) and a table or array nested too deeply to decode
+as a placeholder text; such a `delivery_mode` or `expiration` as `None`,
+the message's `cluster_id` (a property AMQP reserves) then holding the
+names of the properties it dropped.
 
 **Memory.** A parsed body stays in memory until its command finishes and
 takes far more memory than its size (CPython 3.11 and 3.13, a 15.7 MB
@@ -889,6 +930,7 @@ and has one record:
 | duplicate `message_id`, or an envelope whose `type` is not `command` | the command's `message_id` |
 | the envelope failed validation | the body's `envelope.message_id` and `envelope.correlation_id` when readable (each a plain id of at most 128 characters) |
 | the body could not be read (too large, not UTF-8, not JSON, nested more than 256 levels deep, an integer literal longer than 4300 digits) | `amqp_message_id` / `amqp_correlation_id` (if the sender set them) and `body_bytes` |
+| an AMQP property or header name that is not UTF-8 (a WARNING), an AMQP property or header value that cannot be decoded, or a header nested too deeply to decode (see "Message Format") | `amqp_message_id` / `amqp_correlation_id` (if the sender set them), `body_bytes`, and the names (`undecodable_properties`, `undecodable_values`, `over_deep_headers`) with their count (`undecodable_count`, `over_deep_count`) |
 
 The dead-letter queue keeps the **full command body** for up to 7 days:
 if bodies can carry personal or health data, control who can read it, or
@@ -2058,6 +2100,11 @@ traceback and in its stack.
 | a `Bearer` token | `Authorization: Bearer ***` |
 | the `sig=`, `code=`, `access_token=` and `token=` URL query values | `***` |
 | the configured secrets (the broker password of `KBM_LEDSAS_RABBITMQ_URL`; the `AccountKey` and SAS signature of `KBM_LEDSAS_BLOB_CONN_STRING`), each value of 6 characters or more, in every record, error reply, `user_message` and status text: as configured, percent-decoded, or percent-encoded in any way (any of its characters as `%XX`, with upper- or lower-case hex digits, as `urllib.parse.quote` writes it with or without `safe=''`; a space also as `+`), also where the text splits it with whitespace or a line break, a control or format character, or an escaped line break or tab (`\n`, `\r`, `\t`) between its characters (the whole span from its first to its last character is replaced). A secret your code transforms in another way (encoded twice, base64-encoded, reversed, split by other characters, or split inside the escapes of one encoded character) is not recognised: keep secrets out of error texts | `***` |
+
+For a broker URL with an `@` after its first `/`, `?` or `#`, the pieces
+of it that may be part of its password are masked wherever a record or
+error text repeats them, except inside the SDK's own setting names
+(`KBM_LEDSAS_RABBITMQ_URL` stays readable).
 
 A dict, list, tuple or set field is masked in a copy, item by item (a
 part nested too deeply becomes `<withheld: too deeply nested or too large

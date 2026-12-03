@@ -1934,3 +1934,68 @@ def test_the_argument_type_rule_names_the_calls_it_covers():
         BlobRef.from_uri(123)  # type: ignore[arg-type]
     assert not isinstance(raised.value, TypeError)
     assert issubclass(errors.ArgumentTypeError, TypeError)
+
+
+def test_upgrading_names_the_header_nesting_and_undecodable_value_records():
+    flat = " ".join(read("UPGRADING.md").split())
+    assert (
+        "`AMQP message header headers[<name>] is nested more than 64 levels deep. The command is processed; "
+        "a future release dead-letters such a message. Nest header values at most 64 levels deep.`"
+    ) in flat
+    assert (
+        "`AMQP message header headers[<name>] is nested too deeply to decode; dead-lettering`"
+        in flat
+    )
+    assert "`AMQP message property timestamp cannot be decoded; dead-lettering`" in flat
+    reference = " ".join(read("docs/SDK_API_REFERENCE.md").split())
+    assert "**AMQP headers nest at most 64 levels deep.**" in reference
+    assert "**AMQP values that cannot be decoded are dead-lettered too.**" in reference
+
+
+def test_header_nesting_ceiling_is_this_sdks_not_an_exact_one_for_earlier_releases():
+    changelog = " ".join(read("CHANGELOG.md").split("## [0.3.6]", 1)[0].split())
+    for name, text in (
+        ("UPGRADING.md", " ".join(read("UPGRADING.md").split())),
+        ("docs/SDK_API_REFERENCE.md", " ".join(read("docs/SDK_API_REFERENCE.md").split())),
+        ("CHANGELOG.md", changelog),
+    ):
+        assert (
+            "a chain of tables only, or 499 levels when it is a chain of arrays only" in text
+        ), name
+        assert "a mix of tables and arrays falls between the two" in text, name
+        for sentence in re.split(r"(?<=[.;])\s", text):
+            if "333" in sentence:
+                assert "0.3.6" not in sentence, (name, sentence)
+                assert "earlier release" not in sentence, (name, sentence)
+
+
+def test_header_nesting_warning_and_error_records_as_documented():
+    upgrading = " ".join(read("UPGRADING.md").split())
+    assert (
+        "the header does not stop the message, which goes on to the usual checks, with one WARNING"
+        in upgrading
+    )
+    assert (
+        "The WARNING comes once per message in each service process: a retry or another delivery "
+        "with the same message id and body is not warned about again while it is among the 10,000 "
+        "such messages the process saw most recently."
+    ) in upgrading
+    assert "a message with both gets one ERROR holding both texts" in upgrading
+    assert "(the not-UTF-8 record stays a WARNING, as in 0.3.6)" in upgrading
+    assert "an alert on ERROR records sees them." not in upgrading
+    reference = " ".join(read("docs/SDK_API_REFERENCE.md").split())
+    escapes = (
+        "zero-width, direction and line or paragraph separator characters as `\\uNNNN` escapes"
+    )
+    assert escapes in reference
+    assert "such a `delivery_mode` or `expiration` as `None`" in reference
+    assert "`undecodable_properties`, `undecodable_values`, `over_deep_headers`" in reference
+
+
+def test_setting_names_stay_readable_is_part_of_the_masking_entry():
+    changelog = " ".join(read("CHANGELOG.md").split("## [0.3.6]", 1)[0].split())
+    assert "KBM_LEDSAS_***_URL" not in changelog
+    assert (
+        "Those parts are not masked inside the SDK's own setting names, which stay readable "
+        "(`KBM_LEDSAS_RABBITMQ_URL`)."
+    ) in changelog

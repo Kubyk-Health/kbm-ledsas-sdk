@@ -20,7 +20,7 @@ In short:
 | Change | Who is affected | Action |
 |---|---|---|
 | Some SDK log records change level or text | Log alerts and log searches on those records | Check them against the upgrade notes below |
-| New WARNINGs for values a future release refuses (settings, blob URIs and paths, command bodies) | A service that logs one of them after the upgrade | Fix the value the WARNING names |
+| New WARNINGs for values a future release refuses (settings, blob URIs and paths, command bodies, AMQP header nesting) | A service that logs one of them after the upgrade | Fix the value the WARNING names |
 | A broker user name or password with unencoded `@`, `/`, `?`, `#`, quotes, brackets or control characters gets a WARNING | `KBM_LEDSAS_RABBITMQ_URL` | Percent-encode them: `urllib.parse.quote(value, safe='')` |
 | The minimum `pydantic` is 2.8.2 | A project that pins `pydantic` below 2.8.2 | Raise the pin |
 | `errors.SDKError` with a `user_message` replies that message | A caller that relied on the generic text for it | None, unless that applies |
@@ -163,9 +163,14 @@ In short:
   most recently; a future release dead-letters it on arrival); a `KBM_LEDSAS_BLOB_CONN_STRING` with
   a space then `#` in a setting the storage client still reads (`KBM_LEDSAS_BLOB_CONN_STRING looks
   like it carries an inline '# comment' ...`; a comment after the `AccountKey` or in the
-  `BlobEndpoint` stops the start, as before). The path and name WARNINGs come once per process, the
-  connection-string WARNING once at start. **Action:** remove the whitespace, the encoded separators
-  and the comment; send standard JSON (unique keys, finite numbers).
+  `BlobEndpoint` stops the start, as before); a command whose AMQP headers nest tables or arrays
+  more than 64 levels deep (`AMQP message header headers[<name>] is nested more than 64 levels
+  deep. The command is processed; ...`, once per message in each service process: a retry or
+  another delivery with the same message id and body is not warned about again while it is among the
+  10,000 such messages the process saw most recently). The path and name WARNINGs come once per
+  process, the connection-string WARNING once at start. **Action:** remove the whitespace, the
+  encoded separators and the comment; send standard JSON (unique keys, finite numbers); nest header
+  values at most 64 levels deep.
 - **`BlobRef.copy()` (deprecated) is flagged by pyright in strict mode (and by mypy with
   `--enable-error-code deprecated`) and logs one WARNING per process.**
   The first call logs `BlobRef.copy() is deprecated: use ref.model_copy(update={'uri': ...})
@@ -336,11 +341,35 @@ In short:
 
 ### Fixed
 
-- A command whose AMQP headers nest tables or arrays deeper than the SDK decodes is dead-lettered
-  once, before its body is read, with one ERROR naming the header (never its value); consumption
-  goes on. Such a message (a headers table nested a few hundred levels deep) made the frame
-  decoder raise `RecursionError`: the connection closed, the broker delivered the message again
-  on every reconnect, and the service consumed nothing more until its queue was purged.
+- A command whose AMQP headers nest deeper than the SDK decodes is dead-lettered once, before its
+  body is read, with one ERROR naming the header (`AMQP message header headers[<name>] is nested too
+  deeply to decode; dead-lettering`), and consumption goes on. At Python's default recursion limit
+  that is a header deeper than 333 levels when it is a chain of tables only, or 499 levels when it
+  is a chain of arrays only; a mix of tables and arrays falls between the two. Earlier releases
+  could not decode a header nested that deep: it made the frame decoder raise `RecursionError`, the
+  connection closed, the broker delivered the message again on every reconnect, and the service
+  consumed nothing more until its queue was purged. The frame decoder now walks tables and arrays
+  without recursion; every nesting that decoded before decodes as before (past 64 levels with one
+  WARNING, see "Upgrade notes").
+- A command whose `timestamp` property or a timestamp in its headers is outside what Python's
+  `datetime` can represent, whose `delivery_mode` is not 0, 1 or 2, whose `expiration` is not a
+  number, or with a header value of a type AMQP does not define, is dead-lettered once, before its
+  body is read, with one ERROR naming the property or header (`AMQP message property timestamp
+  cannot be decoded; dead-lettering`), and consumption goes on; a message that also has a header
+  nested too deeply to decode gets one ERROR holding both texts. Such a timestamp closed the
+  connection on every delivery; such a `delivery_mode` left the delivery unacknowledged, holding a
+  prefetch slot until the connection closed.
+- The records about AMQP properties and headers that cannot be used name at most five of them
+  (then `and N more`), each cut at 128 characters, with control, zero-width, direction and line
+  separator characters escaped and a backslash doubled, and carry the full count
+  (`undecodable_count`, `over_deep_count`, `deep_headers_count`); a sender-chosen header name can no
+  longer start a new line in a text log.
+- A reply the broker refused as larger than its `max_message_size` is no longer kept in memory until
+  Python's garbage collector runs: a service sending many such replies (`KBM_LEDSAS_MAX_PAYLOAD_BYTES`
+  at `0` or above the broker's limit) no longer grows by the size of each refused reply.
+- The docstrings of `download_json` (an example that checks the decoded type before indexing),
+  `upload_stream` (`overwrite`, the progress callback, the errors) and `download_stream`
+  (`chunk_size`, the errors it raises) are complete.
 - A command that used up its retries and whose final error reply cannot be sent (its reply
   exchange is gone) also logs the `Max retries (N) exceeded, sending to DLQ` ERROR, after the
   reply failure's own ERROR `Failed to send response to reply_to exchange ...`; an alert on the
@@ -539,6 +568,8 @@ In short:
   part of the password between those characters that is two characters or longer is masked wherever
   an SDK text quotes it (as written; a two-character part only where no letter or digit is next to
   it; the whole password, also percent-encoded or decoded, when it is six characters or longer).
+  Those parts are not masked inside the SDK's own setting names, which stay readable
+  (`KBM_LEDSAS_RABBITMQ_URL`).
   Every decision the SDK takes about the broker's host (the cleartext refusal, the loopback checks)
   uses the host the client library connects to, so such a URL cannot pass the cleartext check by
   looking local. In 0.3.6, a password with an unencoded `@`, then `/`, then `#` or `?` was accepted:
