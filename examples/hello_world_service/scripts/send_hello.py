@@ -49,7 +49,8 @@ password.
 Every failure prints one ``error:`` line: an invalid broker URL, a broker
 that cannot be reached or does not answer, refused credentials, a service
 that has not started (no command exchange) or is not running (nothing
-consumes its command queue: the script stops at once instead of waiting),
+consumes its command queue for 5 s: the script stops then instead of
+waiting for ``--timeout``),
 no reply in time, or an error reply (``error: <code>: <message>``).
 ``--timeout`` bounds the whole run, the connection attempt included.
 
@@ -97,6 +98,11 @@ REPLY_QUEUE_GRACE_S = 60
 # unreachable or firewalled host otherwise waits for the operating system's
 # own timeout.
 CONNECT_TIMEOUT_S = 10.0
+# A service that has just declared its queue may not consume yet (started a
+# moment before this script): the consumer count is read again for up to this
+# long, every CONSUMER_POLL_S, before the run stops (within --timeout).
+CONSUMER_GRACE_S = 5.0
+CONSUMER_POLL_S = 0.5
 
 
 class SendError(Exception):
@@ -410,20 +416,37 @@ async def _publish_and_wait(
                 "service first (python main.py), and check KBM_LEDSAS_SERVICE_NAME "
                 "and KBM_LEDSAS_TENANT"
             ) from None
-        # A stopped service leaves its exchange and queue on the broker: stop at
-        # once when nothing consumes the queue, instead of waiting --timeout.
-        try:
-            queue = await channel.declare_queue(env.command_queue, passive=True)
-        except aio_pika.exceptions.ChannelNotFoundEntity:
-            raise SendError(
-                f"the queue {env.command_queue} does not exist: start the service "
-                "first (python main.py)"
-            ) from None
-        if not queue.declaration_result.consumer_count:
-            raise SendError(
-                f"the service is not running (nothing consumes {env.command_queue}): "
-                "start it first (python main.py)"
-            )
+        # A stopped service leaves its exchange and queue on the broker: stop when
+        # nothing consumes the queue for CONSUMER_GRACE_S, instead of waiting
+        # --timeout. The grace covers a service started a moment before.
+        # Each look runs on a channel of its own: a missing queue closes the
+        # channel it is looked up on.
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + CONSUMER_GRACE_S
+        while True:
+            check = await connection.channel()
+            try:
+                queue = await check.declare_queue(env.command_queue, passive=True)
+                consumers = queue.declaration_result.consumer_count
+                missing = False
+            except aio_pika.exceptions.ChannelNotFoundEntity:
+                consumers, missing = 0, True
+            finally:
+                if not check.is_closed:
+                    await check.close()
+            if consumers:
+                break
+            if loop.time() >= give_up:
+                if missing:
+                    raise SendError(
+                        f"the queue {env.command_queue} does not exist: start the service "
+                        "first (python main.py)"
+                    )
+                raise SendError(
+                    f"the service is not running (nothing consumes {env.command_queue}): "
+                    "start it first (python main.py)"
+                )
+            await asyncio.sleep(CONSUMER_POLL_S)
 
         rx = None
         rq = None

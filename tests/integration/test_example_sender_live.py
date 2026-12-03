@@ -1,8 +1,8 @@
 """The example's ``scripts/send_hello.py`` against a live RabbitMQ, with a
 service that declared its command exchange and queue.
 
-With the service stopped (nothing consumes its queue) the sender stops at
-once with one ``error:`` line and publishes nothing. With the service
+With the service stopped (nothing consumes its queue for 5 s) the sender
+stops with one ``error:`` line and publishes nothing. With the service
 running but busy (its one consumer holds another command), the command it
 sends expires after ``--timeout`` (a service free later never runs it), and
 the reply exchange and queue it declares are gone when it ends, after a
@@ -133,7 +133,7 @@ def _reply_names(stdout: str) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
-def test_a_stopped_service_stops_the_sender_at_once(stopped_service):
+def test_a_stopped_service_stops_the_sender_promptly(stopped_service):
     service, command_queue = stopped_service
     began = time.monotonic()
     sender = _start(service, "--timeout", "60")
@@ -143,7 +143,7 @@ def test_a_stopped_service_stops_the_sender_at_once(stopped_service):
         f"error: the service is not running (nothing consumes {command_queue}): "
         "start it first (python main.py)"
     ), err
-    assert time.monotonic() - began < 20  # it used to wait the whole --timeout
+    assert time.monotonic() - began < 20  # 5 s of grace; it used to wait the whole --timeout
     assert asyncio.run(_messages(command_queue)) == 0  # nothing was published
     exchange, queue = _reply_names(out)
     assert not asyncio.run(_exists("queue", queue))

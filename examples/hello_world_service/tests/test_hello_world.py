@@ -354,9 +354,12 @@ def test_a_service_that_never_started_is_named(monkeypatch, capsys) -> None:
     assert "(KBM_LEDSAS_RABBITMQ_URL is unset: the default)" in out.out
 
 
-def _command_queue(fake, *, consumers: int = 0, missing: bool = False) -> list[str]:
+def _command_queue(
+    fake, *, consumers: int = 0, missing: bool = False, consuming_from: int | None = None
+) -> list[str]:
     """The service's command queue as the broker reports it: ``consumers`` consumers, or
-    not there. Returns the names the sender looked up passively."""
+    not there; with ``consuming_from`` = n, one consumer from the n-th look on (a service
+    that starts consuming a moment later). Returns the names the sender looked up passively."""
     looked_up: list[str] = []
 
     async def declare_queue(name, passive=False, **kwargs):
@@ -365,7 +368,10 @@ def _command_queue(fake, *, consumers: int = 0, missing: bool = False) -> list[s
         looked_up.append(name)
         if missing:
             raise _FakeNotFound("NOT_FOUND - no queue")
-        return SimpleNamespace(declaration_result=SimpleNamespace(consumer_count=consumers))
+        count = consumers
+        if consuming_from is not None and len(looked_up) >= consuming_from:
+            count = 1
+        return SimpleNamespace(declaration_result=SimpleNamespace(consumer_count=count))
 
     fake.channel.declare_queue = AsyncMock(side_effect=declare_queue)
     return looked_up
@@ -387,21 +393,41 @@ def _command_queue(fake, *, consumers: int = 0, missing: bool = False) -> list[s
     ],
     ids=["no-consumer", "no-queue"],
 )
-def test_a_service_that_is_not_running_stops_the_run_at_once(
+def test_a_service_that_is_not_running_stops_the_run(
     monkeypatch, capsys, missing, expected
 ) -> None:
     # A stopped service leaves its exchange and queue: the sender used to wait --timeout.
     fake = _fake_aio_pika(monkeypatch)
     looked_up = _command_queue(fake, missing=missing)
+    monkeypatch.setattr(sender, "CONSUMER_GRACE_S", 0.2)
+    monkeypatch.setattr(sender, "CONSUMER_POLL_S", 0.05)
     for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_SERVICE_NAME", "KBM_LEDSAS_TENANT"):
         monkeypatch.delenv(name, raising=False)
     assert sender.main(["--timeout", "60"]) == 1
     out = capsys.readouterr()
     assert out.err.strip() == expected
-    assert looked_up == ["queue.hello-world.v1"]
+    assert 2 <= len(looked_up) <= 6 and set(looked_up) == {"queue.hello-world.v1"}, looked_up
     assert "Publishing SayHello" not in out.out
     fake.channel.declare_exchange.assert_not_called()  # no reply topology
     fake.connection.close.assert_awaited()
+
+
+@pytest.mark.parametrize("consuming_from", [2, 3])
+def test_a_service_that_starts_consuming_a_moment_later_gets_the_command(
+    monkeypatch, consuming_from
+) -> None:
+    # main.py started just before the sender: its queue is declared, its consumer not yet.
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, consuming_from=consuming_from)
+    monkeypatch.setattr(sender, "CONSUMER_POLL_S", 0.01)
+    with pytest.raises(TimeoutError):  # the fake never replies; the command was sent
+        _run(_publish_and_wait())
+    assert len(looked_up) == consuming_from
+    fake.channel.declare_exchange.assert_awaited()
+
+
+def test_the_consumer_grace_is_a_few_seconds() -> None:
+    assert sender.CONSUMER_GRACE_S == 5.0 and 0 < sender.CONSUMER_POLL_S <= 1
 
 
 def test_a_running_service_gets_the_command(monkeypatch) -> None:

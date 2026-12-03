@@ -419,12 +419,12 @@ In short:
   about 3 minutes. A sender whose wait is also the command's AMQP `expiration` must raise it for
   those cases (for example to 240 s), or the command is dead-lettered between two attempts, with
   no reply. The figures were 7.5 s, 40 s and "allow 30 s or more".
-- Docs: the dead-letter replay recipe has no default service name or broker URL: without a
-  service name it stops with one `error:` line and exit code 2, and a name outside the
+- Docs: the API reference's dead-letter replay recipe has no default service name or broker URL:
+  without a service name it stops with one `error:` line and exit code 2, and a name outside the
   service-name rule or an unset `KBM_LEDSAS_RABBITMQ_URL` is one `error:` line before it connects
   (a malformed name printed a traceback, and the defaults could replay another service's dead
-  letters on a local broker). The sender recipe stops the same way when `KBM_LEDSAS_RABBITMQ_URL`
-  is not set. "Logging note" names the keys `json_log_formatter()` keeps for itself (`timestamp`,
+  letters on a local broker). The API reference's sender recipe also stops when
+  `KBM_LEDSAS_RABBITMQ_URL` is not set. Both recipes read the URL as set (no quotes are removed). "Logging note" names the keys `json_log_formatter()` keeps for itself (`timestamp`,
   `level`, `logger`, `message`: an `extra=` field with one of these names is left out), and "What
   to alert on" says that a final reply that cannot be sent logs its own ERROR before `Max retries`.
 - Docs: the dead-letter replay recipe decodes AMQP properties and header names that are not UTF-8
@@ -475,9 +475,10 @@ In short:
   example's own "Run it locally" steps instead of a second recipe.
 - The README's `send_command.py` reads `KBM_LEDSAS_RABBITMQ_URL` and `KBM_LEDSAS_BLOB_CONN_STRING`
   as the SDK does: surrounding spaces and one matched pair of quotes (`"..."` or `'...'`, as
-  `docker run --env-file` passes them) are removed. The example's `send_hello.py` stops at once
-  with one `error:` line when the service is not running (nothing consumes its command queue),
-  instead of waiting for `--timeout`.
+  `docker run --env-file` passes them) are removed. The example's `send_hello.py` stops with one
+  `error:` line when nothing consumes the service's command queue for 5 seconds (a service started
+  a moment before has that time to consume), instead of waiting for `--timeout`; it still uses its
+  local default broker when `KBM_LEDSAS_RABBITMQ_URL` is not set.
 - Docs: the README, the example and [UPGRADING.md](UPGRADING.md) show how to pin the base image by
   digest yourself (`docker buildx imagetools inspect`, then `FROM ...@sha256:<digest>`) and that a
   dependency bot can move the digest; [COMPATIBILITY.md](COMPATIBILITY.md) says the base image

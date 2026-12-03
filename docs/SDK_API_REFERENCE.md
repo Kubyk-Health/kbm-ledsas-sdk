@@ -1127,7 +1127,8 @@ if __name__ == "__main__":
     if len(sys.argv) != 2:
         print("error: usage: python replay_dlq.py <service>", file=sys.stderr)
         sys.exit(2)
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,128}", SERVICE):
+    part = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+    if not re.fullmatch(rf"{part}(\.{part})?", SERVICE):
         sys.exit(f"error: {SERVICE!r} is not a service name")
     if not URL:
         sys.exit("error: KBM_LEDSAS_RABBITMQ_URL is not set")
@@ -1174,11 +1175,13 @@ What the recipe does:
   percent-encode it.
 - Before connecting: without a service name (or with more than one
   argument), one `error:` line that shows the usage, exit code 2; a
-  service name outside the service-name rule (1 to 64 letters, digits,
-  `.`, `_` and `-`, starting with a letter or digit; with a tenant,
-  `<tenant>.<service>`) or an unset `KBM_LEDSAS_RABBITMQ_URL`, one
-  `error:` line, exit code 1. It has no default service name or broker
-  URL, so it never replays the dead letters of another service or broker.
+  service name outside the service-name rule (1 to 64 characters:
+  letters, digits, `.`, `_` and `-`, starting with a letter or digit;
+  with a tenant, `<tenant>.<service>`, each part following that rule) or
+  an unset `KBM_LEDSAS_RABBITMQ_URL`, one `error:` line, exit code 1. It
+  has no default service name or broker URL, so it never replays the dead
+  letters of another service or broker. It reads `KBM_LEDSAS_RABBITMQ_URL`
+  as set, without removing quotes around it.
 
 ### Sending Messages to a Service
 
