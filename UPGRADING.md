@@ -120,16 +120,18 @@ In short:
   ERROR naming the header (`AMQP message header headers[<name>] is nested too deeply to decode;
   dead-lettering`), and consumption goes on. At Python's default recursion limit that is a header
   deeper than 333 levels when it is a chain of tables only, or 499 levels when it is a chain of
-  arrays only; a mix of tables and arrays falls between the two. 0.3.6 could not decode a header
+  arrays only; a mix of tables and arrays is at or between the two. 0.3.6 could not decode a header
   nested that deep either: such a message stopped the consumer, which lost its connection on every
   delivery. A command whose `timestamp` (property or header) is out of range for Python's
   `datetime`, whose `delivery_mode` is not 0, 1 or 2, or whose `expiration` is not a number is
   dead-lettered the same way (`AMQP message property timestamp cannot be decoded;
   dead-lettering`); a message with both gets one ERROR holding both texts. These two ERRORs, and the
-  WARNING for a property or header name that is not UTF-8, name at most five properties or headers
-  (then `and N more`), with control, zero-width, direction and line separator characters escaped
-  and a backslash doubled, and carry the full count. **Action:** none; an alert on ERROR records
-  sees the two ERRORs (the not-UTF-8 record stays a WARNING, as in 0.3.6).
+  WARNING for a property value or a top-level header name that is not UTF-8 (a name inside a
+  header's value is kept as decoded and the message processed, as in 0.3.6), name at most five
+  properties or headers (then `and N more`), with control, invisible, direction and line separator
+  characters escaped (a byte that is not UTF-8 as `\xNN`) and a backslash doubled, and carry the
+  full count. **Action:** none; an alert on ERROR records sees the two ERRORs (the not-UTF-8
+  record stays a WARNING, as in 0.3.6).
 - **New records:** one INFO at start when `KBM_LEDSAS_MAX_PAYLOAD_BYTES` is not set
   (`KBM_LEDSAS_MAX_PAYLOAD_BYTES is not set: commands up to 16 MiB are accepted (the default). A
   future release lowers the default to the documented limit of one command, 10 MiB ...`); one
@@ -156,8 +158,9 @@ Each WARNING says what a future release will do. The value still works in 0.3.7.
   goes on to the usual checks, with one WARNING: `AMQP message header headers[<name>] is nested more
   than 64 levels deep. The command is processed; a future release dead-letters such a message. Nest
   header values at most 64 levels deep.` The headers table is level 1. The WARNING comes once per
-  message in each service process: a retry or another delivery with the same message id and body is
-  not warned about again while it is among the 10,000 such messages the process saw most recently.
+  message in each service process: a retry or another delivery with the same message id and body
+  (the body compared by its length and first 256 bytes) is not warned about again while it is among
+  the 10,000 such messages the process saw most recently.
   **Action:** nest header values at most 64 levels deep.
 - **`KBM_LEDSAS_MAX_PAYLOAD_BYTES` above 10 MiB, or `0`,** gets one WARNING at start: a future
   release lets this setting only lower the 10 MiB limit of one command. Left unset, it is not

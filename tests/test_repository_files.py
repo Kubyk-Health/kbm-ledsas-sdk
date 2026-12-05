@@ -1952,6 +1952,27 @@ def test_upgrading_names_the_header_nesting_and_undecodable_value_records():
     assert "**AMQP values that cannot be decoded are dead-lettered too.**" in reference
 
 
+def _ceiling_claimed_for_earlier_releases(text: str) -> list[str]:
+    """The sentences that give 333 / 499 and name 0.3.6 or earlier releases (in any case)."""
+    return [
+        sentence
+        for sentence in re.split(r"(?<=[.;])\s", text)
+        if ("333" in sentence or "499 levels" in sentence or "499 of arrays" in sentence)
+        and ("0.3.6" in sentence or "earlier release" in sentence.lower())
+    ]
+
+
+def test_the_earlier_release_check_ignores_case():
+    claim = "Earlier releases decoded at most 333 levels of tables."
+    assert _ceiling_claimed_for_earlier_releases(claim)
+    arrays = "Earlier releases decoded at most 499 levels of arrays."
+    assert _ceiling_claimed_for_earlier_releases(arrays)
+    assert _ceiling_claimed_for_earlier_releases("Up to 499 of arrays decoded in earlier releases.")
+    assert not _ceiling_claimed_for_earlier_releases(
+        "This SDK decodes 333 levels. Earlier releases did not."
+    )
+
+
 def test_header_nesting_ceiling_is_this_sdks_not_an_exact_one_for_earlier_releases():
     changelog = " ".join(read("CHANGELOG.md").split("## [0.3.6]", 1)[0].split())
     for name, text in (
@@ -1962,11 +1983,8 @@ def test_header_nesting_ceiling_is_this_sdks_not_an_exact_one_for_earlier_releas
         assert (
             "a chain of tables only, or 499 levels when it is a chain of arrays only" in text
         ), name
-        assert "a mix of tables and arrays falls between the two" in text, name
-        for sentence in re.split(r"(?<=[.;])\s", text):
-            if "333" in sentence:
-                assert "0.3.6" not in sentence, (name, sentence)
-                assert "earlier release" not in sentence, (name, sentence)
+        assert "a mix of tables and arrays is at or between the two" in text, name
+        assert _ceiling_claimed_for_earlier_releases(text) == [], name
 
 
 def test_header_nesting_warning_and_error_records_as_documented():
@@ -1977,19 +1995,50 @@ def test_header_nesting_warning_and_error_records_as_documented():
     )
     assert (
         "The WARNING comes once per message in each service process: a retry or another delivery "
-        "with the same message id and body is not warned about again while it is among the 10,000 "
-        "such messages the process saw most recently."
+        "with the same message id and body (the body compared by its length and first 256 bytes) "
+        "is not warned about again while it is among the 10,000 such messages the process saw "
+        "most recently."
     ) in upgrading
     assert "a message with both gets one ERROR holding both texts" in upgrading
     assert "(the not-UTF-8 record stays a WARNING, as in 0.3.6)" in upgrading
     assert "an alert on ERROR records sees them." not in upgrading
     reference = " ".join(read("docs/SDK_API_REFERENCE.md").split())
     escapes = (
-        "zero-width, direction and line or paragraph separator characters as `\\uNNNN` escapes"
+        "with control characters and the soft hyphen written as `\\xNN` escapes, each byte that "
+        "is not UTF-8 as a `\\xNN` escape of that byte, zero-width, invisible, direction, "
+        "annotation and line or paragraph separator characters (and any other lone surrogate) "
+        "as `\\uNNNN` escapes (tag characters as `\\UNNNNNNNN`), and a backslash doubled"
     )
     assert escapes in reference
     assert "such a `delivery_mode` or `expiration` as `None`" in reference
     assert "`undecodable_properties`, `undecodable_values`, `over_deep_headers`" in reference
+
+
+def test_upgrading_names_the_escapes_of_names_in_records():
+    upgrading = " ".join(read("UPGRADING.md").split())
+    assert (
+        "with control, invisible, direction and line separator characters escaped (a byte that "
+        "is not UTF-8 as `\\xNN`) and a backslash doubled"
+    ) in upgrading
+
+
+def test_a_name_that_is_not_utf8_counts_only_in_the_headers_table_itself():
+    reference = " ".join(read("docs/SDK_API_REFERENCE.md").split())
+    assert (
+        "or a name in its `headers` table (the table itself; a name inside a header's value is "
+        "kept as decoded and the message processed) holds invalid UTF-8"
+    ) in reference
+    assert (
+        "| an AMQP property value (such as `message_id`) or a top-level header name that is not "
+        "UTF-8 (a WARNING)"
+    ) in reference
+    upgrading = " ".join(read("UPGRADING.md").split())
+    assert (
+        "the WARNING for a property value or a top-level header name that is not UTF-8 (a name "
+        "inside a header's value is kept as decoded and the message processed, as in 0.3.6)"
+    ) in upgrading
+    for text in (reference, upgrading):
+        assert "property or header name that is not UTF-8" not in text
 
 
 def test_setting_names_stay_readable_is_part_of_the_masking_entry():

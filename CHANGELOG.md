@@ -166,8 +166,9 @@ In short:
   `BlobEndpoint` stops the start, as before); a command whose AMQP headers nest tables or arrays
   more than 64 levels deep (`AMQP message header headers[<name>] is nested more than 64 levels
   deep. The command is processed; ...`, once per message in each service process: a retry or
-  another delivery with the same message id and body is not warned about again while it is among the
-  10,000 such messages the process saw most recently). The path and name WARNINGs come once per
+  another delivery with the same message id and body (the body compared by its length and first
+  256 bytes) is not warned about again while it is among the 10,000 such messages the process saw
+  most recently). The path and name WARNINGs come once per
   process, the connection-string WARNING once at start. **Action:** remove the whitespace, the
   encoded separators and the comment; send standard JSON (unique keys, finite numbers); nest header
   values at most 64 levels deep.
@@ -345,7 +346,7 @@ In short:
   body is read, with one ERROR naming the header (`AMQP message header headers[<name>] is nested too
   deeply to decode; dead-lettering`), and consumption goes on. At Python's default recursion limit
   that is a header deeper than 333 levels when it is a chain of tables only, or 499 levels when it
-  is a chain of arrays only; a mix of tables and arrays falls between the two. Earlier releases
+  is a chain of arrays only; a mix of tables and arrays is at or between the two. Earlier releases
   could not decode a header nested that deep: it made the frame decoder raise `RecursionError`, the
   connection closed, the broker delivered the message again on every reconnect, and the service
   consumed nothing more until its queue was purged. The frame decoder now walks tables and arrays
@@ -360,8 +361,9 @@ In short:
   connection on every delivery; such a `delivery_mode` left the delivery unacknowledged, holding a
   prefetch slot until the connection closed.
 - The records about AMQP properties and headers that cannot be used name at most five of them
-  (then `and N more`), each cut at 128 characters, with control, zero-width, direction and line
-  separator characters escaped and a backslash doubled, and carry the full count
+  (then `and N more`), each cut at 128 characters, with control, invisible, direction and line
+  separator characters escaped (a byte that is not UTF-8 as `\xNN`) and a backslash doubled, and
+  carry the full count
   (`undecodable_count`, `over_deep_count`, `deep_headers_count`); a sender-chosen header name can no
   longer start a new line in a text log.
 - A reply the broker refused as larger than its `max_message_size` is no longer kept in memory until

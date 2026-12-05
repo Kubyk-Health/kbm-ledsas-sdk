@@ -460,13 +460,15 @@ that is also invalid JSON may be logged as either error.
 
 **AMQP properties that are not UTF-8 are dead-lettered too.** A message
 whose short-string property (`message_id`, `correlation_id`,
-`reply_to`, `type`, `content_type`, `app_id`, ...) or header name holds
-invalid UTF-8 is dead-lettered once, before its body is read (no retry,
-no reply), with one WARNING naming the property
-(`AMQP message property message_id is not valid UTF-8; dead-lettering`;
-a header as `headers[<name>]`); `amqp_message_id` shows each such byte
-as a `\xNN` escape. Consumption goes on and the connection stays up. To decode such messages the
-service replaces the two short-string decoders of `pamqp` (the AMQP frame
+`reply_to`, `type`, `content_type`, `app_id`, ...) or a name in its
+`headers` table (the table itself; a name inside a header's value is kept
+as decoded and the message processed) holds invalid UTF-8 is
+dead-lettered once, before its body is read (no retry, no reply), with
+one WARNING naming the property (`AMQP message property message_id is
+not valid UTF-8; dead-lettering`; a header as `headers[<name>]`);
+`amqp_message_id` shows each such byte as a `\xNN` escape. Consumption
+goes on and the connection stays up. To decode such messages the service
+replaces the two short-string decoders of `pamqp` (the AMQP frame
 decoder `aio-pika` uses) for the whole process when it starts (when it
 sets up its broker connection; importing `kbm_ledsas_sdk` alone changes
 nothing): only a
@@ -485,18 +487,19 @@ deep. The command is processed; a future release dead-letters such a
 message. Nest header values at most 64 levels deep.`), and the message
 goes on to the usual checks (size, JSON, envelope) like any other. The
 WARNING comes once per message in each service process: a retry or
-another delivery of the same message (the same message id and body) to
-that process does not log it again while it is among the 10,000 such
+another delivery of the same message (the same AMQP `message_id`
+property and body, the body compared by its length and first 256 bytes)
+to that process does not log it again while it is among the 10,000 such
 messages the process saw most recently (an older one is warned about
-again). A future release dead-letters such a message on arrival. A header
-nested deeper than this SDK decodes is dead-lettered once, before its
-body is read (no retry, no reply), with one ERROR naming the header
+again). A future release dead-letters such a message on arrival. A
+header nested deeper than this SDK decodes is dead-lettered once, before
+its body is read (no retry, no reply), with one ERROR naming the header
 (`AMQP message header headers[<name>] is nested too deeply to decode;
 dead-lettering`); consumption goes on and the connection stays up. At
 Python's default recursion limit, this SDK dead-letters a header deeper
 than 333 levels when it is a chain of tables only, or 499 levels when it
-is a chain of arrays only; a mix of tables and arrays falls between the
-two. Earlier releases could not decode a header nested that deep: the
+is a chain of arrays only; a mix of tables and arrays is at or between
+the two. Earlier releases could not decode a header nested that deep: the
 connection closed on every delivery of such a message.
 
 **AMQP values that cannot be decoded are dead-lettered too.** A message
@@ -514,17 +517,19 @@ Such a value used to close the connection on every delivery, or to leave
 the delivery unacknowledged. Every such record (this one, the two about
 nesting and the one about UTF-8 above) names at most five properties or
 headers (then `and N more`), each cut at 128 characters, with control
-characters written as `\xNN` escapes, zero-width, direction and line or
-paragraph separator characters as `\uNNNN` escapes, and a backslash
-doubled, and carries their full count (`undecodable_count`,
-`over_deep_count`, `deep_headers_count`). Your own `aio-pika` code in
-the same process receives, instead of an error that closes its
-connection: such a timestamp (property or header) as a placeholder
-`datetime`; a header value of a type AMQP does not define (with the rest
-of its table or array) and a table or array nested too deeply to decode
-as a placeholder text; such a `delivery_mode` or `expiration` as `None`,
-the message's `cluster_id` (a property AMQP reserves) then holding the
-names of the properties it dropped.
+characters and the soft hyphen written as `\xNN` escapes, each byte that
+is not UTF-8 as a `\xNN` escape of that byte, zero-width, invisible,
+direction, annotation and line or paragraph separator characters (and
+any other lone surrogate) as `\uNNNN` escapes (tag characters as
+`\UNNNNNNNN`), and a backslash doubled, and carries their full count
+(`undecodable_count`, `over_deep_count`, `deep_headers_count`). Your own
+`aio-pika` code in the same process receives, instead of an error that
+closes its connection: such a timestamp (property or header) as a
+placeholder `datetime`; a header value of a type AMQP does not define
+(with the rest of its table or array) and a table or array nested too
+deeply to decode as a placeholder text; such a `delivery_mode` or
+`expiration` as `None`, the message's `cluster_id` (a property AMQP
+reserves) then holding the names of the properties it dropped.
 
 **Memory.** A parsed body stays in memory until its command finishes and
 takes far more memory than its size (CPython 3.11 and 3.13, a 15.7 MB
@@ -930,7 +935,7 @@ and has one record:
 | duplicate `message_id`, or an envelope whose `type` is not `command` | the command's `message_id` |
 | the envelope failed validation | the body's `envelope.message_id` and `envelope.correlation_id` when readable (each a plain id of at most 128 characters) |
 | the body could not be read (too large, not UTF-8, not JSON, nested more than 256 levels deep, an integer literal longer than 4300 digits) | `amqp_message_id` / `amqp_correlation_id` (if the sender set them) and `body_bytes` |
-| an AMQP property or header name that is not UTF-8 (a WARNING), an AMQP property or header value that cannot be decoded, or a header nested too deeply to decode (see "Message Format") | `amqp_message_id` / `amqp_correlation_id` (if the sender set them), `body_bytes`, and the names (`undecodable_properties`, `undecodable_values`, `over_deep_headers`) with their count (`undecodable_count`, `over_deep_count`) |
+| an AMQP property value (such as `message_id`) or a top-level header name that is not UTF-8 (a WARNING), an AMQP property or header value that cannot be decoded, or a header nested too deeply to decode (see "Message Format") | `amqp_message_id` / `amqp_correlation_id` (if the sender set them), `body_bytes`, and the names (`undecodable_properties`, `undecodable_values`, `over_deep_headers`) with their count (`undecodable_count`, `over_deep_count`) |
 
 The dead-letter queue keeps the **full command body** for up to 7 days:
 if bodies can carry personal or health data, control who can read it, or
@@ -1202,12 +1207,13 @@ What the recipe does:
   `dlq-unreadable-<uuid>.bin` file in the current directory and removed.
   The files are readable by your user only (mode 0600): a body can hold
   personal data, so delete them once read.
-- A command with an AMQP property or header name that is not UTF-8
-  (the service dead-letters such a command once) is replayed like any
-  other: the recipe's decoders keep those bytes, as the service does, and
-  the replayed message carries only the body (no properties of the
-  original). Without them the client library drops the connection on that
-  message and nothing behind it is replayed.
+- A command with an AMQP property value (such as `message_id`) or a
+  top-level header name that is not UTF-8 (the service dead-letters such
+  a command once) is replayed like any other: the recipe's decoders keep
+  those bytes, as the service does, and the replayed message carries
+  only the body (no properties of the original). Without them the client
+  library drops the connection on that message and nothing behind it is
+  replayed.
 - A broker that cannot be reached, refuses the credentials, or closes the
   connection during the handshake (a virtual host that does not exist):
   one `error:` line, exit code 1. No message names any part of the user
