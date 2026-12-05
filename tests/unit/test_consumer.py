@@ -32,7 +32,7 @@ def _make_consumer():
 
 
 class TestConsumerMalformedMessageRouting:
-    """C3 regression: malformed envelopes go to DLQ, not the requeue loop."""
+    """Malformed envelopes go to the DLQ, not the requeue loop."""
 
     @pytest.mark.asyncio
     async def test_missing_envelope_rejects_without_requeue(self):

@@ -1882,6 +1882,40 @@ class ServiceApp:
                         self._note_given_back(envelope, retrying=True)
                     return
 
+                def log_retries_exhausted() -> None:
+                    """The one ERROR of a command dead-lettered after its
+                    retries (the documented alert line), logged once its
+                    dead-letter has been sent, whether or not its reply
+                    could be published. It names the error of the last
+                    attempt (the handler layer's per-attempt WARNINGs carry
+                    the details)."""
+                    final_fields = {
+                        **_command_fields(envelope),
+                        "retry_count": retry_count,
+                        "attempt": (attempts_used + 1 if isinstance(attempts_used, int) else None),
+                        "error_class": getattr(outcome, "error_class", None),
+                        "error_message": getattr(outcome, "error_message", None),
+                    }
+                    if lost_attempts_exhausted:
+                        logger.error(
+                            f"Max retries ({max_retries}) exceeded, sending to "
+                            f"DLQ: command {envelope.name} was delivered again "
+                            f"after {attempts_used} attempt(s) that did not "
+                            f"finish, the last one(s) because the connection to "
+                            f"the AMQP broker was lost while the command ran; "
+                            f"it is not run again. A handler that blocks the "
+                            f"event loop for longer than about two heartbeat "
+                            f"intervals (KBM_LEDSAS_HEARTBEAT) loses the "
+                            f"connection: run "
+                            f"blocking work with asyncio.to_thread",
+                            extra=final_fields,
+                        )
+                    else:
+                        logger.error(
+                            f"Max retries ({max_retries}) exceeded, sending to DLQ",
+                            extra=final_fields,
+                        )
+
                 # Terminal outcome: reply once (only if reply_to is set).
                 reply_unconfirmed = False
                 if envelope.reply_to:
@@ -1922,6 +1956,8 @@ class ServiceApp:
                             "dead-lettered",
                             extra=_command_fields(envelope),
                         )
+                        if is_error and retryable:
+                            log_retries_exhausted()
                         return
                     elif self._broker_unreachable_at_shutdown():
                         # Shutdown in progress and the transport found the
@@ -1946,6 +1982,10 @@ class ServiceApp:
                             extra=_command_fields(envelope),
                         )
                         await self.transport.nack(envelope.message_id, requeue=False)
+                        if is_error and retryable:
+                            # The command used up its retries: its alert
+                            # line is due whether or not the reply went out.
+                            log_retries_exhausted()
                         return
                 else:
                     logger.info(
@@ -1978,32 +2018,7 @@ class ServiceApp:
                     # of the last attempt (the handler layer's per-attempt
                     # WARNINGs carry the details).
                     await self.transport.nack(envelope.message_id, requeue=False)
-                    final_fields = {
-                        **_command_fields(envelope),
-                        "retry_count": retry_count,
-                        "attempt": (attempts_used + 1 if isinstance(attempts_used, int) else None),
-                        "error_class": getattr(outcome, "error_class", None),
-                        "error_message": getattr(outcome, "error_message", None),
-                    }
-                    if lost_attempts_exhausted:
-                        logger.error(
-                            f"Max retries ({max_retries}) exceeded, sending to "
-                            f"DLQ: command {envelope.name} was delivered again "
-                            f"after {attempts_used} attempt(s) that did not "
-                            f"finish, the last one(s) because the connection to "
-                            f"the AMQP broker was lost while the command ran; "
-                            f"it is not run again. A handler that blocks the "
-                            f"event loop for longer than about two heartbeat "
-                            f"intervals (KBM_LEDSAS_HEARTBEAT) loses the "
-                            f"connection: run "
-                            f"blocking work with asyncio.to_thread",
-                            extra=final_fields,
-                        )
-                    else:
-                        logger.error(
-                            f"Max retries ({max_retries}) exceeded, sending to DLQ",
-                            extra=final_fields,
-                        )
+                    log_retries_exhausted()
                 else:
                     # Non-retryable error - send to DLQ immediately. The
                     # handler layer has already logged the cause once, at

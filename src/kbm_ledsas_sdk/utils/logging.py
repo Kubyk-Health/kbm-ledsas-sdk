@@ -628,6 +628,104 @@ def url_fragment_pattern(pieces: Any) -> "re.Pattern[str] | None":
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
+# The SDK's own setting names. A URL piece the masking hides (see
+# register_url_fragments) is left as written where it lies wholly inside
+# one of these names (the host ``rabbitmq`` inside
+# ``KBM_LEDSAS_RABBITMQ_URL``): the name is the SDK's fixed text, so it
+# shows nothing of the password, and masking inside it renamed the setting
+# a message tells the operator to check. Exact names only, matched as
+# written and as whole words; a piece that also reaches outside a name is
+# masked whole. Holds every name of runtime.config._FIELD_ENV_VARS (a test
+# keeps them in step) and the SDK's other settings.
+_SDK_SETTING_NAMES = (
+    "KBM_LEDSAS_SERVICE_NAME",
+    "KBM_LEDSAS_TENANT",
+    "KBM_LEDSAS_RABBITMQ_URL",
+    "KBM_LEDSAS_BLOB_CONN_STRING",
+    "KBM_LEDSAS_CONTAINER",
+    "KBM_LEDSAS_PREFETCH",
+    "KBM_LEDSAS_CONCURRENCY",
+    "KBM_LEDSAS_LOG_LEVEL",
+    "KBM_LEDSAS_LOG_FORMAT",
+    "KBM_LEDSAS_HANDLER_TIMEOUT",
+    "KBM_LEDSAS_MAX_RETRIES",
+    "KBM_LEDSAS_GENERIC_ERRORS",
+    "KBM_LEDSAS_MAX_PAYLOAD_BYTES",
+    "KBM_LEDSAS_HEALTH_PORT",
+    "KBM_LEDSAS_HEALTH_HOST",
+    "KBM_LEDSAS_HEALTH_VERBOSE",
+    "KBM_LEDSAS_CONNECT_TIMEOUT",
+    "KBM_LEDSAS_HEARTBEAT",
+    "KBM_LEDSAS_ALLOWED_CONTAINERS",
+    "KBM_LEDSAS_ALLOW_INSECURE_AMQP",
+    "KBM_LEDSAS_DEBUG",
+    "KBM_LEDSAS_DEPLOYMENT_ID",
+)
+_SDK_SETTING_NAME = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(name) for name in sorted(_SDK_SETTING_NAMES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+
+
+def mask_url_fragments(pattern: "re.Pattern[str] | None", text: str) -> str:
+    """``text`` with every match of ``pattern`` (a :func:`url_fragment_pattern`)
+    replaced by ``***``, except a match that lies wholly inside one of the
+    SDK's own setting names (``KBM_LEDSAS_RABBITMQ_URL`` stays as written
+    for the piece ``rabbitmq``). Where the text holds such a name, every
+    occurrence of every piece is found, overlapping ones included, so that
+    leaving one inside a name never hides another that reaches outside it;
+    overlapping occurrences are masked together as one ``***``. Linear in
+    the length of the text for a given set of pieces."""
+    if pattern is None or not isinstance(text, str):
+        return text
+    if pattern.search(text) is None:
+        return text
+    names = [(m.start(), m.end()) for m in _SDK_SETTING_NAME.finditer(text)]
+    if not names:
+        return pattern.sub("***", text)
+    name_starts = [start for start, _end in names]
+    spans: list[list[int]] = []
+    for match in _overlapping(pattern.pattern, pattern.flags).finditer(text):
+        start = match.start()
+        end = start + len(match.group(1))
+        if end == start:
+            continue
+        i = bisect.bisect_right(name_starts, start) - 1
+        if i >= 0 and end <= names[i][1]:
+            continue  # wholly inside one of the SDK's setting names
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    if not spans:
+        return text
+    out = []
+    last = 0
+    for start, end in spans:
+        out.append(text[last:start])
+        out.append("***")
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+_OVERLAPPING_CACHE: "dict[tuple[str, int], re.Pattern[str]]" = {}
+
+
+def _overlapping(source: str, flags: int) -> "re.Pattern[str]":
+    """``source`` as a pattern that reports, at every position, the
+    occurrence starting there (its text in group 1), so occurrences that
+    overlap are all reported."""
+    key = (source, flags)
+    compiled = _OVERLAPPING_CACHE.get(key)
+    if compiled is None:
+        if len(_OVERLAPPING_CACHE) >= 32:
+            _OVERLAPPING_CACHE.clear()
+        compiled = _OVERLAPPING_CACHE[key] = re.compile(f"(?=({source}))", flags)
+    return compiled
+
+
 def register_url_fragments(pieces: Any) -> None:
     """Mask each of ``pieces`` (see :func:`url_fragment_pattern`) in every
     text :func:`redact_secrets` masks: every record of every logger the SDK
@@ -891,7 +989,7 @@ def redact_secrets(text: str) -> str:
     text = _mask_split_secrets(text)
     pattern = _url_fragment_pattern
     if pattern is not None:
-        text = pattern.sub("***", text)
+        text = mask_url_fragments(pattern, text)
     return text
 
 

@@ -20,6 +20,7 @@ from urllib.parse import parse_qsl, urlparse
 from kbm_ledsas_sdk.utils.logging import (
     _userinfo_end,
     host_is_ambiguous,
+    mask_url_fragments,
     mask_url_secrets,
     masked_logger,
     url_fragment_pattern,
@@ -944,7 +945,9 @@ def hide_ambiguous_url_fragments(text: str, url: str) -> str:
     password (see :func:`ambiguous_url_fragments`) replaced by ``***``,
     whatever its case; ``text`` unchanged for any other URL. A piece of two
     characters is replaced only where no letter or digit adjoins it (the
-    rule of the record masking, ``url_fragment_pattern``).
+    rule of the record masking, ``url_fragment_pattern``), and a piece
+    wholly inside one of the SDK's setting names is left as written (see
+    ``mask_url_fragments``).
 
     Used on the texts the transport writes about its broker connection,
     which may quote the host as read or the virtual host as read (a DNS or
@@ -953,7 +956,7 @@ def hide_ambiguous_url_fragments(text: str, url: str) -> str:
     if not isinstance(text, str):
         return text
     pattern = url_fragment_pattern(ambiguous_url_fragments(url))
-    return text if pattern is None else pattern.sub("***", text)
+    return mask_url_fragments(pattern, text)
 
 
 def check_transport_security(url: str) -> None:

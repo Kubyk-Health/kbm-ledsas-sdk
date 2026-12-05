@@ -189,6 +189,48 @@ def _broker_refused_message_size(error: BaseException) -> bool:
     return type(error).__name__ == "ChannelPreconditionFailed" and "message size" in str(error)
 
 
+# Whether the check below has run in this process (it runs once).
+_property_carrier_checked = False
+
+
+def _warn_if_property_carrier_lost() -> None:
+    """Once per process: one WARNING when the installed aio-pika does not
+    keep the decoder's marker for a dropped ``delivery_mode`` /
+    ``expiration`` (see kbm_ledsas_sdk.utils.amqp_text.carrier_survives):
+    such a message is then processed instead of being dead-lettered."""
+    global _property_carrier_checked
+    if _property_carrier_checked:
+        return
+    _property_carrier_checked = True
+    if _amqp_text.carrier_survives() is False:
+        logger.warning(
+            "The installed aio-pika does not keep the marker the SDK sets on a "
+            "message whose delivery_mode is not 1 or 2 (or whose expiration is "
+            "not a number): such a message is processed, as not persistent and "
+            "without its expiration, instead of being dead-lettered. Install an "
+            "aio-pika version this SDK release supports."
+        )
+
+
+def _release_frames(error: BaseException) -> None:
+    """Drop the tracebacks of ``error`` and of the exceptions chained to it.
+
+    A publish the broker refused fails with an exception that the client
+    library also keeps (on the closed channel and its futures), and the
+    exception's traceback holds the frames of the publish, whose locals
+    hold the reply and its encoded body: a reference cycle that only
+    Python's cyclic garbage collector frees, which may run much later. A
+    service whose replies the broker keeps refusing then held every such
+    reply in memory until it ran. Called once the failure has been
+    handled (its records are logged as text, never with the traceback)."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
+
+
 def _describe_error(error: BaseException) -> str:
     """Short, credential-free text for an exception (no traceback)."""
     text = _URL_USERINFO.sub(r"\1***@", str(error))
@@ -611,6 +653,8 @@ class DirectTransport(Transport):
                     "connection instead of being dead-lettered once. Install "
                     "a pamqp version this SDK release supports (3.3 to 4.x)."
                 )
+            else:
+                _warn_if_property_carrier_lost()
             # The connection object being made, so a start that is given
             # up while it connects can close it (see below).
             connecting: list = []
@@ -1029,6 +1073,7 @@ class DirectTransport(Transport):
                 # reply; the command is dead-lettered, as for a result over
                 # KBM_LEDSAS_MAX_PAYLOAD_BYTES. (Transport.send_response
                 # documents this falsy sentinel next to its bool results.)
+                _release_frames(e)
                 return ERROR_REPLY_SENT  # type: ignore[return-value]
             self.reply_publish_failures += 1
             # Point the operator at the actual cause:
@@ -1110,6 +1155,7 @@ class DirectTransport(Transport):
                     "reply_unroutable_failures": self.reply_unroutable_failures,
                 },
             )
+            _release_frames(e)
             return False
 
     async def _reply_error_in_place(
@@ -1161,6 +1207,7 @@ class DirectTransport(Transport):
                 type(e).__name__,
                 extra=_command_fields(envelope),
             )
+            _release_frames(e)
             return False
         refusal_text = _publish_error_text(refusal)
         logger.error(

@@ -27,8 +27,17 @@ from kbm_ledsas_sdk.models.messages import Command
 from kbm_ledsas_sdk.runtime.limits import MESSAGE_MAX_BYTES, over_limit_text
 from kbm_ledsas_sdk.runtime.limits import limit as size_limit
 from kbm_ledsas_sdk.transport.base import DeliveryLost
-from kbm_ledsas_sdk.utils.amqp_text import shown as shown_text
-from kbm_ledsas_sdk.utils.amqp_text import undecodable_properties
+from kbm_ledsas_sdk.utils.amqp_text import (
+    MAX_HEADER_NESTING_DEPTH,
+    deep_headers,
+    named,
+    over_deep_headers,
+    undecodable_properties,
+    undecodable_values,
+)
+from kbm_ledsas_sdk.utils.amqp_text import (
+    shown as shown_text,
+)
 from kbm_ledsas_sdk.utils.logging import _command_fields, masked_logger
 
 logger: logging.Logger = masked_logger(__name__)
@@ -598,6 +607,13 @@ class AMQPConsumer:
     # other such commands is warned about again).
     _non_standard_warned: "OrderedDict[tuple[str, bytes], None] | None" = None
     _NON_STANDARD_WARNED_KEPT = 10_000
+    # The deliveries already warned about for a header nested past the
+    # documented limit: the AMQP message_id plus the body's length and first
+    # 256 bytes (the header check runs before the body is read or its size
+    # checked), so a retry or another
+    # delivery of the same message is not warned about again. Bounded like
+    # _non_standard_warned.
+    _deep_headers_warned: "OrderedDict[tuple[str, int, bytes], None] | None" = None
     # Closes of the consumer channel by the broker at its consumer_timeout.
     consumer_timeout_closes: int = 0
     # The identity fields (see _command_fields) of each command held in
@@ -1001,6 +1017,27 @@ class AMQPConsumer:
         del self._ack_timed_out[message_id]
         return True
 
+    def _first_deep_headers_warning(self, message: AbstractIncomingMessage) -> bool:
+        """True the first time this process sees this message (its AMQP
+        message_id and body) with a header nested past the documented
+        limit; False for its retries and redeliveries. Bounded (see
+        ``_NON_STANDARD_WARNED_KEPT``)."""
+        body = message.body if isinstance(message.body, (bytes, bytearray)) else b""
+        message_id = message.message_id if isinstance(message.message_id, str) else ""
+        # Cheap, before the body's size is checked: the length and the
+        # first 256 bytes (they hold the envelope's own ids), not a digest.
+        key = (message_id, len(body), bytes(body[:256]))
+        warned = self._deep_headers_warned
+        if warned is None:
+            warned = self._deep_headers_warned = OrderedDict()
+        if key in warned:
+            warned.move_to_end(key)
+            return False
+        while len(warned) >= self._NON_STANDARD_WARNED_KEPT:
+            warned.popitem(last=False)
+        warned[key] = None
+        return True
+
     def _warn_non_standard_once(
         self, message: AbstractIncomingMessage, command: Command, problems: "list[str]"
     ) -> None:
@@ -1071,17 +1108,69 @@ class AMQPConsumer:
             # (see utils.amqp_text) so the frame does not stop the
             # consumer; the message is unusable as sent, so it is
             # dead-lettered once (by its delivery, whatever its ids).
+            # The names in these records come from the sender: at most
+            # five per record (then "and N more"), escaped (see
+            # utils.amqp_text.named / shown), and never a value.
             undecodable = undecodable_properties(message)
             if undecodable:
+                text, names = named(undecodable)
                 logger.warning(
                     "AMQP message property %s is not valid UTF-8; dead-lettering",
-                    ", ".join(undecodable),
+                    text,
                     extra={
-                        "undecodable_properties": undecodable,
+                        "undecodable_properties": names,
+                        "undecodable_count": len(undecodable),
                         **_delivery_fields(message),
                     },
                 )
                 raise _RejectOnArrivalError
+            # A header whose value nests tables or arrays too deeply to
+            # decode, or a property or header value that cannot be decoded
+            # as sent (see utils.amqp_text; each used to drop the connection
+            # on every delivery, or leave the delivery unacknowledged): the
+            # frame decoded with a marker in its place, so the message is
+            # dead-lettered once, by its delivery, naming the header or
+            # property and never its value.
+            over_deep = over_deep_headers(message)
+            unreadable = undecodable_values(message)
+            if over_deep or unreadable:
+                parts = []
+                fields: dict[str, Any] = {}
+                if over_deep:
+                    text, names = named(over_deep)
+                    parts.append(f"AMQP message header {text} is nested too deeply to decode")
+                    fields.update(over_deep_headers=names, over_deep_count=len(over_deep))
+                if unreadable:
+                    text, names = named(unreadable)
+                    parts.append(f"AMQP message {text} cannot be decoded")
+                    fields.update(undecodable_values=names, undecodable_count=len(unreadable))
+                logger.error(
+                    "%s; dead-lettering",
+                    "; ".join(parts),
+                    extra={**fields, **_delivery_fields(message)},
+                )
+                raise _RejectOnArrivalError
+            # Deeper than the documented limit, but decoded (such messages
+            # were processed before): processed, with one WARNING per
+            # message (not again for its retries and redeliveries); a
+            # future release dead-letters them.
+            deep = deep_headers(message)
+            if deep and self._first_deep_headers_warning(message):
+                text, names = named(deep)
+                logger.warning(
+                    "AMQP message header %s is nested more than %d levels deep. "
+                    "The command is processed; a future release dead-letters "
+                    "such a message. Nest header values at most %d levels deep.",
+                    text,
+                    MAX_HEADER_NESTING_DEPTH,
+                    MAX_HEADER_NESTING_DEPTH,
+                    extra={
+                        "deep_headers": names,
+                        "deep_headers_count": len(deep),
+                        "max_header_nesting_depth": MAX_HEADER_NESTING_DEPTH,
+                        **_delivery_fields(message),
+                    },
+                )
 
             # Payload size limit. Large payloads should travel
             # via blob storage, not the AMQP body. Reject oversize

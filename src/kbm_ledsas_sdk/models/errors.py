@@ -19,13 +19,14 @@ __all__ = [
 
 
 def _checked_text(owner: str, name: str, value: object) -> str:
-    """``value`` as given, or a TypeError marked non-retryable: an SDK
-    error's message (and a refused container name) is text. Checked when
-    the error is built, so a wrong type is reported where the handler made
-    the error, not later as a reply that cannot be written."""
+    """``value`` as given, or an :class:`ArgumentTypeError` (a
+    ``TypeError``, as before, and a ``ValueError``) marked non-retryable: an
+    SDK error's message (and a refused container name) is text. Checked
+    when the error is built, so a wrong type is reported where the handler
+    made the error, not later as a reply that cannot be written."""
     if isinstance(value, str):
         return value
-    err = TypeError(f"{owner}: {name} must be a str, got {type(value).__name__}")
+    err = ArgumentTypeError(f"{owner}: {name} must be a str, got {type(value).__name__}")
     from ..blob.operations import _mark_non_retryable
 
     _mark_non_retryable(err, str(err))
@@ -33,12 +34,15 @@ def _checked_text(owner: str, name: str, value: object) -> str:
 
 
 def _checked_user_message(user_message: object) -> "str | None":
-    """``user_message`` as given, or a TypeError: a caller-facing message
+    """``user_message`` as given, or an :class:`ArgumentTypeError` (a
+    ``TypeError``, as before, and a ``ValueError``): a caller-facing message
     is text (``str``) or None (not set). An empty string is a message too:
     the caller then sees an empty message, never the internal one."""
     if user_message is None or isinstance(user_message, str):
         return user_message
-    err = TypeError(f"user_message must be a str or None, got {type(user_message).__name__}")
+    err = ArgumentTypeError(
+        f"user_message must be a str or None, got {type(user_message).__name__}"
+    )
     # A bug in the handler, the same on every attempt: replied Permanent
     # (with this text, or the generic message when generic errors are on;
     # never the internal message) and not retried.
@@ -88,7 +92,8 @@ class SDKError(Exception):
     Args:
         message: Internal error message.
         user_message: Caller-facing message: a ``str`` or None (not set);
-            any other type raises TypeError.
+            any other type raises ``errors.ArgumentTypeError`` (a
+            ``TypeError``).
     """
 
     def __init__(self, message: str = "", user_message: str | None = None):
@@ -116,7 +121,8 @@ class Retryable(SDKError):
             this** (regardless of ``generic_errors``). Use it whenever you want
             to surface a friendly message to upstream callers.
             A ``str`` (an empty string is a message too) or None (not set);
-            any other type raises TypeError here.
+            any other type raises ``errors.ArgumentTypeError`` (a
+            ``TypeError``) here.
 
     Example:
         raise Retryable("Internal: connection pool exhausted",
@@ -146,7 +152,8 @@ class Permanent(SDKError):
         user_message: Caller-facing message. **When set, the caller always sees
             this** (regardless of ``generic_errors``).
             A ``str`` (an empty string is a message too) or None (not set);
-            any other type raises TypeError here.
+            any other type raises ``errors.ArgumentTypeError`` (a
+            ``TypeError``) here.
 
     Example:
         raise Permanent("Invalid field 'foo': expected int, got str",
@@ -180,7 +187,8 @@ class DeadlineExceeded(SDKError):
             this** (regardless of ``generic_errors``). Symmetric with
             ``Retryable`` and ``Permanent``.
             A ``str`` (an empty string is a message too) or None (not set);
-            any other type raises TypeError here.
+            any other type raises ``errors.ArgumentTypeError`` (a
+            ``TypeError``) here.
 
     Example:
         if ctx.deadline and remaining < 5:

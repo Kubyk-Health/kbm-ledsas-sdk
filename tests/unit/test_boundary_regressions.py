@@ -132,13 +132,13 @@ class TestTopologyNameBudget:
 
 
 # ---------------------------------------------------------------------------
-# cleartext-AMQP refusal fires at config-load (was: deferred to
+# The cleartext-AMQP refusal fires at config-load (was: deferred to
 # DirectTransport.start, after ~7 INFO lines of half-built state).
 # ---------------------------------------------------------------------------
 
 
 class TestCleartextAmqpAtConfigLoad:
-    """SDKConfig refuses amqp:// to non-loopback at LOAD time (M3)."""
+    """SDKConfig refuses amqp:// to non-loopback at LOAD time."""
 
     def test_loopback_amqp_accepted(self, isolated_env, monkeypatch):
         """Loopback hosts don't trigger the refusal."""
@@ -177,7 +177,7 @@ class TestCleartextAmqpAtConfigLoad:
 
     @pytest.mark.parametrize("truthy", ["1", "true", "TRUE", "yes", "YES", "on", "t", "y"])
     def test_allow_insecure_amqp_accepts_truthy_strings(self, isolated_env, monkeypatch, truthy):
-        """ALLOW_INSECURE_AMQP now accepts any truthy form, not only '1'."""
+        """ALLOW_INSECURE_AMQP accepts any truthy form, not only '1'."""
         monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@10.0.0.1:5672/")
         monkeypatch.setenv("KBM_LEDSAS_BLOB_CONN_STRING", "x")
         monkeypatch.setenv("KBM_LEDSAS_ALLOW_INSECURE_AMQP", truthy)
@@ -247,7 +247,7 @@ class TestBoolEnvUnified:
         assert _bool_env("KBM_LEDSAS_TEST_BOOL", "0") is False
 
     def test_generic_errors_accepts_one(self, isolated_env, monkeypatch):
-        """L2 regression: GENERIC_ERRORS=1 used to be silently false."""
+        """GENERIC_ERRORS=1 used to be silently false."""
         monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", "amqp://guest:guest@127.0.0.1:5672/")
         monkeypatch.setenv("KBM_LEDSAS_BLOB_CONN_STRING", "x")
         monkeypatch.setenv("KBM_LEDSAS_GENERIC_ERRORS", "1")
@@ -309,7 +309,7 @@ class TestHealthServerHardening:
 
     @pytest.mark.asyncio
     async def test_server_header_stripped_on_200(self, started_health_server):
-        """Success responses must not advertise Python/aiohttp version."""
+        """Success responses must not advertise the Python/aiohttp version."""
         import aiohttp
 
         _, url = started_health_server
@@ -321,7 +321,7 @@ class TestHealthServerHardening:
 
     @pytest.mark.asyncio
     async def test_404_is_json(self, started_health_server):
-        """Unknown route responds with JSON, not plaintext."""
+        """An unknown route responds with JSON, not plaintext."""
         import aiohttp
 
         _, url = started_health_server
@@ -334,7 +334,7 @@ class TestHealthServerHardening:
 
     @pytest.mark.asyncio
     async def test_405_is_json(self, started_health_server):
-        """Disallowed method responds with JSON listing allowed verbs."""
+        """A disallowed method responds with JSON listing the allowed verbs."""
         import aiohttp
 
         _, url = started_health_server

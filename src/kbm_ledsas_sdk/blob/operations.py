@@ -511,9 +511,17 @@ class BlobOperations(ABC):
                 is sent to storage; replied as Permanent if uncaught).
 
         Example:
-            >>> data = await ctx.blob.download_json("azblob://dev/config.json")
-            >>> print(data["version"])
-            "1.0"
+            >>> from kbm_ledsas_sdk import ExecutionContext, errors
+            >>> async def read_version(ctx: ExecutionContext) -> str:
+            ...     config = await ctx.blob.download_json("azblob://dev/config.json")
+            ...     # A dict or a list: check the shape before indexing (a type
+            ...     # checker in strict mode requires it, too).
+            ...     if not isinstance(config, dict):
+            ...         raise errors.Permanent("config.json must be a JSON object")
+            ...     # A key the blob may lack: .get() with a default.
+            ...     version = str(config.get("version", "unknown"))
+            ...     print(version)  # for {"version": "1.0"} it prints: 1.0
+            ...     return version
         """
 
     @abstractmethod
@@ -689,26 +697,40 @@ class BlobOperations(ABC):
             container: Container name
             stream: Async iterator yielding byte chunks (an async generator
                 or any object with ``__aiter__``; a plain iterator or a
-                list is refused with TypeError, replied as Permanent)
+                list is refused with ``errors.ArgumentTypeError``, replied
+                as Permanent)
             path: Optional blob path (auto-generated if not provided)
-            progress_callback: Optional callback(bytes_uploaded) for progress reporting
+            progress_callback: Optional callback(bytes_uploaded) for
+                progress reporting, called after each chunk. An exception
+                it raises is logged and ignored. A value that is neither
+                None nor callable is ignored (no progress reports), with
+                one WARNING per process.
+            overwrite: See :meth:`upload_bytes` (default False; set True
+                for the idempotency-key replay pattern). It must be
+                ``True`` or ``False``.
 
         Returns:
             BlobRef of the uploaded blob (its URI carries ?versionId= when
             the storage account has blob versioning on)
 
         Raises:
-            TypeError: If ``stream`` is not an async iterable, or
-                ``container`` is not a string (raised before anything is
-                written), or the stream yields a chunk that is not
-                ``bytes``, ``bytearray`` or ``memoryview`` (encode text
-                first: a ``str`` chunk is refused, not stored encoded).
+            errors.ArgumentTypeError: (a ``TypeError`` that is also a
+                ``ValueError``) If ``stream`` is not an async iterable,
+                ``container`` or ``path`` is not a string, or
+                ``overwrite`` is not ``True`` / ``False`` (raised before
+                anything is written), or the stream yields a chunk that is
+                not ``bytes``, ``bytearray`` or ``memoryview`` (encode text
+                first: a ``str`` chunk is refused, not stored encoded; the
+                blob is not written).
             ValueError: If ``container`` is not a valid container name
                 (3 to 63 characters: lowercase letters, digits and single
                 hyphens) or ``path`` is not a valid blob path (raised
                 before anything is written).
                 These errors are replied as Permanent if uncaught (not
                 retried).
+            ContainerNotAllowed: ``container`` is not in
+                ``KBM_LEDSAS_ALLOWED_CONTAINERS`` (every operation; nothing
+                is sent to storage; replied as Permanent if uncaught).
             Exception: When ``overwrite=False`` and ``path`` already exists
                 (the storage service's ``BlobAlreadyExists`` error), and for
                 other storage errors (access denied). An exception raised
@@ -717,17 +739,26 @@ class BlobOperations(ABC):
                 failure.
 
         Example:
-            >>> async def file_stream():
+            >>> import asyncio
+            >>> from typing import AsyncIterator
+            >>> from kbm_ledsas_sdk import ExecutionContext
+            >>> from kbm_ledsas_sdk.models import BlobRef
+            >>> async def file_stream() -> AsyncIterator[bytes]:
             ...     # Each read runs in a worker thread (asyncio.to_thread),
             ...     # so the file read never blocks the event loop.
             ...     with open("large.bin", "rb") as f:
             ...         while chunk := await asyncio.to_thread(f.read, 4 * 1024 * 1024):
             ...             yield chunk
-            >>> ref = await ctx.blob.upload_stream(
-            ...     container="uploads",
-            ...     stream=file_stream(),
-            ...     progress_callback=lambda b: print(f"Uploaded {b} bytes")
-            ... )
+            >>> async def store(ctx: ExecutionContext) -> BlobRef:
+            ...     # Keyed on the idempotency key, so overwrite=True: a
+            ...     # retried or replayed command rewrites the same blob.
+            ...     return await ctx.blob.upload_stream(
+            ...         container="uploads",
+            ...         stream=file_stream(),
+            ...         path=f"large_files/{ctx.idempotency_key}.bin",
+            ...         progress_callback=lambda done: print(f"Uploaded {done} bytes"),
+            ...         overwrite=True,
+            ...     )
         """
 
     @abstractmethod
@@ -749,25 +780,50 @@ class BlobOperations(ABC):
 
         Args:
             blob_ref: Reference to the blob to download (BlobRef or azblob:// URI string)
-            chunk_size: Size of each yielded chunk in bytes
-            progress_callback: Optional callback(bytes_downloaded, total_bytes)
+            chunk_size: Size of each yielded chunk in bytes (an ``int``, at
+                least 1; 4 MiB by default): every chunk has exactly this
+                size except the last
+            progress_callback: Optional callback(bytes_downloaded,
+                total_bytes), called after each chunk. An exception it
+                raises is logged and ignored. A value that is neither None
+                nor callable is ignored (no progress reports), with one
+                WARNING per process.
 
         Returns:
             Async iterator yielding byte chunks
 
         Raises:
-            ValueError: If ``blob_ref`` is not a valid azblob:// URI
+            Argument errors are raised at the first iteration:
+
+            errors.ArgumentTypeError: (a ``TypeError`` that is also a
+                ``ValueError``) If ``blob_ref`` is neither a string nor a
+                BlobRef (for example ``None`` from a missing request
+                field), or ``chunk_size`` is not an ``int`` (``True`` and
+                ``1.5`` too).
+            ValueError: If ``blob_ref`` is not a valid azblob:// URI, or
+                ``chunk_size`` is below 1. Uncaught, the argument errors
+                are replied as Permanent (not retried).
+            ContainerNotAllowed: The blob's container is not in
+                ``KBM_LEDSAS_ALLOWED_CONTAINERS`` (nothing is read from
+                storage; replied as Permanent if uncaught).
             Exception: Storage errors from the underlying client (for
                 example a missing blob)
 
         Example:
-            >>> with open("output.bin", "wb") as f:
-            ...     async for chunk in ctx.blob.download_stream(
-            ...         blob_ref,
-            ...         progress_callback=lambda d, t: print(f"{d}/{t} bytes")
-            ...     ):
-            ...         # The write runs in a worker thread, off the event loop.
-            ...         await asyncio.to_thread(f.write, chunk)
+            >>> import asyncio
+            >>> from kbm_ledsas_sdk import ExecutionContext
+            >>> from kbm_ledsas_sdk.models import BlobRef
+            >>> async def save(ctx: ExecutionContext, blob_ref: str | BlobRef) -> int:
+            ...     total = 0
+            ...     with open("output.bin", "wb") as f:
+            ...         async for chunk in ctx.blob.download_stream(
+            ...             blob_ref,
+            ...             progress_callback=lambda done, size: print(f"{done}/{size} bytes"),
+            ...         ):
+            ...             # The write runs in a worker thread, off the event loop.
+            ...             await asyncio.to_thread(f.write, chunk)
+            ...             total += len(chunk)
+            ...     return total
         """
 
 
