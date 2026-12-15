@@ -9,7 +9,14 @@ external orchestrators and monitoring tools can answer two questions:
   decides what /ready answers and does not hold back command delivery,
   so do warm-up work before app.run())
 
-Both endpoints return JSON:
+Both endpoints return JSON. By default the body names no service,
+version or check:
+
+    { "status": "healthy" }
+    { "status": "unhealthy", "failed": ["<check_name>", ...] }
+
+With ``KBM_LEDSAS_HEALTH_VERBOSE=true`` (for development) it does, and
+each endpoint lists its own checks:
 
     {
       "status": "healthy" | "unhealthy",
@@ -18,13 +25,13 @@ Both endpoints return JSON:
       "checks": { "<check_name>": "healthy" | "unhealthy: <reason>" }
     }
 
-The SDK ships fully-functional defaults so the endpoints are useful even
-when the customer registers nothing:
+The SDK ships working defaults, so the endpoints are useful even when
+the service registers no check:
 
 - Default liveness: trivially healthy (responding = process is alive).
 - Default readiness: ``transport.is_ready()`` (AMQP connection open).
 
-Customers can layer additional checks via decorators on ``ServiceApp``:
+A service can add its own checks with decorators on ``ServiceApp``:
 
     @app.liveness_check("db_alive")
     async def _(): return await db.ping()

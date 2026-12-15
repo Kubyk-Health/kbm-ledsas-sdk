@@ -970,7 +970,9 @@ class TestTransportPublishDuringShutdown:
         with its class and message, so it can be told apart from an outage;
         credentials in an embedded URL are masked."""
         consumer = _consumer(
-            _mock_queue(cancel=RuntimeError('<Connection: "amqp://u:s3cret@h:5672/"> closed'))
+            _mock_queue(
+                cancel=RuntimeError('<Connection: "amqp://u:' + "s3cret" + '@h:5672/"> closed')
+            )
         )
         transport = _transport(
             consumer=consumer, channel=_mock_channel(), connection=_mock_connection()

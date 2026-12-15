@@ -28,7 +28,7 @@ _ISO_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}")
 _M = TypeVar("_M", bound="_ValidatedCopyModel")
 
 
-class _ValidatedCopyModel(BaseModel):
+class _ValidatedCopyModel(BaseModel, frozen=True):
     """A model whose copies are checked like a new one: pydantic's
     ``model_copy(update=...)`` (and ``copy.replace()`` and the deprecated
     ``copy(update=...)``, which use it) would set the updated fields
@@ -75,7 +75,7 @@ class _ValidatedCopyModel(BaseModel):
         return self.model_copy(update=changes)
 
 
-class Envelope(_ValidatedCopyModel):
+class Envelope(_ValidatedCopyModel, frozen=True):
     """
     Fixed envelope for all LEDSAS messages.
 
@@ -163,7 +163,7 @@ class Envelope(_ValidatedCopyModel):
     )
 
     deadline: datetime | None = Field(
-        None,
+        default=None,
         description=(
             "Handler should finish before this time: an ISO 8601 / RFC "
             "3339 timestamp string with a timezone"
@@ -211,7 +211,7 @@ class Envelope(_ValidatedCopyModel):
     # strict: an integer only ("5", 5.0 and true are refused instead of
     # being converted).
     priority: int | None = Field(
-        None,
+        default=None,
         description="Message priority (an integer 0-9, higher is more urgent)",
         ge=0,
         le=9,
@@ -219,7 +219,7 @@ class Envelope(_ValidatedCopyModel):
     )
 
     job_id: str | None = Field(
-        None,
+        default=None,
         description=(
             "Optional caller-chosen job identifier for business-level "
             "tracking. Like correlation_id, it is echoed exactly as the "

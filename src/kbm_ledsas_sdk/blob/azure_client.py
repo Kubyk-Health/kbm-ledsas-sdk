@@ -7,8 +7,11 @@ streaming for multi-GB file transfers with minimal memory footprint.
 
 import base64
 import binascii
+import logging
+import re
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Callable
+from typing import Any
 from urllib.parse import urlsplit
 
 from azure.core import MatchConditions
@@ -26,13 +29,17 @@ from azure.storage.blob.aio import BlobServiceClient, ExponentialRetry
 
 from kbm_ledsas_sdk.blob.operations import (
     BytesLike,
+    _check_progress_callback,
     _check_stream_chunk,
     _check_upload_path,
     _mark_non_retryable,
     _mark_retryable,
 )
 from kbm_ledsas_sdk.models.blob import BlobRef
-from kbm_ledsas_sdk.utils.logging import masked_logger
+from kbm_ledsas_sdk.models.errors import ArgumentTypeError
+from kbm_ledsas_sdk.runtime.limits import UPLOAD_MAX_BYTES, over_limit_text
+from kbm_ledsas_sdk.runtime.limits import limit as size_limit
+from kbm_ledsas_sdk.utils.logging import _safe_repr, masked_logger
 
 
 def _raised_by_caller(error: BaseException, caller_errors: list) -> bool:
@@ -87,14 +94,40 @@ STORAGE_READ_TIMEOUT_S = 10
 _TRANSIENT_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
+
+
+def _warn_if_over_upload_limit(
+    size: int, container: str, path: str, streaming: bool = False
+) -> None:
+    """One WARNING when one blob's upload goes above the documented upload
+    limit (the blob is still stored; a future release refuses it, except a
+    streamed upload, which stays accepted: its WARNING promises no refusal)."""
+    if size <= UPLOAD_MAX_BYTES:
+        return
+    if streaming:
+        text = over_limit_text(
+            "The stream being uploaded", size, size_limit("upload_stream"), verb="has reached"
+        )
+    else:
+        text = over_limit_text("The blob being uploaded", size, size_limit("upload"))
+    logger.warning(
+        "%s",
+        text,
+        extra={
+            "container": container,
+            "path": path,
+            "size_bytes": size,
+            "limit_bytes": UPLOAD_MAX_BYTES,
+        },
+    )
 
 
 def is_transient_azure_error(exc: BaseException) -> bool:
     """Classify an Azure exception as transient (worth retrying).
 
     Used by the SDK's blob layer to decide whether to dump a full
-    traceback on error. Customer handlers that catch ``AzureError`` can
+    traceback on error. Handlers that catch ``AzureError`` can
     use this as a hint for whether to re-raise as ``errors.Retryable``
     vs ``errors.Permanent``.
     """
@@ -196,6 +229,82 @@ _CONN_STRING_HINT = (
 )
 
 
+def _connection_string_cause(connection_string: str) -> str:
+    """A typical cause of a connection string the storage client refused,
+    as a sentence to append, or ``""``. The same two causes the broker URL
+    refusal names: surrounding or unmatched quotes, and an inline
+    ``# comment`` (after the last ``;`` too) that ``docker run --env-file``
+    passes through verbatim. The value is never quoted."""
+    stripped = connection_string.strip()
+    if stripped[:1] in ("'", '"') or stripped[-1:] in ("'", '"'):
+        return (
+            " It starts or ends with a quote character: quote the whole "
+            "value with one matching pair of quotes, or not at all."
+        )
+    if re.search(r"(?:\s|;)#", connection_string) or stripped.startswith("#"):
+        return (
+            " It looks like it carries an inline '# comment': docker run "
+            "--env-file passes the rest of the line through verbatim, so "
+            "put comments on their own line."
+        )
+    return ""
+
+
+# Said once per process for a connection string that starts or ends with a
+# quote character not part of a matching pair (a matching pair is removed
+# when the variable is read): the storage client reads the quote into the
+# first or the last setting (a BlobEndpoint ending in '"' sends every
+# request to another path). Earlier releases started with it; a future
+# release refuses it at start. Names no part of the value.
+UNMATCHED_QUOTE_WARNING_TEXT = (
+    "KBM_LEDSAS_BLOB_CONN_STRING starts or ends with a quote character that "
+    "is not part of a matching pair: the storage client reads the quote into "
+    "the first or the last setting, so storage calls are likely to fail (a "
+    "BlobEndpoint or an EndpointSuffix that ends with a quote names another "
+    "endpoint). A future release of the SDK refuses it at start. Quote the "
+    "whole value with one matching pair of quotes, or not at all."
+)
+_unmatched_quote_warned = False
+
+
+def _warn_unmatched_quote(connection_string: str) -> None:
+    """One WARNING per process (``UNMATCHED_QUOTE_WARNING_TEXT``) when the
+    connection string starts or ends with a quote character."""
+    global _unmatched_quote_warned
+    stripped = connection_string.strip()
+    if _unmatched_quote_warned or not (stripped[:1] in ("'", '"') or stripped[-1:] in ("'", '"')):
+        return
+    _unmatched_quote_warned = True
+    logger.warning(UNMATCHED_QUOTE_WARNING_TEXT)
+
+
+# Said once per process for a connection string the storage client accepted
+# with an inline "# comment" in a setting it does not check (EndpointSuffix,
+# AccountName, ...: a comment after an AccountKey or a BlobEndpoint is
+# refused at start): ``docker run --env-file`` passes the rest of the line
+# through verbatim, so the comment is part of that setting. Earlier releases
+# started with it; a future release refuses it at start. Names no part of
+# the value.
+INLINE_COMMENT_WARNING_TEXT = (
+    "KBM_LEDSAS_BLOB_CONN_STRING looks like it carries an inline '# comment' "
+    "(a space then '#'): docker run --env-file passes the rest of the line "
+    "through verbatim, so the comment is read into one of its settings and "
+    "storage calls are likely to fail. A future release of the SDK refuses it "
+    "at start. Put comments on their own line."
+)
+_inline_comment_warned = False
+
+
+def _warn_inline_comment(connection_string: str) -> None:
+    """One WARNING per process (``INLINE_COMMENT_WARNING_TEXT``) when the
+    connection string holds whitespace followed by ``#``."""
+    global _inline_comment_warned
+    if _inline_comment_warned or not re.search(r"\s#", connection_string.strip()):
+        return
+    _inline_comment_warned = True
+    logger.warning(INLINE_COMMENT_WARNING_TEXT)
+
+
 def _connection_string_problem(connection_string: str, service_client) -> str | None:
     """What makes a connection string the storage client accepted unusable,
     or None. Checked at start, because the client itself only fails on
@@ -268,6 +377,15 @@ def _connection_string_problem(connection_string: str, service_client) -> str | 
         try:
             base64.b64decode(key, validate=True)
         except (binascii.Error, ValueError):
+            if any(c in "'\"" for c in account_key):
+                # Refused as before; the cause named is the quote (a value
+                # quoted on one side only, or a quote read into the key),
+                # not a lost '='.
+                return (
+                    "its AccountKey contains a quote character, so it is not "
+                    "valid base64; quote the whole value with one matching "
+                    "pair of quotes, or not at all"
+                )
             return (
                 "its AccountKey is not valid base64; a trailing '=' or '==' "
                 "may have been cut off when it was copied"
@@ -350,7 +468,7 @@ class AzureBlobClient:
             raise ValueError("Blob storage connection string required")
 
         try:
-            self.service_client = BlobServiceClient.from_connection_string(
+            self.service_client: BlobServiceClient = BlobServiceClient.from_connection_string(
                 connection_string,
                 retry_policy=ExponentialRetry(
                     initial_backoff=STORAGE_RETRY_INITIAL_BACKOFF_S,
@@ -368,7 +486,8 @@ class AzureBlobClient:
             reason = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
             raise ValueError(
                 f"KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage "
-                f"connection string ({reason[:200]}). {_CONN_STRING_HINT}"
+                f"connection string ({reason[:200]})."
+                f"{_connection_string_cause(connection_string)} {_CONN_STRING_HINT}"
             ) from None
         problem = _connection_string_problem(connection_string, self.service_client)
         if problem is not None:
@@ -376,6 +495,10 @@ class AzureBlobClient:
                 f"KBM_LEDSAS_BLOB_CONN_STRING is not a usable storage "
                 f"connection string ({problem}). {_CONN_STRING_HINT}"
             )
+        # Used as earlier releases used it, with one WARNING (a future
+        # release refuses it at start).
+        _warn_unmatched_quote(connection_string)
+        _warn_inline_comment(connection_string)
         cleartext_host = _cleartext_storage_host(self.service_client)
         if cleartext_host is not None:
             logger.warning(
@@ -572,6 +695,7 @@ class AzureBlobClient:
                 "overwrite": overwrite,
             },
         )
+        _warn_if_over_upload_limit(len(data), container, path_clean)
 
         try:
             # Get blob client
@@ -738,10 +862,22 @@ class AzureBlobClient:
             ...     await file.write(chunk)
         """
         if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
-            # Invalid argument: fails the same way on every attempt.
-            err = ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
+            # Invalid argument: fails the same way on every attempt. A wrong
+            # type is an ArgumentTypeError (a ValueError, as before, and a
+            # TypeError, as for every other wrong-typed argument).
+            err_class = (
+                ValueError
+                if isinstance(chunk_size, int) and not isinstance(chunk_size, bool)
+                else ArgumentTypeError
+            )
+            err = err_class(
+                f"chunk_size must be a positive integer, got {_safe_repr(chunk_size)[:70]}"
+            )
             _mark_non_retryable(err, str(err))
             raise err
+        progress_callback = _check_progress_callback(
+            progress_callback, "download_stream", "AzureBlobClient"
+        )
 
         container = blob_ref.container
         path = blob_ref.path.lstrip("/")
@@ -941,6 +1077,9 @@ class AzureBlobClient:
             >>> blob_ref = await client.upload_blob_stream("data", file_stream())
         """
         _check_upload_path(path)
+        progress_callback = _check_progress_callback(
+            progress_callback, "upload_stream", "AzureBlobClient"
+        )
 
         # Generate path if not provided (bare UUID, as in upload_blob).
         if not path:
@@ -985,7 +1124,13 @@ class AzureBlobClient:
                     except TypeError as chunk_error:
                         caller_errors.append(chunk_error)
                         raise
+                    before = bytes_uploaded
                     bytes_uploaded += len(chunk)
+                    if before <= UPLOAD_MAX_BYTES < bytes_uploaded:
+                        # Once per upload, when the stream first goes over.
+                        _warn_if_over_upload_limit(
+                            bytes_uploaded, container, path_clean, streaming=True
+                        )
                     if progress_callback:
                         try:
                             progress_callback(bytes_uploaded)
@@ -1089,10 +1234,10 @@ class AzureBlobClient:
         await self.service_client.close()
         logger.info("Azure Blob client closed")
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "AzureBlobClient":
         """Async context manager entry."""
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Async context manager exit."""
         await self.close()

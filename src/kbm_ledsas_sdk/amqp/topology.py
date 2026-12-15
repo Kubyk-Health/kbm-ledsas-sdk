@@ -4,13 +4,15 @@ AMQP topology declaration for RabbitMQ exchanges and queues.
 Declares the RabbitMQ exchanges and queues a service consumes from.
 """
 
+import logging
+
 from aio_pika import ExchangeType
 from aio_pika.abc import AbstractChannel, AbstractQueue
 from aio_pika.exceptions import AMQPError
 
 from kbm_ledsas_sdk.utils.logging import masked_logger
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 
 
 def build_exchange_name(prefix: str, tenant: str | None, service_name: str) -> str:

@@ -22,20 +22,38 @@ from ..blob.operations import (
     _mark_non_retryable,
 )
 from ..models.envelope import Envelope
+from ..models.errors import ArgumentTypeError
 from ..models.messages import Status
 from ..transport.base import Transport
 from ..utils.logging import mask_configured_secrets, masked_logger
 
 
-class _TextValuedEnum(Protocol):
+class TextValuedEnum(Protocol):
     """The type of an ``Enum`` member whose value is a ``str``
     (``class Stage(Enum): DONE = "done"``), as ``emit_status`` accepts it
-    for ``stage`` and ``note``. A type checker infers ``value`` from the
+    for ``stage`` and ``note``. Import it as ``kbm_ledsas_sdk.TextValuedEnum``
+    for an annotation: that public name is new in this release (earlier
+    releases had only the private ``_TextValuedEnum``, which still refers
+    to it).
+    A type checker infers ``value`` from the
     members, so an ``IntEnum`` member is a type error, as it is refused at
-    run time. For typing only: the run-time check is ``_status_text``."""
+    run time; ``name``, ``_name_`` and ``_value_`` (which every ``Enum``
+    member has) make an object that only has a ``value`` attribute a type
+    error too, as it is refused at run time. For typing only: the run-time
+    check is ``_status_text``."""
+
+    _name_: str
+    _value_: Any
+
+    @property
+    def name(self) -> str: ...
 
     @property
     def value(self) -> str: ...
+
+
+# The name of earlier releases (it was private).
+_TextValuedEnum = TextValuedEnum
 
 
 def _handler_logger(command_name: str) -> logging.Logger:
@@ -58,7 +76,10 @@ def _status_text(field: str, value: object, allowed: str) -> str | None:
         return value
     if isinstance(value, enum.Enum) and isinstance(value.value, str):
         return value.value
-    err = TypeError(f"emit_status() takes {field} as {allowed}, got {type(value).__name__}")
+    err = ArgumentTypeError(
+        f"emit_status() takes {field} as {allowed}, got {type(value).__name__} "
+        f"(an Enum member whose value is a str is accepted too)"
+    )
     _mark_non_retryable(err, str(err))
     raise err
 
@@ -198,9 +219,9 @@ class ExecutionContext:
 
     async def emit_status(
         self,
-        stage: str | _TextValuedEnum,
+        stage: str | TextValuedEnum,
         progress: float,
-        note: str | _TextValuedEnum | None = None,
+        note: str | TextValuedEnum | None = None,
     ) -> None:
         """
         Emit a status update during handler execution.
@@ -213,13 +234,15 @@ class ExecutionContext:
         An ``Enum`` member whose value is a ``str`` is accepted for
         ``stage`` and ``note`` and sent as that value (a ``StrEnum`` member
         is a ``str``); an ``Enum`` whose values are not text, such as an
-        ``IntEnum``, is refused, and is a type error for a type checker.
+        ``IntEnum``, is refused, and is a type error for a type checker,
+        as is an object that only has a ``value`` attribute.
 
         Raises:
-            TypeError: If ``stage`` is not a ``str``, ``note`` is neither
-                ``None`` nor a ``str`` (an ``Enum`` with a ``str`` value
-                counts as one), or progress is not a number (``True`` /
-                ``False`` are not numbers here)
+            errors.ArgumentTypeError: (a ``TypeError`` and a
+                ``ValueError``) If ``stage`` is not a ``str``, ``note`` is
+                neither ``None`` nor a ``str`` (an ``Enum`` with a ``str``
+                value counts as one), or progress is not a number
+                (``True`` / ``False`` are not numbers here)
             ValueError: If progress is not between 0.0 and 1.0, or
                 ``stage`` / ``note`` holds a lone surrogate (text UTF-8
                 cannot encode, e.g. ``"\\ud800"`` from a JSON request)
@@ -242,7 +265,7 @@ class ExecutionContext:
         # bool is an int subclass: True / False are refused, as the
         # envelope's priority refuses them.
         if isinstance(progress, bool) or not isinstance(progress, (int, float)):
-            type_error = TypeError(
+            type_error = ArgumentTypeError(
                 f"Progress must be a number between 0.0 and 1.0, got " f"{type(progress).__name__}"
             )
             _mark_non_retryable(type_error, str(type_error))

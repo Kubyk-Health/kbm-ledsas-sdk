@@ -1,4 +1,4 @@
-LEDSAS SDK v0.3.6 - THIRD-PARTY SOFTWARE NOTICES
+LEDSAS SDK v0.3.7 - THIRD-PARTY SOFTWARE NOTICES
 
 The LEDSAS SDK itself is licensed under the Apache License, Version 2.0
 (see LICENSE at the root of this repository). The notices below are for the
@@ -10,7 +10,8 @@ This software includes the following third-party components:
 
 1. aio-pika (v9.4.0+)
    License: Apache License 2.0
-   Copyright: Copyright (c) 2019 Mosquito
+   Copyright: Copyright 2023 Dmitry Orlov (the line in the license file
+   of the 10.x releases; the 9.x license files carry none)
    URL: https://github.com/mosquito/aio-pika
 
 2. azure-storage-blob (v12.19.0+)
@@ -18,7 +19,7 @@ This software includes the following third-party components:
    Copyright: Copyright (c) Microsoft Corporation
    URL: https://github.com/Azure/azure-sdk-for-python
 
-3. pydantic (v2.8.0+)
+3. pydantic (v2.8.2+)
    License: MIT License
    Copyright: Copyright (c) 2017 to present Pydantic Services Inc. and
    individual contributors
@@ -41,13 +42,14 @@ This software includes the following third-party components:
 
 6. aiormq (v6.8.0+)
    License: Apache License 2.0
-   Copyright: Dmitry Orlov (the author named in its metadata; its
-   license file carries no copyright line)
+   Copyright: Copyright 2023 Dmitry Orlov (the line in the license file
+   of the 7.x releases; the 6.x license files carry none)
    URL: https://github.com/mosquito/aiormq
 
 7. pamqp (v3.3.0+)
    License: BSD 3-Clause License
-   Copyright: Copyright (c) 2011-2022 Gavin M. Roy
+   Copyright: Copyright (c) 2011-2026 Gavin M. Roy (4.x; the 3.x license
+   files say 2011-2022)
    URL: https://github.com/gmr/pamqp
 
 8. azure-core (v1.38.0+)
@@ -143,7 +145,11 @@ above (1. to 8.), annotated with the path that pulls each one:
 Each ships its own license file in the install directory (e.g.
 `venv/lib/python3.11/site-packages/<pkg>-*.dist-info/licenses/LICENSE`;
 packages built with older tools keep it directly in `<pkg>-*.dist-info/`).
+Three of them, requests, yarl and propcache (all Apache-2.0), also ship a
+NOTICE file next to it (`<pkg>-*.dist-info/licenses/NOTICE`). The Apache
+License asks whoever redistributes such a package to keep its NOTICE file:
+an installed copy keeps it in place.
 
 All third-party software is used in accordance with their respective licenses.
 
-Last Updated: 2026-11-15
+Last Updated: 2026-12-01

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import logging
 import socket
 import time
 from collections.abc import Awaitable, Callable
@@ -19,10 +20,10 @@ from ..runtime.security import _read_env
 from ..utils.logging import masked_logger
 from .checks import CheckResult, HealthCheckRegistry
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
 # aiohttp's own request-handling records (passed to aiohttp as its logger):
 # a child of the SDK logger, so they use the SDK's log format and level.
-http_logger = masked_logger(f"{__name__}.http")
+http_logger: logging.Logger = masked_logger(f"{__name__}.http")
 
 ReadinessSignal = Callable[[], Awaitable[CheckResult]]
 LivenessSignal = Callable[[], Awaitable[CheckResult]]
@@ -123,6 +124,27 @@ def _bind_failure(host: str, port: int, error: OSError) -> str:
     )
 
 
+async def check_can_listen(host: str, port: int) -> None:
+    """Fail fast, before any command is received, when the health server
+    could not listen on ``host:port``: the address is opened the way the
+    server opens it and closed at once (no connection is accepted). The
+    service connects to the broker only after this, so a port that is in
+    use stops the start before a command is taken and given back (each
+    give-back counts toward the queue's delivery limit). Raises
+    :class:`HealthServerStartFailure` after one ERROR, with the same text
+    as the server's own start. Port 0 (disabled): nothing to check."""
+    if port == 0:
+        return
+    try:
+        probe = await asyncio.get_running_loop().create_server(asyncio.Protocol, host, port)
+    except OSError as e:
+        message = _bind_failure(host, port, e)
+        logger.error(message)
+        raise HealthServerStartFailure(message) from None
+    probe.close()
+    await probe.wait_closed()
+
+
 def _host_port(host: str, port: int) -> str:
     """``host:port`` as written in a URL: an IPv6 address in brackets
     (``[::1]:8090``), so the logged ``http://`` address can be used as is."""
@@ -158,6 +180,49 @@ class _HealthRequestHandler(web_protocol.RequestHandler):
     (see the module notes above)."""
 
     __slots__ = ()
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """aiohttp's set-up of a new connection, with its TCP keep-alive
+        option set here instead, where a failure is expected: a probe client
+        that gave up (its timeout passed while the event loop was blocked)
+        has closed the connection before it is set up, and on some systems
+        (macOS) setting the option on such a socket fails with EINVAL.
+        aiohttp would let that error reach the event loop, which logs it as
+        an ERROR with a traceback for every such probe; here it is one DEBUG
+        line, and the connection then ends as one the client closed."""
+        keepalive = getattr(self, "_tcp_keepalive", None)
+        if keepalive is None:  # pragma: no cover - an aiohttp without the option
+            try:
+                super().connection_made(transport)
+            except OSError as e:
+                self._client_already_gone(transport, e)
+            return
+        self._tcp_keepalive = False
+        try:
+            super().connection_made(transport)
+        finally:
+            self._tcp_keepalive = keepalive
+        if not keepalive:
+            return
+        sock = transport.get_extra_info("socket")
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError as e:
+            self._client_already_gone(transport, e)
+
+    @staticmethod
+    def _client_already_gone(transport: asyncio.BaseTransport, error: OSError) -> None:
+        http_logger.debug(
+            "Health server: a connection closed by its client before it was "
+            "set up (%s); closing it",
+            getattr(error, "strerror", None) or type(error).__name__,
+        )
+        try:
+            transport.close()
+        except Exception:  # pragma: no cover - closing a closed transport
+            pass
 
     def handle_error(
         self,
@@ -201,8 +266,13 @@ class _HealthHttpServer(web.Server):
         self._last_limit_warning = float("-inf")
         self.connections_refused = 0
         self.connections_evicted = 0
+        # Every client transport not yet lost, so stop() can close any that
+        # aiohttp's own shutdown left open (see HealthServer.stop).
+        self.client_transports: set[asyncio.Transport] = set()
 
     def connection_made(self, handler: web_protocol.RequestHandler, transport) -> None:
+        if transport is not None:
+            self.client_transports.add(transport)
         super().connection_made(handler, transport)
         connections = getattr(self, "_connections", None)
         if not isinstance(connections, dict):
@@ -251,6 +321,16 @@ class _HealthHttpServer(web.Server):
             asyncio.get_running_loop().call_soon(handler.force_close)
         else:
             victim.force_close()
+
+    def connection_lost(
+        self, handler: web_protocol.RequestHandler, exc: BaseException | None = None
+    ) -> None:
+        connections = getattr(self, "_connections", None)
+        transport = connections.get(handler) if isinstance(connections, dict) else None
+        for known in (transport, getattr(handler, "transport", None)):
+            if known is not None:
+                self.client_transports.discard(known)
+        super().connection_lost(handler, exc)
 
     def __call__(self) -> web_protocol.RequestHandler:
         handler = super().__call__()
@@ -317,6 +397,16 @@ def hardening_problems() -> list[str]:
     return problems
 
 
+def _log_stop_failure(steps: asyncio.Future[None]) -> None:
+    """Log the failure of a health-server stop whose caller was cancelled
+    (and so cannot see it)."""
+    if steps.cancelled():
+        return
+    error = steps.exception()
+    if error is not None:
+        logger.error("Error stopping health server", exc_info=error)
+
+
 class HealthServer:
     """
     HTTP server exposing two endpoints:
@@ -350,7 +440,7 @@ class HealthServer:
         self.liveness_registry = liveness_registry
         self.readiness_registry = readiness_registry
         self.default_readiness = default_readiness
-        self.default_liveness = default_liveness or _trivial_liveness
+        self.default_liveness: LivenessSignal = default_liveness or _trivial_liveness
         # By default, return minimal {"status": ...} body.
         # Verbose mode (opt-in via KBM_LEDSAS_HEALTH_VERBOSE=1) adds
         # service name, SDK version, and per-check status — useful for
@@ -371,6 +461,7 @@ class HealthServer:
 
         self._runner: web.ServerRunner | None = None
         self._site: web.TCPSite | None = None
+        self._http_server: _HealthHttpServer | None = None
 
     async def start(self) -> None:
         if self.port == 0:
@@ -384,6 +475,7 @@ class HealthServer:
             logger=http_logger,
             keepalive_timeout=IDLE_CONNECTION_TIMEOUT_S,
         )
+        self._http_server = server
         self._runner = web.ServerRunner(server, shutdown_timeout=SHUTDOWN_TIMEOUT_S)
         await self._runner.setup()
         self._site = web.TCPSite(self._runner, self.host, self.port)
@@ -402,17 +494,98 @@ class HealthServer:
             logger.error(message)
             raise HealthServerStartFailure(message) from None
         logger.info(
-            "Health server listening on http://%s (/health, /ready)",
+            "Health server listening on http://%s (/health, /ready, /livez, /readyz)",
             _host_port(self.host, self.port),
         )
 
     async def stop(self) -> None:
-        if self._site is not None:
-            await self._site.stop()
-            self._site = None
-        if self._runner is not None:
-            await self._runner.cleanup()
-            self._runner = None
+        """Stop answering and close every connection of the server before
+        returning, so none of its transports outlives it (or the event
+        loop): first stop accepting, and let the connections already
+        accepted be set up while the listening server is still open (the
+        event loop builds each accepted connection's transport in a task of
+        its own: built for a server that is already closed, a half-built
+        transport is released with its socket open, and asyncio's
+        clean-up of it fails in a deallocator, printed as an ignored
+        TypeError on Python 3.12 and later); then close the listening
+        server and let aiohttp close its connections (waiting up to
+        ``SHUTDOWN_TIMEOUT_S`` for a request being answered); last, close
+        any client transport still open and let each finish closing.
+
+        Cancel-safe: the steps run in a task of their own that a
+        cancellation of this call does not interrupt; a cancelled stop()
+        waits for them to finish (bounded by the cleanup's own timeout),
+        then propagates the cancellation. Each step also runs in a
+        ``finally`` of the previous one."""
+        steps = asyncio.ensure_future(self._stop_steps())
+        try:
+            await asyncio.shield(steps)
+        except asyncio.CancelledError:
+            # Finish closing everything, then let the cancellation through.
+            # A failure of the steps is logged here (this call raises the
+            # cancellation, not that error).
+            steps.add_done_callback(_log_stop_failure)
+            if not steps.done():
+                await asyncio.wait({steps})
+            raise
+
+    async def _stop_steps(self) -> None:
+        """The steps of :meth:`stop`."""
+        site, self._site = self._site, None
+        runner, self._runner = self._runner, None
+        http_server, self._http_server = self._http_server, None
+        try:
+            if site is not None:
+                try:
+                    await self._stop_accepting(site)
+                finally:
+                    await site.stop()
+        finally:
+            try:
+                if runner is not None:
+                    await runner.cleanup()
+            finally:
+                if http_server is not None:
+                    await self._close_client_transports(http_server)
+
+    @staticmethod
+    async def _stop_accepting(site: web.TCPSite) -> None:
+        """Remove the listening sockets' readers (no new connection is
+        accepted; the server stays open), then let the transport tasks of
+        the connections already accepted run."""
+        server = getattr(site, "_server", None)
+        sockets = getattr(server, "sockets", None) or ()
+        loop = asyncio.get_running_loop()
+        paused = False
+        for sock in sockets:
+            try:
+                paused = loop.remove_reader(sock.fileno()) or paused
+            except (NotImplementedError, ValueError, OSError):
+                # A loop without readers (Windows' proactor): site.stop()
+                # closes the listening sockets at once, as before.
+                pass
+        if paused:
+            # One loop iteration runs those tasks' first step, which
+            # builds and registers each transport; a second for margin.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+
+    @staticmethod
+    async def _close_client_transports(http_server: _HealthHttpServer) -> None:
+        """Close (abort: nothing is left to send) every client transport
+        aiohttp's shutdown left open, then let every closing transport run
+        its connection-lost step (which closes its socket)."""
+        transports = list(http_server.client_transports)
+        for transport in transports:
+            if not transport.is_closing():
+                try:
+                    transport.abort()
+                except Exception:  # pragma: no cover - a transport already gone
+                    pass
+        if transports:
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        http_server.client_transports.clear()
 
     @property
     def bound_port(self) -> int | None:

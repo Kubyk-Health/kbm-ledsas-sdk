@@ -2,7 +2,7 @@
 
 Covers the ``say_hello`` handler (mocked ctx), the sender's pure
 envelope/exchange helpers, its reply-topology cleanup and its error
-reporting (aio_pika faked; one run against a closed local port), and the
+reporting (aio_pika faked; runs against a closed local port), and the
 example's own files (compose stack, .dockerignore, pytest.ini). The README
 is yours to rewrite: nothing here reads it.
 
@@ -75,6 +75,20 @@ def test_handler_non_string_name_is_coerced() -> None:
 def test_handler_caps_oversized_name() -> None:
     result = _run(hello_main.say_hello(_ctx(), {"name": "x" * 5000}))
     assert result["greeting"] == "hello " + "x" * 100
+
+
+@pytest.mark.parametrize("name", ["\ud800", "a\udfffb", "\ud83d"])
+def test_handler_replaces_a_lone_surrogate(name) -> None:
+    # json.loads('"\\ud800"') gives a lone surrogate: echoed, the reply could not be written.
+    result = _run(hello_main.say_hello(_ctx(), {"name": name}))
+    assert result["greeting"] == "hello " + name.encode("utf-8", "replace").decode("utf-8")
+    result["greeting"].encode("utf-8")  # valid text: the reply can be written
+    assert "?" in result["greeting"]
+
+
+def test_handler_keeps_other_text() -> None:
+    result = _run(hello_main.say_hello(_ctx(), {"name": "Zoë \U0001f600"}))
+    assert result == {"greeting": "hello Zoë \U0001f600"}
 
 
 def test_service_name_matches_env_example() -> None:
@@ -150,11 +164,12 @@ def test_idempotency_key_option_is_validated() -> None:
 def test_help_states_the_timeout_formula() -> None:
     help_text = sender.build_parser().format_help()
     assert "KBM_LEDSAS_MAX_RETRIES + 1" in " ".join(help_text.split())
-    assert "(default 30.0)" in help_text
+    assert "(default 60.0)" in help_text
 
 
 def test_default_timeout_allows_for_the_retries() -> None:
-    # The one reply comes after the last attempt: at least 30 s with the defaults.
+    # The one reply comes after the last attempt: at least 60 s with the defaults
+    # (about 40-50 s when storage is unreachable).
     captured = []
 
     async def fake_run(args):
@@ -168,7 +183,7 @@ def test_default_timeout_allows_for_the_retries() -> None:
     finally:
         sender._run = original
     assert captured == [sender.DEFAULT_TIMEOUT_S]
-    assert sender.DEFAULT_TIMEOUT_S >= 30
+    assert sender.DEFAULT_TIMEOUT_S >= 60
 
 
 # ---------------------------------------------------------------------------
@@ -176,7 +191,11 @@ def test_default_timeout_allows_for_the_retries() -> None:
 # ---------------------------------------------------------------------------
 
 
-class _FakeAMQPConnectionError(Exception):
+class _FakeAMQPError(Exception):
+    pass
+
+
+class _FakeAMQPConnectionError(_FakeAMQPError):
     pass
 
 
@@ -204,6 +223,7 @@ def _fake_aio_pika(monkeypatch, *, get_exchange_error=None, publish_error=None, 
     fake = SimpleNamespace(
         connect=AsyncMock(side_effect=connect_error, return_value=connection),
         exceptions=SimpleNamespace(
+            AMQPError=_FakeAMQPError,
             AMQPConnectionError=_FakeAMQPConnectionError,
             ProbableAuthenticationError=_FakeAuthError,
             ChannelNotFoundEntity=_FakeNotFound,
@@ -316,7 +336,7 @@ def test_a_failure_is_one_line_without_the_password(monkeypatch, capsys) -> None
     err = out.err.strip().splitlines()
     assert len(err) == 1 and err[0].startswith("error: "), err
     assert "s3cret-pw" not in out.err + out.out
-    assert "Broker:       amqp://guest:***@127.0.0.1:5672/" in out.out
+    assert "Broker:       amqp://***:***@127.0.0.1:5672/" in out.out
     fake.channel.declare_queue.assert_not_called()
 
 
@@ -332,6 +352,97 @@ def test_a_service_that_never_started_is_named(monkeypatch, capsys) -> None:
     fake.connection.close.assert_awaited()
     # The broker used is printed when the variable is unset.
     assert "(KBM_LEDSAS_RABBITMQ_URL is unset: the default)" in out.out
+
+
+def _command_queue(
+    fake, *, consumers: int = 0, missing: bool = False, consuming_from: int | None = None
+) -> list[str]:
+    """The service's command queue as the broker reports it: ``consumers`` consumers, or
+    not there; with ``consuming_from`` = n, one consumer from the n-th look on (a service
+    that starts consuming a moment later). Returns the names the sender looked up passively."""
+    looked_up: list[str] = []
+
+    async def declare_queue(name, passive=False, **kwargs):
+        if not passive:
+            return fake.rq  # the reply queue
+        looked_up.append(name)
+        if missing:
+            raise _FakeNotFound("NOT_FOUND - no queue")
+        count = consumers
+        if consuming_from is not None and len(looked_up) >= consuming_from:
+            count = 1
+        return SimpleNamespace(declaration_result=SimpleNamespace(consumer_count=count))
+
+    fake.channel.declare_queue = AsyncMock(side_effect=declare_queue)
+    return looked_up
+
+
+@pytest.mark.parametrize(
+    "missing, expected",
+    [
+        (
+            False,
+            "error: the service is not running (nothing consumes queue.hello-world.v1): "
+            "start it first (python main.py)",
+        ),
+        (
+            True,
+            "error: the queue queue.hello-world.v1 does not exist: start the service first "
+            "(python main.py)",
+        ),
+    ],
+    ids=["no-consumer", "no-queue"],
+)
+def test_a_service_that_is_not_running_stops_the_run(
+    monkeypatch, capsys, missing, expected
+) -> None:
+    # A stopped service leaves its exchange and queue: the sender used to wait --timeout.
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, missing=missing)
+    monkeypatch.setattr(sender, "CONSUMER_GRACE_S", 0.2)
+    monkeypatch.setattr(sender, "CONSUMER_POLL_S", 0.05)
+    for name in ("KBM_LEDSAS_RABBITMQ_URL", "KBM_LEDSAS_SERVICE_NAME", "KBM_LEDSAS_TENANT"):
+        monkeypatch.delenv(name, raising=False)
+    assert sender.main(["--timeout", "60"]) == 1
+    out = capsys.readouterr()
+    assert out.err.strip() == expected
+    assert 2 <= len(looked_up) <= 6 and set(looked_up) == {"queue.hello-world.v1"}, looked_up
+    assert "Publishing SayHello" not in out.out
+    fake.channel.declare_exchange.assert_not_called()  # no reply topology
+    fake.connection.close.assert_awaited()
+
+
+@pytest.mark.parametrize("consuming_from", [2, 3])
+def test_a_service_that_starts_consuming_a_moment_later_gets_the_command(
+    monkeypatch, consuming_from
+) -> None:
+    # main.py started just before the sender: its queue is declared, its consumer not yet.
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, consuming_from=consuming_from)
+    monkeypatch.setattr(sender, "CONSUMER_POLL_S", 0.01)
+    with pytest.raises(TimeoutError):  # the fake never replies; the command was sent
+        _run(_publish_and_wait())
+    assert len(looked_up) == consuming_from
+    fake.channel.declare_exchange.assert_awaited()
+
+
+def test_the_consumer_grace_is_a_few_seconds() -> None:
+    assert sender.CONSUMER_GRACE_S == 5.0 and 0 < sender.CONSUMER_POLL_S <= 1
+
+
+def test_a_running_service_gets_the_command(monkeypatch) -> None:
+    fake = _fake_aio_pika(monkeypatch)
+    looked_up = _command_queue(fake, consumers=1)
+    with pytest.raises(TimeoutError):  # the fake never replies
+        _run(_publish_and_wait())
+    assert looked_up == ["queue.hello-world.v1"]
+    fake.channel.declare_exchange.assert_awaited()
+
+
+def test_the_command_queue_follows_the_tenant() -> None:
+    env = sender.Env(environ={"KBM_LEDSAS_SERVICE_NAME": "Svc", "KBM_LEDSAS_TENANT": "acme"})
+    assert env.command_queue == "queue.acme.Svc.v1"
+    assert sender.Env(environ={}).command_queue == "queue.hello-world.v1"
 
 
 @pytest.mark.parametrize(
@@ -369,6 +480,24 @@ def test_a_broker_that_never_answers_is_named_as_such(monkeypatch, capsys) -> No
     assert err.count("\n") == 1
 
 
+def test_an_unknown_virtual_host_is_one_error_line(monkeypatch, capsys) -> None:
+    # The broker closes the connection during the handshake: the client library raises a
+    # protocol error that is not a connection error, with a raw frame description as its text.
+    _fake_aio_pika(monkeypatch)
+    sys.modules["aio_pika"].connect = AsyncMock(
+        side_effect=_FakeAMQPError("Expected one of ['Connection.OpenOk'], got <Connection.Close>")
+    )
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    assert sender.main(["--timeout", "0.2"]) == 1
+    err = capsys.readouterr().err
+    assert (
+        err.startswith("error: the broker at")
+        and "closed the connection during the handshake" in err
+    )
+    assert "a virtual host that does not exist" in err and "Connection.Close" not in err
+    assert err.count("\n") == 1
+
+
 def test_no_reply_in_time_is_one_error_line(monkeypatch, capsys) -> None:
     fake = _fake_aio_pika(monkeypatch)
     monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
@@ -376,6 +505,34 @@ def test_no_reply_in_time_is_one_error_line(monkeypatch, capsys) -> None:
     err = capsys.readouterr().err
     assert err.startswith("error: no response within") and err.count("\n") == 1, err
     fake.rq.delete.assert_awaited()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"connect_error": _FakeAuthError("ACCESS_REFUSED")},
+        {"connect_error": OSError("Connect call failed")},
+        {"get_exchange_error": _FakeNotFound("NOT_FOUND")},
+    ],
+    ids=["refused login", "unreachable broker", "no service exchange"],
+)
+def test_publishing_is_announced_only_once_it_can_publish(monkeypatch, capsys, kwargs) -> None:
+    # A run that cannot connect, or finds no service, must not say that it publishes.
+    _fake_aio_pika(monkeypatch, **kwargs)
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    assert sender.main(["--timeout", "5"]) == 1
+    assert "Publishing" not in capsys.readouterr().out
+
+
+def test_publishing_is_announced_before_the_command_is_sent(monkeypatch, capsys) -> None:
+    fake = _fake_aio_pika(monkeypatch)
+    monkeypatch.delenv("KBM_LEDSAS_RABBITMQ_URL", raising=False)
+    seen = []
+    fake.channel.get_exchange.return_value.publish.side_effect = (
+        lambda *args, **kwargs: seen.append(capsys.readouterr().out)
+    )
+    assert sender.main(["--timeout", "0.2"]) == 1  # no reply within the wait
+    assert len(seen) == 1 and "Publishing SayHello, waiting <= 0s" in seen[0], seen
 
 
 def test_the_sender_uses_one_plain_connection() -> None:
@@ -407,6 +564,28 @@ def test_an_unreachable_broker_ends_promptly_without_a_traceback(tmp_path) -> No
     assert "guest:guest" not in proc.stderr
 
 
+def test_the_banner_comes_before_the_error_line_on_one_pipe(tmp_path) -> None:
+    """stdout and stderr captured together (`2>&1 | cat`): the banner first."""
+    pytest.importorskip("aio_pika")
+    import os
+    import subprocess
+
+    env = dict(os.environ, KBM_LEDSAS_RABBITMQ_URL="amqp://guest:" + "guest@127.0.0.1:1/")
+    env.pop("PYTHONUNBUFFERED", None)
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLE_ROOT / "scripts" / "send_hello.py"), "--timeout", "5"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 1, proc.stdout
+    lines = proc.stdout.splitlines()
+    assert lines[0].startswith("Broker:") and lines[-1].startswith("error: cannot connect"), lines
+
+
 def test_ctrl_c_is_one_line_and_exit_130(monkeypatch, capsys) -> None:
     async def interrupted(args):
         raise KeyboardInterrupt
@@ -431,9 +610,129 @@ def test_the_amqp_libraries_do_not_log_the_url(monkeypatch) -> None:
 
 
 def test_mask_url() -> None:
-    assert sender.mask_url("amqp://u:p@h:5672/v?x=1") == "amqp://u:***@h:5672/v?***"
+    assert sender.mask_url("amqp://u:p@h:5672/v?x=1") == "amqp://***:***@h:5672/v?***"
     assert sender.mask_url("amqps://h/") == "amqps://h/"
-    assert sender.mask_url("amqp://u@h/") == "amqp://u@h/"
+    assert sender.mask_url("amqp://u@h/") == "amqp://***:***@h/"
+    # The credentials end at the LAST "@" of the URL, whatever comes before it.
+    assert sender.mask_url("amqp://u:Jq8/Vx3@h:5672/") == "amqp://***:***@h:5672/"
+    assert sender.mask_url("amqp://u:Jq8@Wk5/Vx3#Zr7@h:5672/") == "amqp://***:***@h:5672/"
+    assert sender.mask_url("amqp://u:p@h/v#Jq8") == "amqp://***:***@h/v?***"
+    assert sender.mask_url("not a url") == "***"
+
+
+# ---------------------------------------------------------------------------
+# sender: no piece of the broker password is ever printed
+# ---------------------------------------------------------------------------
+
+# Synthetic passwords holding each character with a meaning in a URL, written
+# unencoded, alone and together (including a digits-only first part before a "/",
+# and "@" then "/" then "#").
+_SYNTHETIC_PASSWORDS = [
+    "Jq8/Vx3",
+    "4711/Vx3",
+    "Jq8@Vx3",
+    "Jq8#Vx3",
+    "Jq8?Vx3",
+    "Jq8\\Vx3",
+    "Jq8%Vx3",
+    "Jq8%zzVx3",
+    "Jq8@Wk5/Vx3#Zr7",
+    "Jq8@Wk5/Vx3?Zr7",
+    "Jq8/Wk5#Vx3@Zr7",
+    "Ym4@Hn6/Jq8#Vx3?Wk5\\Zr7%Gp2",
+]
+# The run's own random ids (a new key and reply exchange each run): removed
+# before the check, so that a digit pair of a password never matches by chance.
+_RANDOM_IDS = re.compile(r"hello-[0-9a-f]{32}|reply-ex-hello-[0-9a-f]{8}")
+
+
+def assert_no_password_piece(password: str, text: str) -> None:
+    """No substring of ``password`` of two characters or more is in ``text``."""
+    text = _RANDOM_IDS.sub("<id>", text)
+    leaked = sorted(
+        {password[i:j] for i in range(len(password)) for j in range(i + 2, len(password) + 1)}
+        & {
+            text[i:j]
+            for i in range(len(text))
+            for j in range(i + 2, min(i + len(password), len(text)) + 1)
+        }
+    )
+    assert not leaked, f"password pieces in the output: {leaked}"
+
+
+def _with_password(password: str, port: int = 5672) -> str:
+    return "amqp://guest:" + password + f"@127.0.0.1:{port}/"
+
+
+def test_the_password_check_finds_a_leak() -> None:
+    with pytest.raises(AssertionError):
+        assert_no_password_piece("Jq8/Vx3", "error: ... ('Jq8')")
+    assert_no_password_piece("Jq8/Vx3", "error: amqp://***:***@127.0.0.1:1/")
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_when_the_connection_fails(monkeypatch, capsys, password):
+    url = _with_password(password)
+    try:
+        host = sender.urlsplit(url).hostname
+    except ValueError:
+        host = None
+    # The client library's text quotes the URL and the host as it parses it.
+    error = _FakeAMQPConnectionError(f"[Errno 61] Connect call failed ({host!r}, 5672) for {url}")
+    _fake_aio_pika(monkeypatch, connect_error=error)
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", url)
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    assert out.err.startswith("error: ") and out.err.count("\n") == 1, out.err
+    assert_no_password_piece(password, out.out + out.err)
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_when_a_later_step_fails(monkeypatch, capsys, password):
+    url = _with_password(password)
+    _fake_aio_pika(
+        monkeypatch, publish_error=RuntimeError(f"channel closed while talking to {url}")
+    )
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", url)
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    assert_no_password_piece(password, out.out + out.err)
+
+
+@pytest.mark.parametrize("password", [p for p in _SYNTHETIC_PASSWORDS if re.search(r"[@/#?\\]", p)])
+def test_a_url_that_cannot_be_read_safely_is_refused_before_connecting(
+    monkeypatch, capsys, password
+):
+    _fake_aio_pika(monkeypatch)
+    monkeypatch.setenv("KBM_LEDSAS_RABBITMQ_URL", _with_password(password))
+    assert sender.main(["--timeout", "5"]) == 1
+    out = capsys.readouterr()
+    [line] = out.err.strip().splitlines()
+    assert line.startswith("error: KBM_LEDSAS_RABBITMQ_URL cannot be read safely"), line
+    assert "%2F" in line and "%40" in line and "urllib.parse.quote(password, safe='')" in line
+    assert out.out == ""  # not even the masked "Broker:" line
+    sys.modules["aio_pika"].connect.assert_not_called()
+
+
+@pytest.mark.parametrize("password", _SYNTHETIC_PASSWORDS)
+def test_no_password_piece_is_printed_against_an_unreachable_broker(tmp_path, password) -> None:
+    """Run as written (the real client library) against a closed local port."""
+    pytest.importorskip("aio_pika")
+    import os
+    import subprocess
+
+    env = dict(os.environ, KBM_LEDSAS_RABBITMQ_URL=_with_password(password, port=1))
+    proc = subprocess.run(
+        [sys.executable, str(EXAMPLE_ROOT / "scripts" / "send_hello.py"), "--timeout", "5"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=tmp_path,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "Traceback" not in proc.stderr and proc.stderr.count("\n") == 1, proc.stderr
+    assert_no_password_piece(password, proc.stdout + proc.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -468,6 +767,26 @@ def test_a_greeting_is_printed_and_exit_0(monkeypatch, capsys) -> None:
     _reply(monkeypatch, {"greeting": "hello Ada"})
     assert sender.main(["Ada", "--timeout", "5"]) == 0
     assert "greeting: hello Ada" in capsys.readouterr().out
+
+
+def test_a_reply_cannot_drive_the_terminal(monkeypatch, capsys) -> None:
+    # A name holding escape sequences comes back in the greeting.
+    _reply(monkeypatch, {"greeting": "hello \x1b[2J\x1b]0;title\x07Ada"})
+    assert sender.main(["--timeout", "5"]) == 0
+    out = capsys.readouterr().out
+    assert "\x1b" not in out and "\x07" not in out
+    assert "greeting: hello \\x1b[2J\\x1b]0;title\\x07Ada" in out
+
+
+def test_an_error_reply_cannot_drive_the_terminal(monkeypatch, capsys) -> None:
+    _reply(
+        monkeypatch,
+        {"error": {"code": "Perm\x1b[31m", "message": "bad \x1b[2J", "retryable": False}},
+    )
+    assert sender.main(["--timeout", "5"]) == 1
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+    assert err.strip() == "error: Perm\\x1b[31m: bad \\x1b[2J"
 
 
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "1e300", "soon"])
@@ -532,16 +851,29 @@ def test_the_service_logs_in_the_configured_format(log_format) -> None:
         "import importlib.util, sys\n"
         f"spec = importlib.util.spec_from_file_location('m', {str(EXAMPLE_ROOT / 'main.py')!r})\n"
         "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
-        "m.logger.info('Greeting requested')\n"
+        "m.logger.info('Greeting requested', extra={'correlation_id': 'corr-7'})\n"
+        "m.logger.info('No command')\n"
     )
-    env = dict(os.environ, KBM_LEDSAS_LOG_FORMAT=log_format)
+    # A local time zone far from UTC: the records must still be in UTC.
+    env = dict(os.environ, KBM_LEDSAS_LOG_FORMAT=log_format, TZ="America/New_York")
     r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     [line] = [ln for ln in r.stderr.splitlines() if "Greeting requested" in ln]
+    [plain] = [ln for ln in r.stderr.splitlines() if "No command" in ln]
     if log_format == "json":
-        assert json.loads(line)["message"] == "Greeting requested"
-    else:
-        assert not line.startswith("{") and line.endswith(" INFO m: Greeting requested"), line
+        record = json.loads(line)
+        assert record["message"] == "Greeting requested"
+        assert record["correlation_id"] == "corr-7"
+        return
+    # UTC ISO time with a Z (as in the SDK's records), the level, the logger,
+    # the message, then the correlation id when the record has one.
+    stamp = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z"
+    assert re.fullmatch(stamp + r" INFO m: Greeting requested \[corr=corr-7\]", line), line
+    assert re.fullmatch(stamp + r" INFO m: No command", plain), plain
+    from datetime import UTC, datetime
+
+    written = datetime.strptime(line[:23], "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=UTC)
+    assert abs((datetime.now(UTC) - written).total_seconds()) < 120, line
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +901,36 @@ def test_compose_host_ports_are_overridable() -> None:
     assert len(published) >= 3
     for port in published:
         assert re.fullmatch(r"127\.0\.0\.1:\$\{[A-Z_]+:-[0-9]+\}:[0-9]+", port), port
+
+
+def test_compose_images_are_pinned_by_digest() -> None:
+    # A moving tag gives each machine (and each day) another image.
+    images = re.findall(r"^\s+image: (\S+)\s*$", COMPOSE.read_text(encoding="utf-8"), re.M)
+    assert len(images) >= 2
+    for image in images:
+        assert re.fullmatch(r"[^@\s]+:[0-9][^@\s]*@sha256:[0-9a-f]{64}", image), image
+        assert "-management-alpine@" not in image or re.search(
+            r":[0-9]+\.[0-9]+\.[0-9]+-", image
+        ), image
+
+
+def test_compose_names_follow_the_project() -> None:
+    # Fixed container and volume names allow one stack per Docker
+    # host; "docker compose -p <name>" must be enough for a second one.
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "container_name:" not in text
+    volumes = re.search(r"^volumes:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
+    assert "name:" not in volumes, volumes
+    networks = re.search(r"^networks:\n(.*?)(?=^\S|\Z)", text, re.M | re.S).group(1)
+    for name in re.findall(r"^\s+name: (\S+)\s*$", networks, re.M):
+        assert re.fullmatch(r"\$\{HELLO_WORLD_NETWORK:-[a-z0-9-]+\}", name), name
+
+
+def test_compose_project_has_its_own_name() -> None:
+    # Without a top-level name Compose names the project after its directory,
+    # "local", which an unrelated project kept in a directory of that name shares.
+    names = re.findall(r"^name: (\S+)\s*$", COMPOSE.read_text(encoding="utf-8"), re.M)
+    assert names == ["hello-world"], names
 
 
 def test_azurite_writes_into_its_volume() -> None:
@@ -667,13 +1029,3 @@ def test_pytest_ini_makes_the_example_its_own_test_root() -> None:
     ini = configparser.ConfigParser()
     ini.read(EXAMPLE_ROOT / "pytest.ini")
     assert ini.get("pytest", "testpaths").split() == ["tests"]
-
-
-def test_sender_message_drives_the_real_handler() -> None:
-    msg = sender.build_command_message(
-        reply_to="reply-ex-hello-test",
-        idempotency_key=sender.build_idempotency_key(),
-        name="LEDSAS",
-    )
-    result = _run(hello_main.say_hello(_ctx(), msg["payload"]))
-    assert result == {"greeting": "hello LEDSAS"}

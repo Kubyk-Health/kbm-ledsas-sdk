@@ -168,7 +168,9 @@ def test_pip_is_removed_as_the_last_root_step(text, instructions):
     assert len(removal) == 1
     after = instructions[removal[0] + 1 :]
     assert [line for _, line in after][:1] == [f"USER {SERVICE_USER}"]
-    assert [_word(line) for _, line in after[1:]] == ["CMD"]
+    # then only the health port's EXPOSE (documentation, it runs nothing) and the CMD
+    assert [_word(line) for _, line in after[1:]] == ["EXPOSE", "CMD"]
+    assert after[1][1] == "EXPOSE 8090"
 
 
 def test_final_user_is_kbmuser_by_number(instructions):
@@ -197,3 +199,44 @@ def test_requirements_never_name_the_sdk():
         if ln.strip() and not ln.lstrip().startswith("#")
     ]
     assert not [ln for ln in lines if SDK_NAME.search(ln)]
+
+
+# The image's own inbound cap: a service started from the image without the example's .env
+# (an orchestrator's environment, a plain ``docker run``) keeps a cap that fits a small
+# container. Up to KBM_LEDSAS_PREFETCH (10) bodies are held at once, each about 25 times its
+# size when parsed: 10 * 1 MiB * 25 = 250 MiB, where the SDK default (16 MiB) allows ~4 GiB.
+PREFETCH = 10
+PARSE_FACTOR = 25
+SMALL_CONTAINER = 256 * 1024 * 1024
+
+
+def test_the_image_sets_a_payload_cap_that_fits_a_small_container(instructions):
+    envs = [line for _, line in instructions if _word(line) == "ENV"]
+    caps = [
+        int(m.group(1))
+        for line in envs
+        for m in [re.search(r"\bKBM_LEDSAS_MAX_PAYLOAD_BYTES=([0-9]+)\b", line)]
+        if m
+    ]
+    assert len(caps) == 1, envs
+    assert 0 < caps[0] and PREFETCH * caps[0] * PARSE_FACTOR <= SMALL_CONTAINER, caps
+    env = (EXAMPLE / ".env.example").read_text(encoding="utf-8")
+    assert re.search(
+        rf"^KBM_LEDSAS_MAX_PAYLOAD_BYTES={caps[0]}$", env, re.M
+    ), "differs from .env.example"
+    readme = " ".join((EXAMPLE / "README.md").read_text(encoding="utf-8").split())
+    assert (
+        f"the `Dockerfile` and `.env.example` set `KBM_LEDSAS_MAX_PAYLOAD_BYTES={caps[0]}`"
+        in readme
+    )
+
+
+def test_the_readme_dockerfile_sets_the_env_lines_of_the_example(instructions):
+    # An image built from the project page's minimal Dockerfile
+    # gets the example's payload cap, not the SDK default (16 MiB).
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    container = readme[readme.index("## Container base image") :]
+    block = re.search(r"^```dockerfile\n(.*?)^```", container, re.M | re.S).group(1)
+    page = [" ".join(line.split()) for _, line in _instructions(block) if _word(line) == "ENV"]
+    example = [" ".join(line.split()) for _, line in instructions if _word(line) == "ENV"]
+    assert example and page == example, (page, example)

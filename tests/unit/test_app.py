@@ -42,7 +42,7 @@ def sample_envelope():
         sent_at=datetime.now(UTC),
         deadline=datetime.now(UTC) + timedelta(seconds=30),
         trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        reply_to="resp.dev.orchestrator.v1",
+        reply_to="resp.dev.caller.v1",
     )
 
 
@@ -269,7 +269,7 @@ class TestExecutionLoop:
                 idempotency_key=f"idem-{i}",
                 sent_at=datetime.now(UTC),
                 trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-                reply_to="resp.dev.orchestrator.v1",
+                reply_to="resp.dev.caller.v1",
             )
             command = Command(envelope=envelope, payload={"input_uri": f"uri-{i}"})
             mock_transport.add_command(command)
@@ -281,12 +281,17 @@ class TestExecutionLoop:
         # Start transport before execution loop
         await mock_transport.start()
 
-        # Run execution loop with timeout
-        try:
-            await asyncio.wait_for(app._execution_loop(), timeout=2.0)
-        except TimeoutError:
-            # Expected - loop runs until shutdown or commands exhausted
-            pass
+        # Run the execution loop until the three commands are acknowledged,
+        # then stop it as a stop signal does (not by cancelling it after a
+        # fixed wait: that took 2 s and left its pending subscribe task
+        # behind, which fails the suite under -W error).
+        loop_task = asyncio.create_task(app._execution_loop())
+        for _ in range(200):
+            if len(mock_transport.acked_messages) == 3:
+                break
+            await asyncio.sleep(0.01)
+        app._shutdown_event.set()
+        await asyncio.wait_for(loop_task, timeout=5.0)
 
         # All commands should be processed
         assert len(results) == 3
@@ -416,7 +421,7 @@ class TestConcurrencyControl:
                         idempotency_key=f"idem-concurrency-{i}",
                         sent_at=datetime.now(UTC),
                         trace_id="trace-concurrency",
-                        reply_to="resp.dev.orchestrator.v1",
+                        reply_to="resp.dev.caller.v1",
                     ),
                     payload={},
                 )
@@ -592,7 +597,7 @@ class TestReplyToEdgeCases:
             idempotency_key="idem-valid-reply-to",
             sent_at=datetime.now(UTC),
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",  # Valid reply_to
+            reply_to="resp.dev.caller.v1",  # Valid reply_to
         )
         command = Command(envelope=envelope, payload={"input_uri": "test.json"})
 

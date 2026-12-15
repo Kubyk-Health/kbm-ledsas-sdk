@@ -8,6 +8,7 @@ Streaming operations support multi-GB files with minimal memory footprint.
 import functools
 import inspect
 import json
+import logging
 import math
 import weakref
 from abc import ABC, abstractmethod
@@ -20,11 +21,14 @@ from ..models.blob import (
     blob_name_problem,
     container_name_problem,
     refused_character,
+    warn_encoded_segment,
+    warn_leading_whitespace,
+    warn_trailing_whitespace,
 )
-from ..models.errors import ContainerNotAllowed
+from ..models.errors import ArgumentTypeError, ContainerNotAllowed
 from ..utils.logging import masked_logger
 
-_logger = masked_logger(__name__)
+_logger: logging.Logger = masked_logger(__name__)
 
 
 # Default chunk size: 4MB (optimal for Azure blob storage performance)
@@ -33,6 +37,10 @@ DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 # A JSON document as download_json returns it and upload_json takes it:
 # an object or an array.
 JSONValue = Union[dict[str, Any], list[Any]]  # noqa: UP007
+# What upload_json takes: an object or an array. An object's keys may be
+# of any type json.dumps accepts (int, float, bool, None are written as
+# strings), so a dict[int, str] type-checks as it is stored.
+JSONUploadValue = Union[dict[Any, Any], list[Any]]  # noqa: UP007
 # The data an upload takes: any bytes-like object.
 BytesLike = Union[bytes, bytearray, memoryview]  # noqa: UP007
 
@@ -149,40 +157,56 @@ def _check_upload_path(path: str | None) -> None:
     trailing ``/`` are refused when the URI is read back. A backslash is
     refused: storage may store it as ``/`` (``a\\b`` stored as ``a/b``), so
     the returned URI would not name the blob written. ``None`` or ``""``
-    (auto-generated name) is fine. The ValueError is marked non-retryable,
-    so a handler that lets it propagate gets one Permanent reply.
+    (auto-generated name) is fine. A path that is not a string raises
+    ``errors.ArgumentTypeError`` (a TypeError and a ValueError). The error
+    is marked non-retryable, so a handler that lets it propagate gets one
+    Permanent reply.
     """
     if path is None or path == "":
         return
-    problem: str | None = None
     if not isinstance(path, str):
-        problem = f"must be a string, got {type(path).__name__}"
+        # A wrong type: ArgumentTypeError, a TypeError (as for a wrong
+        # container, data or blob_ref type) that ``except ValueError``
+        # still catches.
+        wrong_type = f"must be a string, got {type(path).__name__}"
+        type_err = ArgumentTypeError(
+            f"Invalid blob path: the path {wrong_type} (or None for a generated name)."
+        )
+        _mark_non_retryable(type_err, f"invalid blob path (the path {wrong_type})")
+        raise type_err
+    problem: str | None = None
+    name = path[1:] if path.startswith("/") else path
+    if not name.strip("/"):
+        problem = "is empty"
+    elif len(name) > _BLOB_NAME_MAX:
+        # The limit is storage's, on the blob name: the ignored
+        # leading '/' does not count.
+        problem = f"is longer than {_BLOB_NAME_MAX} characters"
+    elif "?" in path or "#" in path:
+        problem = "contains '?' or '#', which a blob URI cannot carry in a blob name"
     else:
-        name = path[1:] if path.startswith("/") else path
-        if not name.strip("/"):
-            problem = "is empty"
-        elif len(name) > _BLOB_NAME_MAX:
-            # The limit is storage's, on the blob name: the ignored
-            # leading '/' does not count.
-            problem = f"is longer than {_BLOB_NAME_MAX} characters"
-        elif "?" in path or "#" in path:
-            problem = "contains '?' or '#', which a blob URI cannot carry in a blob name"
-        else:
-            # The same characters a blob URI refuses (refused_character):
-            # control characters (the ASCII ones, DEL and U+0080 to
-            # U+009F), Unicode format characters, the line / paragraph
-            # separators and lone surrogates.
-            refused = refused_character(path)
-            if refused is not None:
-                o, kind = refused
-                if kind in ("line separator", "paragraph separator"):
-                    problem = f"contains the {kind} U+{o:04X}"
-                elif kind == LONE_SURROGATE:
-                    problem = f"contains a lone surrogate U+{o:04X}, which UTF-8 " f"cannot encode"
-                else:
-                    problem = f"contains the control or format character U+{o:04X}"
-            if problem is None:
-                problem = blob_name_problem(name)
+        # The same characters a blob URI refuses (refused_character):
+        # control characters (the ASCII ones, DEL and U+0080 to
+        # U+009F), Unicode format characters, the line / paragraph
+        # separators and lone surrogates.
+        refused = refused_character(path)
+        if refused is not None:
+            o, kind = refused
+            if kind in ("line separator", "paragraph separator"):
+                problem = f"contains the {kind} U+{o:04X}"
+            elif kind == LONE_SURROGATE:
+                problem = f"contains a lone surrogate U+{o:04X}, which UTF-8 " f"cannot encode"
+            else:
+                problem = f"contains the control or format character U+{o:04X}"
+        if problem is None:
+            problem = blob_name_problem(name)
+    if problem is None:
+        # Accepted, as in earlier releases, with one WARNING per process
+        # each: trailing or leading whitespace, a percent-encoded separator
+        # or dot segment.
+        warn_trailing_whitespace(path)
+        warn_leading_whitespace(name)
+        warn_encoded_segment(name)
     if problem is not None:
         err = ValueError(
             f"Invalid blob path: the path {problem}. A blob path is at most "
@@ -192,6 +216,41 @@ def _check_upload_path(path: str | None) -> None:
         )
         _mark_non_retryable(err, f"invalid blob path (the path {problem})")
         raise err
+
+
+# The calls already warned (once per process each) for a progress_callback
+# that is neither None nor callable, as (implementation, call): the blob
+# operations of each wheel and the test double are warned apart (see
+# _check_progress_callback).
+_PROGRESS_CALLBACK_WARNED: "set[tuple[str, str]]" = set()
+
+# Said once per process and call for such a progress_callback: what happens
+# now, the upcoming refusal and the fix (the type name only, no value).
+PROGRESS_CALLBACK_NOT_CALLABLE_TEXT = (
+    "progress_callback of %s is not callable (got %s): it is ignored, and "
+    "the transfer goes on without progress reports. A future release of the "
+    "SDK refuses it with a TypeError; pass a callable or None."
+)
+
+
+def _check_progress_callback(
+    callback: object, call: str = "the blob call", implementation: str = ""
+) -> "Callable[..., Any] | None":
+    """The ``progress_callback`` to use: ``callback`` itself when it is None
+    or callable; None (no progress reports) when it is neither, with one
+    WARNING per process for ``call`` of ``implementation`` (the class whose
+    method it is; ``PROGRESS_CALLBACK_NOT_CALLABLE_TEXT``)
+    that names the call and the type, says a future release refuses it with
+    a TypeError, and is logged before anything is sent to or read from
+    storage. An exception raised inside a callable callback is still logged
+    and ignored (the transfer goes on)."""
+    if callback is None or callable(callback):
+        return callback
+    key = (implementation, call)
+    if key not in _PROGRESS_CALLBACK_WARNED:
+        _PROGRESS_CALLBACK_WARNED.add(key)
+        _logger.warning(PROGRESS_CALLBACK_NOT_CALLABLE_TEXT, call, type(callback).__name__)
+    return None
 
 
 def _refuse_argument(err: Exception, reason: str) -> None:
@@ -229,7 +288,7 @@ def _ensure_blob_ref(blob_ref: str | BlobRef) -> BlobRef:
         return BlobRef.from_uri(blob_ref)
     hint = " (is a required request field missing?)" if blob_ref is None else ""
     _refuse_argument(
-        TypeError(
+        ArgumentTypeError(
             f"blob_ref must be an azblob:// URI string or a BlobRef, got "
             f"{type(blob_ref).__name__}{hint}"
         ),
@@ -244,7 +303,7 @@ def _check_container(container: Any) -> None:
     problem = container_name_problem(container)
     if problem is None:
         return
-    err_class = TypeError if not isinstance(container, str) else ValueError
+    err_class = ArgumentTypeError if not isinstance(container, str) else ValueError
     _refuse_argument(
         err_class(f"Invalid container: {problem}"),
         f"invalid container ({problem})",
@@ -265,7 +324,7 @@ def _check_upload_data(data: Any) -> bytes:
         msg = (
             f"upload_bytes() takes bytes (or bytearray / memoryview), got " f"{type(data).__name__}"
         )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -279,7 +338,7 @@ def _check_upload_stream(stream: Any) -> None:
         f"async generator), got {type(stream).__name__}; for bytes in "
         f"memory use upload_bytes()"
     )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
 
 
 def _check_stream_chunk(chunk: Any) -> bytes:
@@ -297,7 +356,7 @@ def _check_stream_chunk(chunk: Any) -> bytes:
         f"upload_stream() got a chunk of type {type(chunk).__name__}; the "
         f"stream must yield bytes"
     )
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
     raise AssertionError("unreachable")  # pragma: no cover
 
 
@@ -309,7 +368,7 @@ def _check_overwrite(overwrite: Any) -> None:
     if type(overwrite) is bool:
         return
     msg = f"overwrite must be True or False, got {type(overwrite).__name__}"
-    _refuse_argument(TypeError(msg), msg)
+    _refuse_argument(ArgumentTypeError(msg), msg)
 
 
 def _encode_text(text: str) -> bytes:
@@ -452,9 +511,17 @@ class BlobOperations(ABC):
                 is sent to storage; replied as Permanent if uncaught).
 
         Example:
-            >>> data = await ctx.blob.download_json("azblob://dev/config.json")
-            >>> print(data["version"])
-            "1.0"
+            >>> from kbm_ledsas_sdk import ExecutionContext, errors
+            >>> async def read_version(ctx: ExecutionContext) -> str:
+            ...     config = await ctx.blob.download_json("azblob://dev/config.json")
+            ...     # A dict or a list: check the shape before indexing (a type
+            ...     # checker in strict mode requires it, too).
+            ...     if not isinstance(config, dict):
+            ...         raise errors.Permanent("config.json must be a JSON object")
+            ...     # A key the blob may lack: .get() with a default.
+            ...     version = str(config.get("version", "unknown"))
+            ...     print(version)  # for {"version": "1.0"} it prints: 1.0
+            ...     return version
         """
 
     @abstractmethod
@@ -511,7 +578,7 @@ class BlobOperations(ABC):
     async def upload_json(
         self,
         container: str,
-        obj: JSONValue,
+        obj: JSONUploadValue,
         path: str | None = None,
         overwrite: bool = False,
     ) -> BlobRef:
@@ -630,26 +697,40 @@ class BlobOperations(ABC):
             container: Container name
             stream: Async iterator yielding byte chunks (an async generator
                 or any object with ``__aiter__``; a plain iterator or a
-                list is refused with TypeError, replied as Permanent)
+                list is refused with ``errors.ArgumentTypeError``, replied
+                as Permanent)
             path: Optional blob path (auto-generated if not provided)
-            progress_callback: Optional callback(bytes_uploaded) for progress reporting
+            progress_callback: Optional callback(bytes_uploaded) for
+                progress reporting, called after each chunk. An exception
+                it raises is logged and ignored. A value that is neither
+                None nor callable is ignored (no progress reports), with
+                one WARNING per process.
+            overwrite: See :meth:`upload_bytes` (default False; set True
+                for the idempotency-key replay pattern). It must be
+                ``True`` or ``False``.
 
         Returns:
             BlobRef of the uploaded blob (its URI carries ?versionId= when
             the storage account has blob versioning on)
 
         Raises:
-            TypeError: If ``stream`` is not an async iterable, or
-                ``container`` is not a string (raised before anything is
-                written), or the stream yields a chunk that is not
-                ``bytes``, ``bytearray`` or ``memoryview`` (encode text
-                first: a ``str`` chunk is refused, not stored encoded).
+            errors.ArgumentTypeError: (a ``TypeError`` that is also a
+                ``ValueError``) If ``stream`` is not an async iterable,
+                ``container`` or ``path`` is not a string, or
+                ``overwrite`` is not ``True`` / ``False`` (raised before
+                anything is written), or the stream yields a chunk that is
+                not ``bytes``, ``bytearray`` or ``memoryview`` (encode text
+                first: a ``str`` chunk is refused, not stored encoded; the
+                blob is not written).
             ValueError: If ``container`` is not a valid container name
                 (3 to 63 characters: lowercase letters, digits and single
                 hyphens) or ``path`` is not a valid blob path (raised
                 before anything is written).
                 These errors are replied as Permanent if uncaught (not
                 retried).
+            ContainerNotAllowed: ``container`` is not in
+                ``KBM_LEDSAS_ALLOWED_CONTAINERS`` (every operation; nothing
+                is sent to storage; replied as Permanent if uncaught).
             Exception: When ``overwrite=False`` and ``path`` already exists
                 (the storage service's ``BlobAlreadyExists`` error), and for
                 other storage errors (access denied). An exception raised
@@ -658,17 +739,26 @@ class BlobOperations(ABC):
                 failure.
 
         Example:
-            >>> async def file_stream():
+            >>> import asyncio
+            >>> from typing import AsyncIterator
+            >>> from kbm_ledsas_sdk import ExecutionContext
+            >>> from kbm_ledsas_sdk.models import BlobRef
+            >>> async def file_stream() -> AsyncIterator[bytes]:
             ...     # Each read runs in a worker thread (asyncio.to_thread),
             ...     # so the file read never blocks the event loop.
             ...     with open("large.bin", "rb") as f:
             ...         while chunk := await asyncio.to_thread(f.read, 4 * 1024 * 1024):
             ...             yield chunk
-            >>> ref = await ctx.blob.upload_stream(
-            ...     container="uploads",
-            ...     stream=file_stream(),
-            ...     progress_callback=lambda b: print(f"Uploaded {b} bytes")
-            ... )
+            >>> async def store(ctx: ExecutionContext) -> BlobRef:
+            ...     # Keyed on the idempotency key, so overwrite=True: a
+            ...     # retried or replayed command rewrites the same blob.
+            ...     return await ctx.blob.upload_stream(
+            ...         container="uploads",
+            ...         stream=file_stream(),
+            ...         path=f"large_files/{ctx.idempotency_key}.bin",
+            ...         progress_callback=lambda done: print(f"Uploaded {done} bytes"),
+            ...         overwrite=True,
+            ...     )
         """
 
     @abstractmethod
@@ -690,25 +780,50 @@ class BlobOperations(ABC):
 
         Args:
             blob_ref: Reference to the blob to download (BlobRef or azblob:// URI string)
-            chunk_size: Size of each yielded chunk in bytes
-            progress_callback: Optional callback(bytes_downloaded, total_bytes)
+            chunk_size: Size of each yielded chunk in bytes (an ``int``, at
+                least 1; 4 MiB by default): every chunk has exactly this
+                size except the last
+            progress_callback: Optional callback(bytes_downloaded,
+                total_bytes), called after each chunk. An exception it
+                raises is logged and ignored. A value that is neither None
+                nor callable is ignored (no progress reports), with one
+                WARNING per process.
 
         Returns:
             Async iterator yielding byte chunks
 
         Raises:
-            ValueError: If ``blob_ref`` is not a valid azblob:// URI
+            Argument errors are raised at the first iteration:
+
+            errors.ArgumentTypeError: (a ``TypeError`` that is also a
+                ``ValueError``) If ``blob_ref`` is neither a string nor a
+                BlobRef (for example ``None`` from a missing request
+                field), or ``chunk_size`` is not an ``int`` (``True`` and
+                ``1.5`` too).
+            ValueError: If ``blob_ref`` is not a valid azblob:// URI, or
+                ``chunk_size`` is below 1. Uncaught, the argument errors
+                are replied as Permanent (not retried).
+            ContainerNotAllowed: The blob's container is not in
+                ``KBM_LEDSAS_ALLOWED_CONTAINERS`` (nothing is read from
+                storage; replied as Permanent if uncaught).
             Exception: Storage errors from the underlying client (for
                 example a missing blob)
 
         Example:
-            >>> with open("output.bin", "wb") as f:
-            ...     async for chunk in ctx.blob.download_stream(
-            ...         blob_ref,
-            ...         progress_callback=lambda d, t: print(f"{d}/{t} bytes")
-            ...     ):
-            ...         # The write runs in a worker thread, off the event loop.
-            ...         await asyncio.to_thread(f.write, chunk)
+            >>> import asyncio
+            >>> from kbm_ledsas_sdk import ExecutionContext
+            >>> from kbm_ledsas_sdk.models import BlobRef
+            >>> async def save(ctx: ExecutionContext, blob_ref: str | BlobRef) -> int:
+            ...     total = 0
+            ...     with open("output.bin", "wb") as f:
+            ...         async for chunk in ctx.blob.download_stream(
+            ...             blob_ref,
+            ...             progress_callback=lambda done, size: print(f"{done}/{size} bytes"),
+            ...         ):
+            ...             # The write runs in a worker thread, off the event loop.
+            ...             await asyncio.to_thread(f.write, chunk)
+            ...             total += len(chunk)
+            ...     return total
         """
 
 
@@ -725,7 +840,7 @@ def _check_upload_json_root(obj: Any) -> None:
     if isinstance(obj, (dict, list)):
         return
     _refuse_argument(
-        TypeError(
+        ArgumentTypeError(
             f"upload_json() takes a dict or a list (the root of the JSON "
             f"document), got {type(obj).__name__}; use upload_text() or "
             f"upload_bytes() for other content"
@@ -736,13 +851,14 @@ def _check_upload_json_root(obj: Any) -> None:
 
 def _checked_json_root(blob_ref: BlobRef, obj: Any) -> JSONValue:
     """``obj`` (parsed blob content) when its root is an object or an
-    array; otherwise one ERROR and a non-retryable ValueError: the same
-    content fails the same way on every attempt."""
+    array; otherwise one WARNING and a non-retryable ValueError: the same
+    content fails the same way on every attempt. (WARNING: the one ERROR
+    of the failure is the handler layer's, when the error is not caught.)"""
     if isinstance(obj, (dict, list)):
         return obj
     kind = "null" if obj is None else type(obj).__name__
     detail = f"its root is {kind}, not an object or an array"
-    _logger.error(
+    _logger.warning(
         "Blob content is JSON but %s", detail, extra={"uri": blob_ref.uri, "error": detail}
     )
     err = ValueError(
@@ -781,9 +897,12 @@ def parse_allowed_containers(raw: str | None) -> "frozenset[str] | None":
             )
         problem = container_name_problem(name)
         if problem is not None:
+            # An inline "# comment" read into the value.
+            from ..runtime.security import inline_comment_hint
+
             raise ValueError(
                 f"{ALLOWED_CONTAINERS_ENV}: {name[:80]!r} is not a valid container "
-                f"name ({problem})"
+                f"name ({problem}){inline_comment_hint(raw)}"
             )
         names.append(name)
     return frozenset(names)
@@ -872,7 +991,7 @@ class AllowedContainersBlobOperations(BlobOperations):
     async def upload_json(
         self,
         container: str,
-        obj: JSONValue,
+        obj: JSONUploadValue,
         path: str | None = None,
         overwrite: bool = False,
     ) -> BlobRef:

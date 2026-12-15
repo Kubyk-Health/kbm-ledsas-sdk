@@ -16,15 +16,26 @@
 #   HELLO_WORLD_AMQP_PORT=5673 HELLO_WORLD_MGMT_PORT=15673 \
 #   HELLO_WORLD_BLOB_PORT=10010 docker compose up -d --wait
 # and use the same ports in KBM_LEDSAS_RABBITMQ_URL and the BlobEndpoint of
-# KBM_LEDSAS_BLOB_CONN_STRING (.env). The container, volume and network names are
-# fixed (one such stack per Docker host): stop the other stack first, or rename
-# them, to run a second one.
+# KBM_LEDSAS_BLOB_CONN_STRING (.env). The containers and volumes are named after
+# the Compose project, and the network after HELLO_WORLD_NETWORK (default
+# hello-world-net, the name `docker run --network` uses), so a second stack
+# on the same Docker host needs only its own project name, network and ports:
+#   HELLO_WORLD_NETWORK=hello-world-2-net HELLO_WORLD_AMQP_PORT=5673 \
+#   HELLO_WORLD_MGMT_PORT=15673 HELLO_WORLD_BLOB_PORT=10010 \
+#   docker compose -p hello-world-2 up -d --wait
+
+# The project name: without it Compose names the project after this
+# directory ("local"), which another project kept in a directory of that
+# name would share (and its "down -v" would remove these volumes).
+# "docker compose -p <name>" still overrides it.
+name: hello-world
 
 services:
   rabbitmq:
     # RabbitMQ 4.1 (LTS).
-    image: rabbitmq:4.1-management-alpine
-    container_name: hello-world-rabbitmq
+    # Pinned by patch tag and digest (the digest wins): the same image on
+    # every machine. To update, change both together.
+    image: rabbitmq:4.1.8-management-alpine@sha256:474713004388f78230bfc9ab8e941b22704f285da890d6c28cdbb7bd7f97fa3e
     ports:
       - "127.0.0.1:${HELLO_WORLD_AMQP_PORT:-5672}:5672"    # AMQP protocol
       - "127.0.0.1:${HELLO_WORLD_MGMT_PORT:-15672}:15672"  # Management UI
@@ -43,8 +54,7 @@ services:
 
   azurite:
     # Pinned tag — keeps the local-dev image reproducible across machines.
-    image: mcr.microsoft.com/azure-storage/azurite:3.34.0
-    container_name: hello-world-azurite
+    image: mcr.microsoft.com/azure-storage/azurite:3.34.0@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9
     ports:
       - "127.0.0.1:${HELLO_WORLD_BLOB_PORT:-10000}:10000"  # Blob service (queue/table not mapped)
     # --skipApiVersionCheck lets newer azure-storage-blob SDKs negotiate
@@ -65,11 +75,9 @@ services:
 
 volumes:
   rabbitmq_data:
-    name: hello-world-rabbitmq-data
   azurite_data:
-    name: hello-world-azurite-data
 
 networks:
   hello-world-net:
-    name: hello-world-net
+    name: ${HELLO_WORLD_NETWORK:-hello-world-net}
     driver: bridge

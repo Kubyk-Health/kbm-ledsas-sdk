@@ -97,6 +97,11 @@ class Transport(ABC):
     6. await transport.stop()
     """
 
+    #: A successful reply larger than this many bytes (serialized) is sent,
+    #: with one WARNING that names the documented reply limit (see
+    #: ``runtime.limits``); None: no such warning.
+    reply_size_warn_bytes: "int | None" = None
+
     @abstractmethod
     async def start(self) -> None:
         """

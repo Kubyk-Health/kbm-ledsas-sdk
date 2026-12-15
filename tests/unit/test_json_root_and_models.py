@@ -147,9 +147,11 @@ class TestJsonRoot:
         assert getattr(info.value, NON_RETRYABLE_MARKER) == (
             f"blob content is JSON but its root is {kind}, not an object or an array"
         )
-        assert [r.getMessage() for r in records if r.levelno >= logging.ERROR] == [
+        # handler layer's.
+        assert [r.getMessage() for r in records if r.levelno == logging.WARNING] == [
             f"Blob content is JSON but its root is {kind}, not an object or an array"
         ]
+        assert not [r for r in records if r.levelno >= logging.ERROR]
 
     @pytest.mark.parametrize("content", [b'{"a": 1}', b"[1, 2]"])
     @pytest.mark.parametrize("impl", ["direct", "mock"])

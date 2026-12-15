@@ -6,7 +6,7 @@ envelope to the service's command exchange, waits for the response on a
 reply exchange it owns, and prints the greeting.
 
 It deliberately uses **aio-pika directly** — NOT the LEDSAS SDK. The SDK is
-the service/handler side; a caller (orchestrator, test rig, this script)
+the service/handler side; a caller (another service, a test rig, this script)
 just speaks AMQP. aio-pika is already a transitive dependency of the SDK,
 so no extra install is needed in the dev venv.
 
@@ -19,7 +19,9 @@ matched on ``correlation_id``; the script deletes its reply queue and
 exchange when it exits (Ctrl+C and SIGTERM included). Should the process be
 killed outright, the broker deletes the queue ``--timeout`` + 60 s after its
 last use, and the exchange with it. The command expires after
-``--timeout``: a service that starts later never runs it.
+``--timeout``, counted from the publish (a retry does not reset it): the
+broker then moves it to the service's dead-letter queue instead of
+delivering it, and a replay from there can still run it later.
 
 Usage::
 
@@ -35,14 +37,22 @@ Environment (read from process env; see ../.env.example):
     KBM_LEDSAS_SERVICE_NAME   (default hello-world)
     KBM_LEDSAS_TENANT         (default unset — no tenant)
     KBM_LEDSAS_RABBITMQ_URL   (default amqp://guest:guest@127.0.0.1:5672/; the
-                              broker used is printed at the start, password
-                              masked)
+                              broker used is printed at the start, user name
+                              and password masked)
+
+Write the user name and password percent-encoded where a character has a
+meaning in a URL (``@`` as ``%40``, ``/`` as ``%2F``, ``#`` as ``%23``,
+``?`` as ``%3F``, ``%`` as ``%25``): a URL that cannot be read safely is
+refused before connecting, and no message ever quotes the user name or
+password.
 
 Every failure prints one ``error:`` line: an invalid broker URL, a broker
 that cannot be reached or does not answer, refused credentials, a service
-that has not started (no command exchange), no reply in time, or an error
-reply (``error: <code>: <message>``). ``--timeout`` bounds the whole run,
-the connection attempt included.
+that has not started (no command exchange) or is not running (nothing
+consumes its command queue for 5 s: the script stops then instead of
+waiting for ``--timeout``),
+no reply in time, or an error reply (``error: <code>: <message>``).
+``--timeout`` bounds the whole run, the connection attempt included.
 
 Exit codes: 0 = greeting received; 1 = timeout / error / error reply;
 2 = invalid arguments; 130 = interrupted (Ctrl+C); 143 = terminated
@@ -72,9 +82,14 @@ from urllib.parse import urlsplit
 DEFAULT_SERVICE_NAME = "hello-world"
 DEFAULT_RABBITMQ_URL = "amqp://guest:guest@127.0.0.1:5672/"
 # The service sends one reply per command, after its last attempt, so the
-# wait must cover the retries: with the SDK defaults (3 retries, 7-10 s of
-# backoff) 30 s covers a handler that fails fast on every attempt.
-DEFAULT_TIMEOUT_S = 30.0
+# wait (also the command's expiration, which a retry does not reset) must
+# cover the retries: with the SDK defaults (3 retries, 7-10 s of backoff)
+# 60 s covers a handler that fails on every attempt, also when each attempt
+# waits 8-10 s for storage that refuses the connection (about 40-50 s in
+# all). A storage host that stops resolving takes about 100 s and one that
+# does not answer about 3 minutes: pass a larger --timeout for those (for
+# example 240), or the command is dead-lettered between two attempts.
+DEFAULT_TIMEOUT_S = 60.0
 MAX_TIMEOUT_S = 86400.0
 # The broker deletes a reply queue unused for this long after the wait (a
 # backstop for a process killed before its own cleanup).
@@ -83,6 +98,11 @@ REPLY_QUEUE_GRACE_S = 60
 # unreachable or firewalled host otherwise waits for the operating system's
 # own timeout.
 CONNECT_TIMEOUT_S = 10.0
+# A service that has just declared its queue may not consume yet (started a
+# moment before this script): the consumer count is read again for up to this
+# long, every CONSUMER_POLL_S, before the run stops (within --timeout).
+CONSUMER_GRACE_S = 5.0
+CONSUMER_POLL_S = 0.5
 
 
 class SendError(Exception):
@@ -199,18 +219,62 @@ def build_command_message(
     }
 
 
+# How to write a user name or password that holds a character with a meaning
+# in a URL. Part of every refusal of such a URL.
+PERCENT_ENCODE_HINT = (
+    "percent-encode the user name and password in it ('@' -> %40, '/' -> %2F, "
+    "'#' -> %23, '?' -> %3F, '%' -> %25, '\\' -> %5C), for example with "
+    "urllib.parse.quote(password, safe='')"
+)
+
+
+def _split_url(url: str) -> tuple[str, str, str]:
+    """``(scheme, credentials, rest)``: the credentials are everything between
+    ``://`` and the LAST ``@`` of the whole URL (``""`` without an ``@``),
+    the rest is what follows that ``@`` (host, port, virtual host, query).
+    Read as text, so it never fails and never depends on a URL parser."""
+    scheme, _, after = url.partition("://")
+    credentials, at, rest = after.rpartition("@")
+    return scheme, (credentials + at), rest
+
+
 def broker_url_problem(url: str) -> str | None:
     """Why ``url`` cannot name a broker (``None`` when it can): the scheme must
-    be ``amqp://`` or ``amqps://``, a host must follow it, and a port is 1 to
-    65535. Checked before connecting; the text never repeats the URL."""
+    be ``amqp://`` or ``amqps://``, a host must follow it, a port is 1 to
+    65535, and the user name and password must be percent-encoded where a
+    character has a meaning in a URL. Checked before connecting. Every text
+    is fixed: none repeats the URL or a URL parser's own error text (which
+    can quote part of the password)."""
+    scheme, sep, rest = url.partition("://")
+    if not sep or scheme.lower() not in ("amqp", "amqps"):
+        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps:// (any letter case)"
+    # The host part ends at the first "/", "?" or "#". An "@" after it means a
+    # password with one of these characters written unencoded: part of the
+    # password would be read as the host (the URL is ambiguous).
+    cut = re.search(r"[/?#]", rest)
+    authority, tail = (rest[: cut.start()], rest[cut.start() :]) if cut else (rest, "")
+    if "@" in tail:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL cannot be read safely: it holds an '@' after a "
+            "'/', '?' or '#', as a password with one of these characters written "
+            "unencoded does; " + PERCENT_ENCODE_HINT
+        )
+    userinfo, _, hostport = authority.rpartition("@")
+    if "@" in userinfo or "\\" in authority:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL cannot be read safely: its user name, password "
+            "or host holds an unencoded '@' or '\\'; " + PERCENT_ENCODE_HINT
+        )
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(f"{scheme.lower()}://{hostport}")
         host = parts.hostname
         port = parts.port  # raises ValueError for a port that is not a number
-    except ValueError as e:
-        return f"KBM_LEDSAS_RABBITMQ_URL is not a valid URL ({e})"
-    if parts.scheme not in ("amqp", "amqps"):
-        return "KBM_LEDSAS_RABBITMQ_URL must start with amqp:// or amqps://"
+    except ValueError:
+        return (
+            "KBM_LEDSAS_RABBITMQ_URL has a host or port that cannot be read "
+            "(amqp://user:password@host:5672/; a port is 1 to 65535, an IPv6 "
+            "address goes in [ ])"
+        )
     if not host:
         return "KBM_LEDSAS_RABBITMQ_URL names no host (amqp://user:password@host:5672/)"
     if port is not None and not 1 <= port <= 65535:
@@ -219,18 +283,44 @@ def broker_url_problem(url: str) -> str | None:
 
 
 def mask_url(url: str) -> str:
-    """``url`` with its password (and anything after ``?``) replaced by ``***``."""
-    try:
-        parts = urlsplit(url)
-    except ValueError:
+    """``url`` as it may be printed: the credentials (everything between
+    ``://`` and the last ``@``) replaced by ``***:***``, and anything after a
+    ``?`` or ``#`` by ``***``. Read as text, as the SDK masks broker URLs, so
+    no URL parser decides where the password ends."""
+    scheme, credentials, rest = _split_url(url)
+    if not scheme or "://" not in url:
         return "***"
-    netloc = parts.netloc
-    if "@" in netloc:
-        userinfo, _, hostport = netloc.rpartition("@")
-        user = userinfo.split(":", 1)[0]
-        netloc = f"{user}:***@{hostport}" if ":" in userinfo else f"{user}@{hostport}"
-    query = "?***" if parts.query else ""
-    return f"{parts.scheme}://{netloc}{parts.path}{query}"
+    cut = re.search(r"[?#]", rest)
+    tail = "?***" if cut else ""
+    rest = rest[: cut.start()] if cut else rest
+    return f"{scheme}://{'***:***@' if credentials else ''}{rest}{tail}"
+
+
+def credential_pieces(url: str) -> list[str]:
+    """The credentials of ``url`` (see ``_split_url``), written and
+    percent-decoded, and each piece of them between ``:``, ``@``, ``/``,
+    ``?``, ``#``, ``\\`` and ``%`` of two characters or more: the texts a
+    message must never carry."""
+    from urllib.parse import unquote
+
+    credentials = _split_url(url)[1].removesuffix("@")
+    pieces: set[str] = set()
+    for text in (credentials, unquote(credentials)):
+        if len(text) >= 2:
+            pieces.add(text)
+        pieces.update(p for p in re.split(r"[:@/?#\\%]", text) if len(p) >= 2)
+    return sorted(pieces, key=len, reverse=True)
+
+
+def printable(value: Any) -> str:
+    """``value`` as one line of plain text: whitespace runs become one space
+    and every other control character (a terminal escape sequence, for
+    example) is shown escaped (``\\x1b``), so a reply cannot drive the
+    terminal."""
+    text = " ".join(str(value).split())
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
 
 
 class Env:
@@ -246,6 +336,11 @@ class Env:
     @property
     def command_exchange(self) -> str:
         return build_command_exchange_name(self.tenant, self.service_name)
+
+    @property
+    def command_queue(self) -> str:
+        """The service's command queue: ``queue.`` instead of ``cmd.``."""
+        return "queue." + self.command_exchange.removeprefix("cmd.")
 
 
 # ---------------------------------------------------------------------------
@@ -287,9 +382,24 @@ async def _publish_and_wait(
             "KBM_LEDSAS_RABBITMQ_URL"
         ) from None
     except (aio_pika.exceptions.AMQPConnectionError, OSError, TimeoutError) as e:
-        # Not running, wrong host or port, unknown virtual host, ... (the
-        # class only: the library's text may quote the URL).
+        # Not running, wrong host or port, ... (the class only: the
+        # library's text may quote the URL).
         raise SendError(f"cannot connect to the broker at {broker} ({type(e).__name__})") from None
+    except aio_pika.exceptions.AMQPError as e:
+        # The broker closed the connection during the handshake (the
+        # library's text is a raw frame description).
+        raise SendError(
+            f"the broker at {broker} closed the connection during the handshake "
+            f"({type(e).__name__}): most often a virtual host that does not exist, "
+            "or a user without access to it; check KBM_LEDSAS_RABBITMQ_URL"
+        ) from None
+    except Exception as e:
+        # Anything else the client library raises for the URL (its text may
+        # quote part of it): the class only.
+        raise SendError(
+            f"cannot connect to the broker at {broker} ({type(e).__name__}); "
+            "check KBM_LEDSAS_RABBITMQ_URL"
+        ) from None
     if progress is not None:
         progress["connected"] = True
     try:
@@ -306,6 +416,37 @@ async def _publish_and_wait(
                 "service first (python main.py), and check KBM_LEDSAS_SERVICE_NAME "
                 "and KBM_LEDSAS_TENANT"
             ) from None
+        # A stopped service leaves its exchange and queue on the broker: stop when
+        # nothing consumes the queue for CONSUMER_GRACE_S, instead of waiting
+        # --timeout. The grace covers a service started a moment before.
+        # Each look runs on a channel of its own: a missing queue closes the
+        # channel it is looked up on.
+        loop = asyncio.get_running_loop()
+        give_up = loop.time() + CONSUMER_GRACE_S
+        while True:
+            check = await connection.channel()
+            try:
+                queue = await check.declare_queue(env.command_queue, passive=True)
+                consumers = queue.declaration_result.consumer_count
+                missing = False
+            except aio_pika.exceptions.ChannelNotFoundEntity:
+                consumers, missing = 0, True
+            finally:
+                if not check.is_closed:
+                    await check.close()
+            if consumers:
+                break
+            if loop.time() >= give_up:
+                if missing:
+                    raise SendError(
+                        f"the queue {env.command_queue} does not exist: start the service "
+                        "first (python main.py)"
+                    )
+                raise SendError(
+                    f"the service is not running (nothing consumes {env.command_queue}): "
+                    "start it first (python main.py)"
+                )
+            await asyncio.sleep(CONSUMER_POLL_S)
 
         rx = None
         rq = None
@@ -348,13 +489,17 @@ async def _publish_and_wait(
 
             # Consume before publishing, so a fast reply cannot be missed.
             consumer_tag = await rq.consume(on_message)
+            # Said only now: connected, the service's exchange found, the
+            # reply queue ready.
+            print(f"Publishing SayHello, waiting <= {timeout:.0f}s for response ...", flush=True)
             await cmd_ex.publish(
                 aio_pika.Message(
                     body=json.dumps(message).encode("utf-8"),
                     content_type="application/json",
                     delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                    # A command not taken within the wait expires: a service
-                    # that starts later never runs it for a caller gone.
+                    # A command not run within the wait expires (a retry
+                    # does not reset it): the broker dead-letters it rather
+                    # than run it later for a caller gone.
                     expiration=timeout,
                 ),
                 routing_key="command",
@@ -384,10 +529,18 @@ async def _publish_and_wait(
 
 
 def _error_line(error: BaseException, env: Env) -> str:
-    """One line for a failed run (the broker URL is never echoed)."""
+    """One line for a failed run. The broker URL is never echoed, and an
+    error text that quotes any piece of its user name or password is left
+    out (the class is still named)."""
     if isinstance(error, SendError):
         return f"error: {error}"
-    text = " ".join(str(error).split()).replace(env.rabbitmq_url, mask_url(env.rabbitmq_url))
+    raw = str(error)
+    text = printable(raw)
+    # Checked on the raw text and on the printed form (escaping can split a piece).
+    if "://" in raw or any(
+        piece in form for piece in credential_pieces(env.rabbitmq_url) for form in (raw, text)
+    ):
+        text = "details left out: they may quote KBM_LEDSAS_RABBITMQ_URL"
     return f"error: publish/receive failed: {type(error).__name__}: {text or 'no details'}"
 
 
@@ -409,7 +562,11 @@ async def _run(args: argparse.Namespace) -> int:
     print(f"Service:      {env.service_name} (tenant={env.tenant})")
     print(f"Cmd exchange: {env.command_exchange}")
     print(f"Idempotency:  {idempotency_key} (pass --idempotency-key to resend this request)")
-    print(f"Reply to:     {reply_exchange} (queue {reply_queue}; deleted when the run ends)")
+    # flush: the lines above come before any error line, also when stdout is a pipe.
+    print(
+        f"Reply to:     {reply_exchange} (queue {reply_queue}; deleted when the run ends)",
+        flush=True,
+    )
 
     message = build_command_message(
         reply_to=reply_exchange,
@@ -418,7 +575,6 @@ async def _run(args: argparse.Namespace) -> int:
         correlation_id=correlation_id,
     )
 
-    print(f"Publishing SayHello, waiting <= {args.timeout:.0f}s for response ...")
     progress = {"connected": False}
     try:
         # --timeout bounds everything: the connection attempt, the lookup of
@@ -445,7 +601,8 @@ async def _run(args: argparse.Namespace) -> int:
             return 1
         print(
             f"error: no response within {args.timeout:.0f}s "
-            "(is the service running and consuming?)",
+            "(is the service running and consuming? The command expired with the wait: "
+            "if it was still being retried, it is in the service's dead-letter queue)",
             file=sys.stderr,
         )
         return 1
@@ -453,17 +610,18 @@ async def _run(args: argparse.Namespace) -> int:
         print(_error_line(e, env), file=sys.stderr)
         return 1
 
+    # The reply's texts are printed escaped (printable): a reply cannot send
+    # escape sequences to the terminal.
     payload = response.get("payload")
     error = reply_error(payload)
     if error is not None:
-        text = " ".join(str(error["message"]).split())
-        print(f"error: {error['code']}: {text}", file=sys.stderr)
+        print(f"error: {printable(error['code'])}: {printable(error['message'])}", file=sys.stderr)
         return 1
     if not isinstance(payload, dict) or not payload.get("greeting"):
-        print(f"error: the reply carries no greeting: {payload!r}", file=sys.stderr)
+        print(f"error: the reply carries no greeting: {printable(repr(payload))}", file=sys.stderr)
         return 1
     print("\n=== Response ===")
-    print(f"greeting: {payload['greeting']}")
+    print(f"greeting: {printable(payload['greeting'])}")
     return 0
 
 
@@ -485,7 +643,9 @@ def build_parser() -> argparse.ArgumentParser:
             "Seconds to wait for the response (default %(default)s). The one reply "
             "comes after the last attempt: allow the handler's run time times "
             "(KBM_LEDSAS_MAX_RETRIES + 1) plus the retry backoff (7 to 10 s with the "
-            "default 3 retries); at least 30 s with the SDK defaults."
+            "default 3 retries); at least 60 s with the SDK defaults. The command "
+            "expires after the same time, also while it is being retried: raise it "
+            "(for example to 240) when storage may be unreachable for minutes."
         ),
     )
     parser.add_argument(

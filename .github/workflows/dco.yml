@@ -16,6 +16,7 @@ permissions:
 jobs:
   dco-check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,7 +31,9 @@ jobs:
           missing=0
           for sha in $(git rev-list --no-merges "$BASE".."$HEAD"); do
             author="$(git show -s --format='%an <%ae>' "$sha")"
-            if ! git show -s --format='%(trailers:key=Signed-off-by)' "$sha" | grep -Fqx "Signed-off-by: $author"; then
+            # Read first, then match: a pipe into grep -q can fail under pipefail.
+            trailers="$(git show -s --format='%(trailers:key=Signed-off-by)' "$sha")"
+            if ! grep -Fqx "Signed-off-by: $author" <<<"$trailers"; then
               echo "::error::commit $sha is missing a Signed-off-by trailer for its author ($author)"
               missing=1
             fi

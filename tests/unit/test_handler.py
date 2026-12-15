@@ -41,7 +41,7 @@ def sample_envelope():
         sent_at=datetime.now(UTC),
         deadline=datetime.now(UTC) + timedelta(seconds=30),
         trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        reply_to="resp.dev.orchestrator.v1",
+        reply_to="resp.dev.caller.v1",
     )
 
 
@@ -324,7 +324,7 @@ class TestHandlerDeadlineChecking:
             sent_at=datetime.now(UTC),
             deadline=datetime.now(UTC) + timedelta(seconds=30),
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
         command = Command(envelope=envelope, payload={})
         ctx = ExecutionContext(transport=mock_transport, envelope=envelope, payload={})
@@ -364,7 +364,7 @@ class TestHandlerDeadlineChecking:
             sent_at=datetime.now(UTC) - timedelta(seconds=60),
             deadline=datetime.now(UTC) - timedelta(seconds=10),
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
         command = Command(envelope=envelope, payload={})
         ctx = ExecutionContext(transport=mock_transport, envelope=envelope, payload={})
@@ -397,7 +397,7 @@ class TestHandlerDeadlineChecking:
             sent_at=datetime.now(UTC),
             deadline=None,
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
         command = Command(envelope=envelope, payload={})
         ctx = ExecutionContext(transport=mock_transport, envelope=envelope, payload={})

@@ -3,7 +3,9 @@ Consumes LEDSAS commands from RabbitMQ.
 """
 
 import asyncio
+import hashlib
 import json
+import logging
 import re
 import time
 from collections import OrderedDict, deque
@@ -22,12 +24,50 @@ from pydantic import ValidationError
 
 from kbm_ledsas_sdk.models.envelope import Envelope
 from kbm_ledsas_sdk.models.messages import Command
+from kbm_ledsas_sdk.runtime.limits import MESSAGE_MAX_BYTES, over_limit_text
+from kbm_ledsas_sdk.runtime.limits import limit as size_limit
 from kbm_ledsas_sdk.transport.base import DeliveryLost
-from kbm_ledsas_sdk.utils.amqp_text import shown as shown_text
-from kbm_ledsas_sdk.utils.amqp_text import undecodable_properties
+from kbm_ledsas_sdk.utils.amqp_text import (
+    MAX_HEADER_NESTING_DEPTH,
+    deep_headers,
+    named,
+    over_deep_headers,
+    undecodable_properties,
+    undecodable_values,
+)
+from kbm_ledsas_sdk.utils.amqp_text import (
+    shown as shown_text,
+)
 from kbm_ledsas_sdk.utils.logging import _command_fields, masked_logger
 
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
+
+# The AMQP ``reply_to`` message property is not where a reply goes: only
+# the envelope's ``reply_to`` is. One WARNING per process for a command that
+# sets the property to something else.
+_amqp_reply_to_warned = False
+
+
+def _warn_amqp_reply_to_once(message: Any, command: Any) -> None:
+    """One WARNING per process when a command's AMQP ``reply_to``
+    property is set and differs from its envelope's ``reply_to`` (the
+    property is ignored; a sender that relies on it gets no reply there).
+    Neither value is logged."""
+    global _amqp_reply_to_warned
+    if _amqp_reply_to_warned:
+        return
+    prop = getattr(message, "reply_to", None)
+    if not isinstance(prop, str) or not prop or prop == command.envelope.reply_to:
+        return
+    _amqp_reply_to_warned = True
+    logger.warning(
+        "A command sets the AMQP reply_to message property, which the SDK "
+        "does not use: the reply goes only to the envelope's reply_to (or "
+        "nowhere when the envelope has none). Set envelope.reply_to in the "
+        "message body. Logged once per process.",
+        extra=_command_fields(command.envelope),
+    )
+
 
 T = TypeVar("T")
 
@@ -196,8 +236,8 @@ class BrokerShutdownGuard:
 
     def __init__(self, step_timeout: float = 5.0) -> None:
         self.step_timeout = step_timeout
-        self.stopping = False
-        self.broker_unreachable = False
+        self.stopping: bool = False
+        self.broker_unreachable: bool = False
         self.cause: BaseException | None = None
         self._stopping_signal: asyncio.Future[None] | None = None
 
@@ -425,6 +465,55 @@ def _refuse_non_command_envelope(data: Any) -> None:
     raise _RejectOnArrivalError
 
 
+# Said (one WARNING per command, not per delivery: see
+# AMQPConsumer._warn_non_standard_once) for a command body that is not standard
+# JSON (RFC 8259) but that earlier releases processed: an object with a
+# duplicate key (only its last value is kept, so a component that keeps the
+# first one reads another command) or a NaN / Infinity number. The command
+# is processed as before; a future release dead-letters it on arrival. The
+# text names no key and no value.
+NON_STANDARD_JSON_WARNING_TEXT = (
+    "The command received is not standard JSON: %s. It is processed as "
+    "earlier releases processed it; a future release of the SDK refuses it "
+    "(dead-lettered on arrival). Send unique keys and finite numbers."
+)
+_DUPLICATE_KEY_TEXT = "an object holds a duplicate key (only its last value is kept)"
+_NON_FINITE_TEXT = "it holds NaN or Infinity, which JSON does not have"
+
+
+class _NonStandardJson:
+    """The ``json.loads`` hooks that note what makes a body non-standard
+    JSON, parsing it exactly as the plain call does (the last value of a
+    duplicate key is kept; NaN / Infinity become floats). The duplicate
+    check costs one Python call per object: about 30% on a body of
+    ordinary records, up to about 2.5x on a body made of empty objects
+    (where the nesting walk below already costs more)."""
+
+    __slots__ = ("duplicate_key", "non_finite")
+
+    def __init__(self) -> None:
+        self.duplicate_key = False
+        self.non_finite = False
+
+    def object_pairs(self, pairs: "list[tuple[str, Any]]") -> "dict[str, Any]":
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            self.duplicate_key = True
+        return obj
+
+    def constant(self, name: str) -> float:
+        self.non_finite = True
+        return float(name)
+
+    def problems(self) -> "list[str]":
+        found = []
+        if self.duplicate_key:
+            found.append(_DUPLICATE_KEY_TEXT)
+        if self.non_finite:
+            found.append(_NON_FINITE_TEXT)
+        return found
+
+
 def _delivery_fields(message: Any) -> dict[str, Any]:
     """Log fields that identify a delivery whose body cannot be used.
 
@@ -509,6 +598,22 @@ class AMQPConsumer:
     # note_channel_closed), oldest first, at most _ACK_TIMED_OUT_KEPT.
     _ack_timed_out: "OrderedDict[str, None] | None" = None
     _ACK_TIMED_OUT_KEPT = 10_000
+    # The commands already warned about as not standard JSON (see
+    # _warn_non_standard_once): message_id plus a digest of the body, so a
+    # redelivery of the same command (a retry, a delivery the broker took
+    # back) is not warned about again, while another command that reuses
+    # the message_id with another body is. Least recently warned first out,
+    # at most _NON_STANDARD_WARNED_KEPT (a key evicted after that many
+    # other such commands is warned about again).
+    _non_standard_warned: "OrderedDict[tuple[str, bytes], None] | None" = None
+    _NON_STANDARD_WARNED_KEPT = 10_000
+    # The deliveries already warned about for a header nested past the
+    # documented limit: the AMQP message_id plus the body's length and first
+    # 256 bytes (the header check runs before the body is read or its size
+    # checked), so a retry or another
+    # delivery of the same message is not warned about again. Bounded like
+    # _non_standard_warned.
+    _deep_headers_warned: "OrderedDict[tuple[str, int, bytes], None] | None" = None
     # Closes of the consumer channel by the broker at its consumer_timeout.
     consumer_timeout_closes: int = 0
     # The identity fields (see _command_fields) of each command held in
@@ -551,7 +656,7 @@ class AMQPConsumer:
         """
         self.queue = queue
         self.prefetch_count = prefetch_count
-        self.max_pending = max(prefetch_count * max_pending_multiplier, prefetch_count)
+        self.max_pending: int = max(prefetch_count * max_pending_multiplier, prefetch_count)
         self.max_payload_bytes = max_payload_bytes
         self._shutdown_guard = shutdown_guard
 
@@ -613,7 +718,7 @@ class AMQPConsumer:
 
         # True once stop_consuming() had the broker confirm the cancel:
         # stop() then does not send it again.
-        self.consuming_stopped = False
+        self.consuming_stopped: bool = False
 
     async def start(self) -> None:
         """
@@ -707,6 +812,20 @@ class AMQPConsumer:
                 except Exception as e:
                     if guard is not None and guard.stopping and is_broker_unreachable(e):
                         guard.mark_unreachable(e)
+                        # Said at INFO (the "no longer receives" line is
+                        # not logged in this case); the error itself stays
+                        # at DEBUG. Names no part of the broker URL.
+                        if isinstance(e, asyncio.TimeoutError) and timeout is not None:
+                            why = f"the broker did not answer within {timeout:g} s"
+                        else:
+                            why = "the broker could not be reached"
+                        logger.info(
+                            "AMQP consumer cancel not confirmed (%s); the "
+                            "broker stops delivering to this service when the "
+                            "connection closes",
+                            why,
+                            extra={"pending_messages": len(self.pending_messages)},
+                        )
                     logger.debug(
                         "Cancel of the AMQP consumer not confirmed",
                         exc_info=True,
@@ -898,6 +1017,55 @@ class AMQPConsumer:
         del self._ack_timed_out[message_id]
         return True
 
+    def _first_deep_headers_warning(self, message: AbstractIncomingMessage) -> bool:
+        """True the first time this process sees this message (its AMQP
+        message_id and body) with a header nested past the documented
+        limit; False for its retries and redeliveries. Bounded (see
+        ``_NON_STANDARD_WARNED_KEPT``)."""
+        body = message.body if isinstance(message.body, (bytes, bytearray)) else b""
+        message_id = message.message_id if isinstance(message.message_id, str) else ""
+        # Cheap, before the body's size is checked: the length and the
+        # first 256 bytes (they hold the envelope's own ids), not a digest.
+        key = (message_id, len(body), bytes(body[:256]))
+        warned = self._deep_headers_warned
+        if warned is None:
+            warned = self._deep_headers_warned = OrderedDict()
+        if key in warned:
+            warned.move_to_end(key)
+            return False
+        while len(warned) >= self._NON_STANDARD_WARNED_KEPT:
+            warned.popitem(last=False)
+        warned[key] = None
+        return True
+
+    def _warn_non_standard_once(
+        self, message: AbstractIncomingMessage, command: Command, problems: "list[str]"
+    ) -> None:
+        """The WARNING for a command body that is not standard JSON, once
+        per command: a later delivery of the same command (same message_id,
+        same body: a retry, or a delivery the broker took back and delivered
+        again) is not warned about again in this process. Bounded (see
+        ``_NON_STANDARD_WARNED_KEPT``)."""
+        body = message.body if isinstance(message.body, (bytes, bytearray)) else b""
+        key = (
+            command.envelope.message_id,
+            hashlib.blake2b(bytes(body), digest_size=16).digest(),
+        )
+        warned = self._non_standard_warned
+        if warned is None:
+            warned = self._non_standard_warned = OrderedDict()
+        if key in warned:
+            warned.move_to_end(key)
+            return
+        while len(warned) >= self._NON_STANDARD_WARNED_KEPT:
+            warned.popitem(last=False)
+        warned[key] = None
+        logger.warning(
+            NON_STANDARD_JSON_WARNING_TEXT,
+            "; ".join(problems),
+            extra={**_delivery_fields(message), **_command_fields(command.envelope)},
+        )
+
     def _hold(self, message_id: str, message: AbstractIncomingMessage, envelope: Any) -> None:
         """Keep ``message`` as the pending delivery of the command
         ``message_id`` and remember the command's identity fields."""
@@ -906,7 +1074,7 @@ class AMQPConsumer:
             self._held_ids = {}
         self._held_ids[message_id] = _command_fields(envelope)
 
-    def command_fields(self, message_id: str) -> dict:
+    def command_fields(self, message_id: str) -> dict[str, Any]:
         """The identity fields of the command ``message_id`` held here
         (``correlation_id``, ``message_id``, ``command_name``, ``trace_id``,
         ``idempotency_key`` and, when set, ``job_id``; see
@@ -940,17 +1108,69 @@ class AMQPConsumer:
             # (see utils.amqp_text) so the frame does not stop the
             # consumer; the message is unusable as sent, so it is
             # dead-lettered once (by its delivery, whatever its ids).
+            # The names in these records come from the sender: at most
+            # five per record (then "and N more"), escaped (see
+            # utils.amqp_text.named / shown), and never a value.
             undecodable = undecodable_properties(message)
             if undecodable:
+                text, names = named(undecodable)
                 logger.warning(
                     "AMQP message property %s is not valid UTF-8; dead-lettering",
-                    ", ".join(undecodable),
+                    text,
                     extra={
-                        "undecodable_properties": undecodable,
+                        "undecodable_properties": names,
+                        "undecodable_count": len(undecodable),
                         **_delivery_fields(message),
                     },
                 )
                 raise _RejectOnArrivalError
+            # A header whose value nests tables or arrays too deeply to
+            # decode, or a property or header value that cannot be decoded
+            # as sent (see utils.amqp_text; each used to drop the connection
+            # on every delivery, or leave the delivery unacknowledged): the
+            # frame decoded with a marker in its place, so the message is
+            # dead-lettered once, by its delivery, naming the header or
+            # property and never its value.
+            over_deep = over_deep_headers(message)
+            unreadable = undecodable_values(message)
+            if over_deep or unreadable:
+                parts = []
+                fields: dict[str, Any] = {}
+                if over_deep:
+                    text, names = named(over_deep)
+                    parts.append(f"AMQP message header {text} is nested too deeply to decode")
+                    fields.update(over_deep_headers=names, over_deep_count=len(over_deep))
+                if unreadable:
+                    text, names = named(unreadable)
+                    parts.append(f"AMQP message {text} cannot be decoded")
+                    fields.update(undecodable_values=names, undecodable_count=len(unreadable))
+                logger.error(
+                    "%s; dead-lettering",
+                    "; ".join(parts),
+                    extra={**fields, **_delivery_fields(message)},
+                )
+                raise _RejectOnArrivalError
+            # Deeper than the documented limit, but decoded (such messages
+            # were processed before): processed, with one WARNING per
+            # message (not again for its retries and redeliveries); a
+            # future release dead-letters them.
+            deep = deep_headers(message)
+            if deep and self._first_deep_headers_warning(message):
+                text, names = named(deep)
+                logger.warning(
+                    "AMQP message header %s is nested more than %d levels deep. "
+                    "The command is processed; a future release dead-letters "
+                    "such a message. Nest header values at most %d levels deep.",
+                    text,
+                    MAX_HEADER_NESTING_DEPTH,
+                    MAX_HEADER_NESTING_DEPTH,
+                    extra={
+                        "deep_headers": names,
+                        "deep_headers_count": len(deep),
+                        "max_header_nesting_depth": MAX_HEADER_NESTING_DEPTH,
+                        **_delivery_fields(message),
+                    },
+                )
 
             # Payload size limit. Large payloads should travel
             # via blob storage, not the AMQP body. Reject oversize
@@ -966,6 +1186,20 @@ class AMQPConsumer:
                     extra=_delivery_fields(message),
                 )
                 raise _RejectOnArrivalError
+            if len(message.body) > MESSAGE_MAX_BYTES:
+                # Accepted (within KBM_LEDSAS_MAX_PAYLOAD_BYTES), but above
+                # the documented message limit: one WARNING per message.
+                logger.warning(
+                    "%s",
+                    over_limit_text(
+                        "The command received", len(message.body), size_limit("message")
+                    ),
+                    extra={
+                        **_delivery_fields(message),
+                        "size_bytes": len(message.body),
+                        "limit_bytes": MESSAGE_MAX_BYTES,
+                    },
+                )
 
             # Deserialize message body to Command. Decoding, parsing, the
             # nesting check and the validation run on the event loop; a
@@ -973,8 +1207,13 @@ class AMQPConsumer:
             read_started = time.perf_counter()
             try:
                 body = message.body.decode("utf-8")
+                non_standard = _NonStandardJson()
                 try:
-                    data = json.loads(body)
+                    data = json.loads(
+                        body,
+                        object_pairs_hook=non_standard.object_pairs,
+                        parse_constant=non_standard.constant,
+                    )
                 except RecursionError:
                     # json.loads recurses on nested arrays/objects and, with
                     # the interpreter's default limits, gives up only far
@@ -1006,8 +1245,14 @@ class AMQPConsumer:
                 command = Command.model_validate(data)
             finally:
                 self._note_body_read(time.perf_counter() - read_started, len(message.body))
+            problems = non_standard.problems()
+            if problems:
+                # Processed as earlier releases did, with one WARNING per
+                # command (not per delivery: a retry does not repeat it).
+                self._warn_non_standard_once(message, command, problems)
 
             message_id = command.envelope.message_id
+            _warn_amqp_reply_to_once(message, command)
 
             # Duplicate-id guard. A second delivery with the message_id of a
             # command that is still in progress here (its handler running,

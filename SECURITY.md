@@ -7,8 +7,8 @@ release.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.3.x   | ✅        |
-| < 0.3   | ❌        |
+| The latest release | ✅ |
+| Any earlier release | ❌ (upgrade to the latest) |
 
 ## Reporting a Vulnerability
 

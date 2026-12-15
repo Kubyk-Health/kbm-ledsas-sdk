@@ -2,7 +2,7 @@
 Canonical registry of all SDK environment variables.
 
 Single source of truth for environment variable documentation. All
-customer-facing docs should be validated against this file to prevent drift.
+user-facing docs should be validated against this file to prevent drift.
 
 Usage:
     from kbm_ledsas_sdk.runtime.env_vars import ENV_VAR_REGISTRY, get_env_var
@@ -57,7 +57,7 @@ BOOLEAN_RULE = (
 )
 
 
-# Canonical registry of customer-facing SDK environment variables.
+# Canonical registry of the user-facing SDK environment variables.
 ENV_VAR_REGISTRY: list[EnvVarSpec] = [
     EnvVarSpec(
         name="KBM_LEDSAS_SERVICE_NAME",
@@ -359,8 +359,22 @@ def unknown_settings(
         if name in service_links:
             continue
         close = difflib.get_close_matches(name.upper(), candidates, n=1, cutoff=0.75)
+        if close and not _tails_alike(name.upper(), close[0]):
+            close = []
         found.append((name, close[0] if close else None))
     return sorted(found)
+
+
+def _tails_alike(name: str, candidate: str) -> bool:
+    """Whether the parts after ``KBM_LEDSAS_`` are more than half alike.
+    Every name shares the 11-character prefix, which alone lifts two short
+    names above the whole-name cutoff (``KBM_LEDSAS_CODE`` would be offered
+    ``KBM_LEDSAS_DEBUG``); a suggestion needs its own part to match too
+    (``PREFECH`` / ``PREFETCH`` 0.93, ``HEALT_PORT`` / ``HEALTH_PORT``
+    0.95)."""
+    tail = name[len(SETTINGS_PREFIX) :] if name.startswith(SETTINGS_PREFIX) else name
+    other = candidate[len(SETTINGS_PREFIX) :]
+    return difflib.SequenceMatcher(None, tail, other).ratio() > 0.5
 
 
 def describe_unknown_settings(found: "list[tuple[str, str | None]]") -> str:

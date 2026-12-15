@@ -25,6 +25,7 @@ import fractions
 import inspect
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -50,14 +51,24 @@ from ..models.errors import (
     DeadlineExceeded,
     Permanent,
     Retryable,
+    SDKError,
 )
 from ..models.messages import Command, Response
 
 # _command_fields: the identity of a command on every per-command record
 # (correlation_id, message_id, command_name, trace_id, idempotency_key and
 # job_id); imported from here by the service layer too.
-from ..utils.logging import _command_fields, mask_configured_secrets, masked_logger, redact_secrets
+from ..utils.logging import (
+    _command_fields,
+    bind_command_fields,
+    mask_configured_secrets,
+    masked_logger,
+    redact_secrets,
+    reset_command_fields,
+)
 from .context import ExecutionContext
+from .limits import limit as size_limit
+from .limits import over_limit_text
 
 # Type alias for handler functions (also the bound of ServiceApp.handler's
 # type variable). A handler is called with (ctx, payload) and returns a
@@ -72,7 +83,85 @@ HandlerFunc = Callable[[ExecutionContext, Any], Awaitable[dict[Any, Any] | None]
 # A handler's exception text is quoted by this logger's records (internal
 # message, error message, traceback): secrets in it are masked by default,
 # as in every SDK module's records.
-logger = masked_logger(__name__)
+logger: logging.Logger = masked_logger(__name__)
+
+
+def busy_executor_threads() -> int:
+    """How many worker threads of the running event loop's default executor
+    (the one ``asyncio.to_thread`` and ``loop.run_in_executor(None, ...)``
+    use) are running a work item; 0 when it cannot be told (no default
+    executor yet, another executor type, or a Python whose executor keeps
+    other internals). Work in such a thread cannot be cancelled: it keeps
+    running after the attempt that started it timed out, and the process
+    waits for it when it stops. Never raises."""
+    try:
+        loop = asyncio.get_running_loop()
+        executor = getattr(loop, "_default_executor", None)
+        threads = getattr(executor, "_threads", None)
+        idle = getattr(executor, "_idle_semaphore", None)
+        if not threads or idle is None:
+            return 0
+        idle_count = getattr(idle, "_value", None)
+        if type(idle_count) is not int:
+            return 0  # another layout: no count (never "every thread busy")
+        alive = sum(1 for thread in list(threads) if thread.is_alive())
+        return max(0, alive - idle_count)
+    except Exception:  # noqa: BLE001 - a diagnostic only
+        return 0
+
+
+# Said once per process and command name after a handler timed out while
+# worker threads of the default executor still run (see
+# busy_executor_threads), with their count. The threads are not named as the
+# handler's: any code of the process may have started them.
+RUNNING_THREADS_AFTER_TIMEOUT_TEXT = (
+    "%d thread(s) of the default executor still running after a handler "
+    "timeout: work started with asyncio.to_thread or loop.run_in_executor "
+    "cannot be cancelled, so a retry of the command may run while such work "
+    "goes on, and the service waits for it when it stops"
+)
+# The command names already warned (see RUNNING_THREADS_AFTER_TIMEOUT_TEXT).
+_RUNNING_THREADS_WARNED: "set[str]" = set()
+
+
+# The command names and versions already warned (once per process each)
+# for a result shaped like the SDK's error reply (see
+# _warn_error_shaped_result).
+_ERROR_SHAPED_RESULT_WARNED: "set[tuple[str, str]]" = set()
+# The keys of the "error" object of an error reply the SDK sends.
+_ERROR_REPLY_KEYS = frozenset({"code", "message", "retryable"})
+ERROR_SHAPED_RESULT_TEXT = (
+    'Handler for %s v%s returned a result whose "error" value has the '
+    "keys code, message and retryable, the shape of the SDK's error reply: "
+    "it is sent as a successful result, but a caller that tells an error "
+    "reply from a result by that shape takes it for a failure. Raise "
+    "errors.Permanent or errors.Retryable to reply an error, or name the "
+    "key otherwise"
+)
+
+
+def _warn_error_shaped_result(envelope: Envelope, result: Any) -> None:
+    """One WARNING per process for each command name and version whose
+    handler returned a result shaped like an error reply (an ``"error"``
+    dict holding ``code``, ``message`` and ``retryable``): it is sent as a
+    success, as in earlier releases. Names no value of the result."""
+    try:
+        error = result.get("error") if isinstance(result, dict) else None
+        shaped = isinstance(error, dict) and _ERROR_REPLY_KEYS <= error.keys()
+    except Exception:  # noqa: BLE001 - a dict subclass whose lookup fails: checked later
+        return
+    if not shaped:
+        return
+    key = (envelope.name, envelope.message_version)
+    if key in _ERROR_SHAPED_RESULT_WARNED:
+        return
+    _ERROR_SHAPED_RESULT_WARNED.add(key)
+    logger.warning(
+        ERROR_SHAPED_RESULT_TEXT,
+        envelope.name,
+        envelope.message_version,
+        extra=_command_fields(envelope),
+    )
 
 
 class HandlerOutcome(NamedTuple):
@@ -106,7 +195,7 @@ _COMMAND_NAME_PATTERN = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 _COMMAND_NAME_MAX_LENGTH = 64
 _MESSAGE_VERSION_PATTERN = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}")  # used with fullmatch
 
-# Default generic error messages for customer-facing responses
+# Default generic error messages for the responses callers receive
 # Used when generic_errors=True to hide internal error details from callers.
 # A reply is only sent once the SDK has finished with a command, so none of
 # these promise a further attempt: "Processing deadline exceeded" covers
@@ -883,6 +972,10 @@ class HandlerRegistry:
         self._handlers: dict[tuple[str, str], HandlerFunc] = {}
         self._generic_errors = generic_errors
         self.max_reply_bytes = max_reply_bytes
+        # A successful reply above this size (bytes, serialized) is sent
+        # with one WARNING naming the documented reply limit; None: none.
+        # ServiceApp sets it from the transport.
+        self.reply_size_warn_bytes: int | None = None
 
     def register(self, command_name: str, version: str, handler: HandlerFunc) -> None:
         """
@@ -902,6 +995,8 @@ class HandlerRegistry:
                 Such a handler could never be invoked: a command with that
                 name or version fails envelope validation and is
                 dead-lettered, so the SDK refuses it at registration.
+            errors.ArgumentTypeError: If ``handler`` is not callable (a
+                ``TypeError`` that is also a ``ValueError``).
             TypeError: If ``handler`` is not an ``async def`` function
                 (a plain ``def``, a lambda, or an async generator), or it
                 cannot be called with the two arguments the SDK passes
@@ -914,7 +1009,12 @@ class HandlerRegistry:
         _check_command_name_and_version(command_name, version)
         not_async = _not_async_reason(handler)
         if not_async is not None:
-            raise TypeError(
+            # Not callable at all: an argument of the wrong type, so
+            # ArgumentTypeError (a TypeError, as before, and a ValueError),
+            # as the health-check decorators raise for the same mistake.
+            # A callable that is not an 'async def' keeps the TypeError.
+            error_class = TypeError if callable(handler) else ArgumentTypeError
+            raise error_class(
                 f"Handler for {command_name} v{version} must be an async "
                 f"function ('async def'): {not_async}. The SDK awaits every "
                 f"handler; run blocking code inside it with "
@@ -1127,6 +1227,30 @@ class HandlerRegistry:
             if outcome.failed and outcome.retryable:
                 ...  # retry later
         """
+        # Every SDK record written while the handler runs (a blob call's
+        # included) carries the command's identity.
+        token = bind_command_fields(_command_fields(command.envelope))
+        try:
+            return await self._execute_with_outcome(
+                ctx,
+                command,
+                timeout_seconds,
+                final_attempt=final_attempt,
+                attempt=attempt,
+            )
+        finally:
+            reset_command_fields(token)
+
+    async def _execute_with_outcome(
+        self,
+        ctx: ExecutionContext,
+        command: Command,
+        timeout_seconds: int = 0,
+        *,
+        final_attempt: bool | None = None,
+        attempt: int | None = None,
+    ) -> HandlerOutcome:
+        """The body of :meth:`execute_with_outcome`."""
         envelope = command.envelope
         payload = command.payload
 
@@ -1248,6 +1372,14 @@ class HandlerRegistry:
                         **_attempt_fields(final_attempt, attempt),
                     },
                 )
+                busy = busy_executor_threads()
+                if busy and envelope.name not in _RUNNING_THREADS_WARNED:
+                    _RUNNING_THREADS_WARNED.add(envelope.name)
+                    logger.warning(
+                        RUNNING_THREADS_AFTER_TIMEOUT_TEXT,
+                        busy,
+                        extra={**_command_fields(envelope), "running_threads": busy},
+                    )
                 specific = f"Handler timed out after {_format_seconds(effective_timeout)}"
                 error_class = "Timeout"
             else:
@@ -1370,7 +1502,7 @@ class HandlerRegistry:
                 )
 
             # Any other uncaught exception - treat as retryable. Do NOT pass str(e)
-            # to the customer-facing message path: the exception's str
+            # to the caller-facing message path: the exception's str
             # repr often leaks internal field names
             # (KeyError("authorization_token") becomes
             # "'authorization_token'") that disclose handler state. The
@@ -1521,13 +1653,22 @@ class HandlerRegistry:
         attempt: int | None = None,
     ) -> HandlerOutcome:
         """Log an uncaught handler failure and build its retryable
-        ``UnexpectedError`` reply (the caller sees the generic message)."""
+        ``UnexpectedError`` reply. The caller sees the generic message,
+        except for an ``errors.SDKError`` that is not one of the classes
+        that steer retries (a bare ``SDKError``, a subclass of the
+        handler's own) and carries a ``user_message``: as for every SDK
+        error, that message always wins when set."""
         self._log_unexpected_error(error, envelope, internal_msg, final_attempt, attempt)
+        message = GENERIC_ERROR_MESSAGES["UnexpectedError"]
+        if isinstance(error, SDKError):
+            user_message = _safe_user_message(error)
+            if user_message is not None:
+                message = self._get_error_message("UnexpectedError", message, user_message)
         return self._error_outcome(
             envelope,
             {
                 "code": "UnexpectedError",
-                "message": GENERIC_ERROR_MESSAGES["UnexpectedError"],
+                "message": message,
                 "retryable": True,
             },
             error_class=type(error).__name__,
@@ -1610,6 +1751,7 @@ class HandlerRegistry:
         response_envelope = self._build_response_envelope(envelope)
         if result is None:
             result = {}
+        _warn_error_shaped_result(envelope, result)
         problem: str | None = None
         response: Response | None = None
         if inspect.isawaitable(result):
@@ -1714,6 +1856,20 @@ class HandlerRegistry:
                         f"in blob storage and return its reference"
                     )
                     response = None
+                if (
+                    response is not None
+                    and self.reply_size_warn_bytes
+                    and size > self.reply_size_warn_bytes
+                ):
+                    logger.warning(
+                        "%s",
+                        over_limit_text(f"The reply of {envelope.name}", size, size_limit("reply")),
+                        extra={
+                            **_command_fields(envelope),
+                            "size_bytes": size,
+                            "limit_bytes": self.reply_size_warn_bytes,
+                        },
+                    )
         if response is not None:
             # The JSON form just checked becomes the payload (already
             # JSON-native, so serializing it again gives the same body).

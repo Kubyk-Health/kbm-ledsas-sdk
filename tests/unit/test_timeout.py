@@ -46,7 +46,7 @@ def create_command(deadline=None):
         sent_at=datetime.now(UTC),
         deadline=deadline,
         trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-        reply_to="resp.dev.orchestrator.v1",
+        reply_to="resp.dev.caller.v1",
     )
     return Command(envelope=envelope, payload={"input": "test"})
 
@@ -106,7 +106,7 @@ class TestCalculateTimeout:
         timeout" — but asyncio.wait_for(coro, 0.1) cancels via
         TimeoutError which the SDK classified as ``code="Timeout"``
         (retryable). That misclassified an already-past deadline as
-        retryable; the orchestrator would just retry against the same
+        retryable; the caller would just retry against the same
         expired deadline. Now the function raises ``DeadlineExceeded``
         so the catch in ``execute()`` produces a terminal response.
         """
@@ -416,7 +416,7 @@ class TestTimeoutEdgeCases:
             sent_at=datetime.now(UTC),
             deadline=None,
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
         fast_command = Command(envelope=fast_envelope, payload={})
         fast_ctx = create_context(mock_transport, fast_envelope)
@@ -436,7 +436,7 @@ class TestTimeoutEdgeCases:
             sent_at=datetime.now(UTC),
             deadline=None,
             trace_id="00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            reply_to="resp.dev.orchestrator.v1",
+            reply_to="resp.dev.caller.v1",
         )
         slow_command = Command(envelope=slow_envelope, payload={})
         slow_ctx = create_context(mock_transport, slow_envelope)

@@ -22,3 +22,22 @@ regexes = [
   # Obvious fake account key in a validation test.
   '''^Fak3K3yForT3sts999==$''',
 ]
+
+[[allowlists]]
+description = "RabbitMQ's documented default account (guest) in two broker URLs of the tests"
+regexTarget = "secret"
+regexes = [
+  # gitleaks itself does not report these two values: they are here for a
+  # trufflehog scan WITHOUT --only-verified (the Secret scan workflow and
+  # CONTRIBUTING.md run trufflehog with --only-verified, which skips them),
+  # whose results are checked against this file so that both scanners read one
+  # list. trufflehog reports these test URLs; each regex is the whole reported
+  # value, so it allows exactly that value. "[/]{2}" stands for "//", so this
+  # file itself holds no URL that a scanner reads as a credential.
+  # tests/test_repository_files.py: the pattern that pins the live test's default
+  # broker URL (a regular expression, so the scanner reads its host as "127").
+  '''^amqp:[/]{2}guest:guest@127$''',
+  # tests/unit/test_boundary_regressions.py: the cleartext URL to a remote broker
+  # that the configuration refuses.
+  '''^amqp:[/]{2}guest:guest@10\.0\.0\.1:5672$''',
+]

@@ -16,7 +16,8 @@ concurrency:
 jobs:
   test:
     name: test (py${{ matrix.python-version }}${{ matrix.aio-pika == '9' && ', aio-pika 9' || '' }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -38,8 +39,9 @@ jobs:
       - name: Install
         env:
           AIO_PIKA: ${{ matrix.aio-pika }}
+        # The pip of actions/setup-python (pinned above by commit): no unpinned pip
+        # upgrade runs before the install.
         run: |
-          python -m pip install --upgrade pip
           pip install -e ".[dev]"
           if [ "$AIO_PIKA" = 9 ]; then pip install "aio-pika>=9.4.0,<10" "aiormq<7"; fi
           pip list | grep -Ei '^(aio-pika|aiormq) '
@@ -74,11 +76,13 @@ jobs:
         run: pytest -q -m "not integration" -W error
       - name: Example service tests
         working-directory: examples/hello_world_service
-        run: pytest -q -W error::pytest.PytestConfigWarning tests/
+        # -W error, as the repository's tests: a new warning fails the run.
+        run: pytest -q -W error tests/
 
   integration:
     name: integration (live RabbitMQ)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       # The Azurite image of examples/hello_world_service/deploy/local, pinned by digest
       # (started in a step: a service container cannot take Azurite's arguments).
@@ -86,7 +90,7 @@ jobs:
     services:
       rabbitmq:
         # The image of examples/hello_world_service/deploy/local, pinned by digest.
-        image: rabbitmq:4.1-management-alpine@sha256:72b92455b387f14d44efa3b9b4553bae3d8d82cd515376712ae08d67fc9a7b0d
+        image: rabbitmq:4.1.8-management-alpine@sha256:474713004388f78230bfc9ab8e941b22704f285da890d6c28cdbb7bd7f97fa3e
         ports:
           - 5672:5672
         options: >-
@@ -103,9 +107,8 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+        # The pip of actions/setup-python, as in the test job.
+        run: pip install -e ".[dev]"
       - name: Start Azurite
         run: |
           set -euo pipefail
@@ -125,7 +128,8 @@ jobs:
 
   build:
     name: build distribution
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -136,20 +140,22 @@ jobs:
           python-version: "3.11"
       - name: Install the pinned build toolchain
         run: python -m pip install --require-hashes -r .github/release-requirements.txt
-      - name: Build sdist + wheel (twice; the wheels must be identical)
+      - name: Build sdist + wheel (twice; the files must be identical)
         run: |
           set -euo pipefail
           # The release workflow builds the same way: file modes from umask 022,
-          # timestamps from the commit time.
+          # timestamps from the commit time, the sdist's archive headers normalised.
           umask 022
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
           python -m build --no-isolation --outdir dist
+          python .github/scripts/normalize_sdist.py dist/*.tar.gz
           rm -rf build src/*.egg-info
           python -m build --no-isolation --outdir dist2
-          for w in dist/*.whl; do
-            cmp "$w" "dist2/$(basename "$w")" || { echo "::error::a second build of $w differs"; exit 1; }
-            sha256sum "$w"
+          python .github/scripts/normalize_sdist.py dist2/*.tar.gz
+          for f in dist/*.whl dist/*.tar.gz; do
+            cmp "$f" "dist2/$(basename "$f")" || { echo "::error::a second build of $f differs"; exit 1; }
+            sha256sum "$f"
           done
       - name: Check metadata
         run: twine check dist/*

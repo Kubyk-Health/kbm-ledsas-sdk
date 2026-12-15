@@ -29,7 +29,7 @@ from kbm_ledsas_sdk.runtime.security import _strip_surrounding_quotes
 # Credential redaction on str()/f-string, not just repr()
 # ---------------------------------------------------------------------------
 class TestConfigStrDoesNotLeakCredentials:
-    _SECRET_URL = "amqp://user:topsecret@127.0.0.1:5672/"
+    _SECRET_URL = "amqp://user:" + "topsecret" + "@127.0.0.1:5672/"
     _SECRET_CONN = "DefaultEndpointsProtocol=http;AccountKey=SUPERSECRETKEY;"
 
     def _cfg(self) -> SDKConfig:

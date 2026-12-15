@@ -12,27 +12,43 @@ upgrade: [UPGRADING.md](UPGRADING.md). What changed: [CHANGELOG.md](CHANGELOG.md
 | 3.13   | ✅ |
 | 3.14 and newer | Installs, not yet tested |
 
-The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.13.
+The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.13. On 3.14
+and newer, `pydantic` must be a release with wheels for that Python: the floor, 2.8.2, does not
+install there (its pydantic-core has no such wheel and does not build), so a pin at the floor
+fails; an unpinned install resolves a newer `pydantic`.
 
 ## Runtime dependencies
 
 | Dependency | Range |
 |------------|-------|
-| `pydantic` | `>=2.8.0,<3.0` (the first with Python 3.13 wheels) |
+| `pydantic` | `>=2.8.2,<3.0` (2.8.0 needs pydantic-core 2.20.0, which has no Python 3.13 wheel for macOS on Apple silicon) |
 | `aio-pika` | `>=9.4.0,<11.0` (9.x and 10.x) |
 | `azure-storage-blob` | `>=12.19.0,<13.0` |
 | `aiohttp` | `>=3.14.4,<4.0` (security floor) |
 | `cryptography` | `>=50.0.0` (security floor; transitive) |
 | `azure-core` | `>=1.38.0,<2.0` (security floor; also via `azure-storage-blob`) |
-| `aiormq` | `>=6.8.0,<8.0` (used directly) |
+| `aiormq` | `>=6.8.0,<8.0` (used directly; 7.2.4 at most while `pamqp` is below 5.0: see below) |
 | `pamqp` | `>=3.3.0,<5.0` (used directly) |
+
+pamqp is capped below 5.0 in 0.3.7, and that cap also holds `aiormq` at 7.2.4 or earlier: aiormq
+7.2.5 needs pamqp 5 and aiormq 7.2.6 needs pamqp 6, so neither installs with 0.3.7, although the
+declared range is `aiormq<8.0`. Asking pip for one of them fails with a resolution error that
+names pamqp. They are not yet supported.
+
+**The release SBOM.** Each GitHub Release carries a CycloneDX SBOM of the wheel's runtime
+dependency closure (`kbm_ledsas_sdk-<version>.cdx.json`), resolved with CPython 3.11 on Linux
+x86_64. The hashes of its platform-specific components (`aiohttp`, `cryptography`, `pydantic-core`
+and the like) are those of the `manylinux` x86_64 files: another platform, such as the base image's
+Alpine Linux (`musllinux`) or `linux/arm64`, installs files with other hashes. The versions are
+those resolved on the release day within the ranges above; the closure you install can differ.
 
 ## Releases
 
 | kbm-ledsas-sdk | Python | AMQP envelope schema | Upgrade from the previous release |
 |----------------|--------|----------------------|-----------------------------------|
-| **0.3.6**      | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but some behaviour changes and invalid input is refused; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
-| 0.3.5          | — | — | Not released; number skipped, no changes |
+| **0.3.7**      | 3.11–3.13 | `1.0` | Drop-in from 0.3.6 for the public API and the wire, except the `pydantic` minimum (2.8.2) and the `[dev]` extra's floors (`pytest` 9.0.3, `pytest-asyncio` 1.3, `black` 26.10.1): no public method removed; some log records change level or text, and new WARNINGs name values a future release refuses; see [UPGRADING.md](UPGRADING.md#upgrading-to-037-from-036) |
+| 0.3.6          | 3.11–3.13 | `1.0` | From 0.3.3: no public method removed, but not a drop-in upgrade: some behaviour changes, invalid input is refused and a few calls that worked now fail; see [UPGRADING.md](UPGRADING.md#upgrading-to-036-from-033) |
+| 0.3.5          | — | — | Not released; number skipped. Its changes are part of 0.3.6 |
 | 0.3.4          | — | — | Not released; number skipped, no changes |
 | 0.3.3          | 3.11–3.13 | `1.0` | Drop-in from 0.3.2, except for misconfigured reply routing |
 | 0.3.2          | 3.11–3.13 | `1.0` | First public release |
@@ -41,13 +57,18 @@ The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 t
 
 `ghcr.io/kebormed/kbm-ledsas-base-direct`, published under the KeborMed GitHub organization: the
 official `python:3.11-alpine` image (Python 3.11 on Alpine Linux, musl libc; `linux/amd64`, `linux/arm64`) with `kbm-ledsas-sdk`
-of the tag's version and its runtime dependencies installed from PyPI, a pip constraints file
+of the tag's version and its runtime dependencies, a pip constraints file
 (`PIP_CONSTRAINT=/etc/kbm-ledsas-pip-constraints.txt`, also `UV_CONSTRAINT`) that pins that SDK
 version and the `cryptography` floor, and the non-root user `kbmuser` (uid 1000) with the working
-directory `/app`.
+directory `/app`. The runtime dependencies are installed from PyPI; the SDK is installed from the
+release's wheel file, the one published on PyPI, after its sha256 is checked, so pip records a local
+file for it (`direct_url.json` in its `.dist-info`) instead of the index. Like any Alpine image, it
+also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and `nc`
+among them.
 
 | Image tag | kbm-ledsas-sdk | Python | OS | Platforms | Digest at release |
 |-----------|----------------|--------|----|-----------|-------------------|
+| `0.3.7-current` | 0.3.7 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.7; build on this tag |
 | `0.3.6-current` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.6 (on 2026-11-15, the same image as `0.3.6-r4`); build on this tag |
 | `0.3.6-r4` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:c6d00433361c7d289522d50e5280c7b7be9c45de9de1f7bd0ed073f162a8daa3`; carries an SBOM attestation; security rebuild, the image `0.3.6-current` names on 2026-11-15 |
 | `0.3.6-r3` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:aa84652080b1cc9d08f6f7c1cc43ed811913113315a8c2477206ee1eb7ee8928`; carries an SBOM attestation; same content as `0.3.6-r4`; superseded: use `0.3.6-current` |
@@ -59,10 +80,24 @@ directory `/app`.
 There is no image for a number that was not released. The image is built by the project
 maintainers; its build recipe is maintained by them and is not published, so the image carries no
 `org.opencontainers.image.source` label (its `org.opencontainers.image.documentation` label names
-this project). Verify an image by its digest: each release lists the image's digest in the table
-above (`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>`), and,
+this project). Verify an image by its digest: the table above lists each image's digest
+(`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>` shows it too),
+and,
 where the table says the image carries an SBOM attestation, read it with
 `docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct@<digest> --format '{{json .SBOM}}'`.
+
+Where the digests are recorded. An image is published after its release is tagged, and each
+security rebuild later still, so a digest is added to this file on the repository's default branch:
+the [current COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/main/COMPATIBILITY.md#container-base-image).
+The copy of this file in a release's source archive, or at its tag, can lack the digests of images
+published after that release.
+
+The images of 0.3.7 (`0.3.7`, then each `0.3.7-r<N>`) are added to the table above, with their
+digests, on the default branch once each is published. To pin one yourself before that, run
+`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format
+'{{.Manifest.Digest}}'` and build `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current@sha256:<digest>`
+("Pin the base image by digest yourself" in the
+[README](README.md#container-base-image)).
 
 Tags. `<version>` is the first image of an SDK release and never changes. A security rebuild of the
 same SDK (Alpine, Python and the SDK's own dependencies within its declared ranges) is published

@@ -34,14 +34,21 @@ docker compose -f examples/hello_world_service/deploy/local/docker-compose.yml u
 pytest -m integration -rs
 ```
 
+One of them also runs the README's RabbitMQ `docker run` lines with the Docker CLI (the
+`DOCKER_HOST` or context it uses): it starts two short-lived containers named
+`ledsas-quickstart-test-*`, pulls the README's RabbitMQ image when it is missing, and skips when
+`docker info` fails. Where container names must start with a prefix of your own, set
+`LEDSAS_TEST_CONTAINER_PREFIX` (letters, digits, `_`, `.` and `-`, starting with a letter or
+digit): the names are then `<prefix>-*`.
+
 They use `amqp://guest:guest@127.0.0.1:5672/` unless `LEDSAS_TEST_RABBITMQ_URL` names another
 broker, and Azurite on `127.0.0.1:10000` unless `LEDSAS_TEST_BLOB_CONN_STRING` names another
 storage account; never point them at a broker or account you share (the tests delete exchanges
 and queues). With the stack's ports moved by `HELLO_WORLD_AMQP_PORT` and `HELLO_WORLD_BLOB_PORT`:
 
 ```bash
-HELLO_WORLD_AMQP_PORT=25672 HELLO_WORLD_BLOB_PORT=20010 docker compose -f examples/hello_world_service/deploy/local/docker-compose.yml up -d --wait
-export LEDSAS_TEST_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:25672/"
+HELLO_WORLD_AMQP_PORT=5673 HELLO_WORLD_BLOB_PORT=20010 docker compose -f examples/hello_world_service/deploy/local/docker-compose.yml up -d --wait
+export LEDSAS_TEST_RABBITMQ_URL="amqp://guest:guest@127.0.0.1:5673/"
 export LEDSAS_TEST_BLOB_CONN_STRING="DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://127.0.0.1:20010/devstoreaccount1;"
 pytest -m integration -rs
 ```
@@ -49,7 +56,7 @@ pytest -m integration -rs
 The example service has its own tests, run from its directory:
 
 ```bash
-cd examples/hello_world_service && pytest -W error::pytest.PytestConfigWarning tests/
+cd examples/hello_world_service && pytest -W error tests/
 ```
 
 ## Pull request checks
@@ -67,8 +74,8 @@ Every pull request runs these checks; all must pass except the advisory `mypy sr
 | Unit tests on Python 3.11, 3.12, 3.13, and on 3.11 with `aio-pika` 9.x (`ci.yml`) | `pytest -m "not integration" -W error` |
 | Example service tests (`ci.yml`) | see "Running the tests" |
 | Integration tests against RabbitMQ and Azurite, none skipped (`ci.yml`) | see "Running the tests" |
-| Build twice, identical wheels, metadata check (`ci.yml`) | see "Reproducible build" below |
-| DCO sign-off by the commit author (`dco.yml`) | `git log --no-merges --format='%an <%ae>%n%(trailers:key=Signed-off-by)' main..` |
+| Build twice, identical wheels and sdists, metadata check (`ci.yml`) | see "Reproducible build" below |
+| DCO sign-off by the commit author (`dco.yml`) | see "Commits of your branch" below |
 | Secret scans of the tree and the PR's commits (`secret-scan.yml`) | see "Secret scans" below (Docker) |
 | CodeQL (`codeql.yml`) | runs on GitHub only |
 
@@ -76,27 +83,86 @@ Every pull request runs these checks; all must pass except the advisory `mypy sr
 
 ```bash
 rm -rf dist build
-(umask 022; SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || echo 315532800)" python -m build)
+(umask 022
+ export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct 2>/dev/null || echo 315532800)"
+ python -m build && python .github/scripts/normalize_sdist.py dist/*.tar.gz)
 twine check dist/*
 ```
 
 It also works in a release's source archive (`|| echo 315532800` gives a fixed
-`SOURCE_DATE_EPOCH` outside git). Only the wheel is reproducible: two builds with the same
-`SOURCE_DATE_EPOCH` and `umask 022` give identical wheels; the sdist is not byte-identical.
+`SOURCE_DATE_EPOCH` outside git). Two builds with the same `SOURCE_DATE_EPOCH` and `umask 022`
+give identical wheels, and identical sdists once `normalize_sdist.py` has set the sdist's archive
+headers as the workflows do (owner and group 0 with no account name, every time
+`SOURCE_DATE_EPOCH`, a gzip header with no name or time).
+
+### Commits of your branch
+
+The DCO check and the secret scans of commits look at the commits your branch adds to `main`.
+Locally, compare with the `main` of this repository as your clone knows it, `origin/main`
+(`git fetch origin` first; in a clone of your fork, add this repository as a remote and use its
+`main`). When that ref is missing the commands below say so, check nothing and exit with status 1,
+instead of reporting an empty range as a pass. Each block runs in a subshell (the parentheses),
+so pasting it into a terminal does not close the terminal; `echo $?` afterwards shows its status.
+The DCO block gives the verdict of the `DCO` workflow: each commit needs a `Signed-off-by:`
+line equal to its author, as `git commit -s` writes it:
+
+```bash
+(
+  BASE=origin/main
+  if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+    missing=0
+    for sha in $(git rev-list --no-merges "$BASE..HEAD"); do
+      author="$(git show -s --format='%an <%ae>' "$sha")"
+      trailers="$(git show -s --format='%(trailers:key=Signed-off-by)' "$sha")"
+      if ! grep -Fqx "Signed-off-by: $author" <<<"$trailers"; then
+        echo "error: commit $sha has no Signed-off-by line for its author ($author)" >&2
+        missing=1
+      fi
+    done
+    [ "$missing" -eq 0 ] || exit 1
+    echo "All commits of $BASE..HEAD are signed off by their authors."
+  else
+    echo "error: no $BASE in this clone (git fetch origin); nothing was checked" >&2
+    exit 1
+  fi
+)
+```
 
 ### Secret scans
 
 The same scans as the `Secret scan` workflow (its `GITLEAKS_IMAGE` and `TRUFFLEHOG_IMAGE`),
-from the repository root, with Docker:
+with Docker. The `dir` and `filesystem` scans read every file under the directory, a `.venv/`
+and caches included, and `--only-verified` sends each candidate found to its service to verify it:
+run them from the root of a fresh clone, which holds what CI scans and nothing of your
+environment. Make that clone under your home directory: Docker mounts `$PWD` into the
+container, and a Docker daemon in a virtual machine sees only the host directories shared with
+it (Colima, for example, shares the home directory but not `/tmp`); a clone elsewhere is then
+mounted empty and gitleaks stops ("unable to load gitleaks config"). The commit scans need `origin/main` (see "Commits of your
+branch"); a fresh clone of your clone has it as long as your clone has a `main` branch:
 
 ```bash
+git clone <your clone> ~/ledsas-scan && cd ~/ledsas-scan
 GITLEAKS_IMAGE=ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
 TRUFFLEHOG_IMAGE=ghcr.io/trufflesecurity/trufflehog:3.99.2@sha256:47a84bc18a0d04a165498bbbd3bacfd84176661cbc91f8e0f85467f6a771e99a
 docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" dir /repo --config /repo/.gitleaks.toml --redact -v
-docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact -v --log-opts="main..HEAD"
 docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" filesystem /repo --only-verified --fail --no-update
-docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" git file:///repo --since-commit main --only-verified --fail --no-update
+(
+  BASE=origin/main
+  if git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+    rc=0
+    docker run --rm -v "$PWD:/repo" "$GITLEAKS_IMAGE" git /repo --config /repo/.gitleaks.toml --redact -v --log-opts="$BASE..HEAD" || rc=1
+    docker run --rm -v "$PWD:/repo" "$TRUFFLEHOG_IMAGE" git file:///repo --since-commit "$BASE" --only-verified --fail --no-update || rc=1
+    exit "$rc"
+  else
+    echo "error: no $BASE in this clone (git fetch origin); the commits were not scanned" >&2
+    exit 1
+  fi
+)
 ```
+
+`.gitleaks.toml` allowlists, by exact value, a few test and documentation values that are not
+secrets. gitleaks reports some of them itself; the others are values that only a trufflehog
+scan without `--only-verified` reports, kept in the same file so both scanners read one list.
 
 ### Typing
 
@@ -137,9 +203,16 @@ git rebase --signoff HEAD~N              # last N commits
 
 1. Fork the repository and branch from `main`.
 2. Make your change with tests, in focused, signed-off commits.
-3. Run the "Pull request checks" locally (at least `ruff`, `black`, the typed consumer and `pytest`).
+3. Run the "Pull request checks" locally: at least `ruff`, `black`, the strict `mypy` check of the
+   public modules, the typed consumer, the documented calls, `pytest -m "not integration" -W error`,
+   the example service tests, the integration tests (none skipped), the reproducible build and the
+   secret scans (each one blocks the merge; the integration tests and the secret scans need Docker).
 4. Open a PR against `main` and fill in the template. A maintainer ([CODEOWNERS](CODEOWNERS))
-   reviews, usually within a few business days; we squash-merge.
+   reviews, usually within a few business days. A contribution is squash-merged: the
+   maintainer writes the squash commit's message from the pull request's title and description
+   (a description of the change), never GitHub's default message (the list of the branch's
+   commit subjects), and keeps the `Signed-off-by:` lines of the commits it replaces. A release
+   pull request is merged with a merge commit instead (see "Releases (maintainers)").
 
 ## Releases (maintainers)
 
@@ -150,6 +223,21 @@ workflow checks the tag (format, on `main`, equal to `pyproject.toml` and
 to PyPI (Trusted Publishing), and attaches the files and an SBOM to the Release. It relies on a
 ruleset that lets only maintainers create `v*` tags, an environment `pypi` with required
 reviewers and a `v*` tag rule, and an environment `testpypi` limited to `main`.
+
+A release pull request is never squash-merged: it is merged with a merge commit, so the
+release commit, signed off by its author, stays on `main` unchanged and is the commit the tag
+names. The merge commit takes the message prepared with the release, pasted unchanged in place
+of GitHub's default; a message typed at merge time is never used. The `Release` workflow
+refuses a tagged commit without a `Signed-off-by:` trailer for its author.
+
+Before the release pull request is opened, the maintainer runs, on its branch, the "Pull request
+checks" above and three checks that no pull-request workflow runs:
+
+- `actionlint` on the workflows (`actionlint .github/workflows/*.yml`);
+- an install of the built wheel into a new virtual environment, outside the clone:
+  `python -m venv /tmp/wheel-check && /tmp/wheel-check/bin/pip install dist/*.whl && (cd /tmp && /tmp/wheel-check/bin/python -c "import kbm_ledsas_sdk; print(kbm_ledsas_sdk.__version__)")`;
+- the steps of the `Generate SBOM` job of `.github/workflows/release.yml` on that wheel, which end
+  with `.github/scripts/finish_sbom.py` (it checks the SBOM it writes).
 
 Before tagging:
 
@@ -162,7 +250,7 @@ Before tagging:
 ### Pins that Dependabot does not update
 
 Dependabot updates `pyproject.toml`, the Actions, `.github/*-requirements.txt` (regenerate
-them with the `uv pip compile` line at the top of each `.in` file) and the example's
+them with the `uv pip compile` line in the header of each `.txt` file) and the example's
 requirements and compose images. Update these by hand, tag plus digest
 (`docker buildx imagetools inspect <image>:<tag>`):
 

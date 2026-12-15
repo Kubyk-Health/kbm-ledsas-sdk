@@ -5,15 +5,19 @@ Provides JSON-formatted logging (default) and human-readable text logging,
 with W3C trace context integration.
 """
 
+import bisect
 import json
 import logging
 import math
 import re
 import sys
+import weakref
 from collections.abc import MutableMapping
+from contextvars import ContextVar, Token
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote as _url_quote
+from urllib.parse import quote_plus as _url_quote_plus
 from urllib.parse import unquote as _url_unquote
 
 # The datefmt older releases passed for the JSON ``timestamp`` (local time,
@@ -51,6 +55,11 @@ def utc_timestamp(created: float) -> str:
     return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+# The service name the SDK's own records carry (set by setup_logging), for
+# the formatters json_log_formatter() returns.
+_process_service_name: str | None = None
+
+
 class JSONFormatter(logging.Formatter):
     """
     JSON formatter for structured logging.
@@ -73,6 +82,14 @@ class JSONFormatter(logging.Formatter):
     written as its ``repr()``, and a value whose own ``__repr__`` raises
     as ``"<TypeName (repr failed)>"``. A message whose ``%`` arguments
     cannot be formatted is written as its template.
+
+    The broker URL and the storage connection string of the configuration
+    (``config.rabbitmq_url`` / ``config.blob_conn_string``, also inside
+    ``dict(config)`` or ``vars(config)``) are written ``**redacted**``
+    wherever a record carries them (a field, an item of a field, a message
+    argument), and the secrets the SDK is configured with (the broker
+    password, the storage account key) are written ``***`` in every text
+    of the record.
 
     ``timestamp`` is UTC ISO 8601 with milliseconds and a ``Z`` suffix
     (``2026-10-14T05:43:15.123Z``), so records from hosts in different
@@ -112,6 +129,10 @@ class JSONFormatter(logging.Formatter):
         }
     )
 
+    # Set on the formatter json_log_formatter() returns (the application's
+    # own handlers): records without a service_name get this process's.
+    _stamp_service_name = False
+
     def format(self, record: logging.LogRecord) -> str:
         if self.datefmt in (None, _LEGACY_JSON_DATEFMT):
             timestamp = utc_timestamp(record.created)
@@ -131,13 +152,24 @@ class JSONFormatter(logging.Formatter):
             if key in log_data:
                 # Don't let an extra= key overwrite our own canonical keys.
                 continue
-            log_data[key] = value
+            # A credential-bearing setting is written "**redacted**" and a
+            # configured secret "***" (see _for_output).
+            log_data[key] = _for_output(value)
+
+        if self._stamp_service_name and "service_name" not in log_data:
+            # A record of another library (the broker client's connection
+            # WARNINGs) carries no service name: the one this process
+            # runs as is added, so a filter on it keeps the record.
+            if _process_service_name is not None:
+                log_data["service_name"] = _process_service_name
 
         if record.exc_info:
             # A traceback already rendered for the record (exc_text: the
             # masked one of a handler failure, see SecretMaskFilter) is used
             # as it is.
-            log_data["exception"] = record.exc_text or self.formatException(record.exc_info)
+            log_data["exception"] = mask_configured_secrets(
+                record.exc_text or self.formatException(record.exc_info)
+            )
 
         try:
             line = json.dumps(log_data, default=_safe_repr, allow_nan=False)
@@ -186,13 +218,146 @@ def _without_surrogates(value: Any, depth: int = 0) -> Any:
 
 
 def _record_message(record: logging.LogRecord) -> str:
-    """The record's message; its template when the ``%`` arguments cannot
-    be formatted (a wrong placeholder, an argument whose ``__str__``
-    raises), as the text format does."""
+    """The record's message as the formatters write it (see
+    :func:`_for_output`: a credential-bearing setting is written
+    ``**redacted**``, a configured secret ``***``); its template when the
+    ``%`` arguments cannot be formatted (a wrong placeholder, an argument
+    whose ``__str__`` raises), as the text format does. The record itself
+    is not changed (another handler writes it as it is)."""
     try:
-        return record.getMessage()
+        redacted_type = _redacted_str_type()
+        if redacted_type is not None and isinstance(record.msg, redacted_type):
+            # logger.info(config.rabbitmq_url): the setting is the message.
+            return _REDACTED_TEXT
+        args = record.args
+        if args:
+            redacted_args = _for_output(args)
+            # (an argument that contains itself makes the whole args its
+            # repr(): the message is then formatted as usual, masked)
+            if redacted_args is not args and type(redacted_args) is type(args):
+                msg = str(record.msg)
+                return mask_configured_secrets(msg % redacted_args)
+        return mask_configured_secrets(record.getMessage())
     except Exception:
-        return _safe_str(record.msg)
+        return mask_configured_secrets(_safe_str(record.msg))
+
+
+# Written in place of a credential-bearing setting (the broker URL or the
+# storage connection string of the configuration) by the SDK's formatters.
+_REDACTED_TEXT = "**redacted**"
+# runtime.security.RedactedStr, looked up when first needed (that module
+# imports this one).
+_redacted_str_class: "type | None" = None
+
+
+def _redacted_str_type() -> "type | None":
+    global _redacted_str_class
+    if _redacted_str_class is None:
+        try:
+            from ..runtime.security import RedactedStr
+        except Exception:  # pragma: no cover - not importable yet: nothing to redact
+            return None
+        _redacted_str_class = RedactedStr
+    return _redacted_str_class
+
+
+def _for_output(
+    value: Any,
+    depth: int = 0,
+    budget: "_MaskBudget | None" = None,
+    active: "set[int] | None" = None,
+) -> Any:
+    """``value`` as the SDK's formatters write it: a credential-bearing
+    setting of the configuration (a ``RedactedStr``: the broker URL, the
+    storage connection string, as ``dict(config)`` or ``vars(config)`` give
+    them) becomes ``**redacted**`` and every other text has the secrets the
+    SDK is configured with masked (see :func:`mask_configured_secrets`):
+    a string itself, the keys and items of dicts, lists, tuples and sets
+    (as a copy; the caller's object is never changed), and the text any
+    other value is written as (its ``repr()``, which the formatters write in
+    its place: an exception, ``bytes``, a mapping that is not a dict,
+    another object) when that text holds a configured secret. The value
+    itself when nothing changes. A field holding a container that contains
+    itself is written as its ``repr()``, as the formatters write such a field
+    (it has no JSON form), with the configured secrets masked. A part deeper
+    than ``_MASK_MAX_DEPTH`` levels becomes a placeholder, and once
+    ``_MASK_MAX_ITEMS`` items in all are walked the walk stops: the rest of
+    each open container becomes ONE placeholder (fails closed, as the record
+    masking does, and the output stays bounded by the input)."""
+    if budget is None:
+        try:
+            return _for_output(value, depth, _MaskBudget(), active)
+        except _ContainsItself:
+            return mask_configured_secrets(_safe_repr(value))
+    if active is None:
+        active = set()
+    budget.left -= 1
+    if budget.left < 0 or depth > _MASK_MAX_DEPTH:
+        return _WITHHELD_NESTED
+    if isinstance(value, str):
+        redacted_type = _redacted_str_type()
+        if redacted_type is not None and isinstance(value, redacted_type):
+            return _REDACTED_TEXT
+        masked = mask_configured_secrets(value)
+        return value if masked == value else masked
+    if isinstance(value, (int, float, bool, type(None))):
+        return value
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        if id(value) in active:
+            # The field is written as its (masked) repr(): see the top call.
+            raise _ContainsItself
+        active.add(id(value))
+        try:
+            return _container_for_output(value, depth, budget, active)
+        finally:
+            active.discard(id(value))
+    # Another value (bytes, an exception, a mapping that is not a dict, any
+    # object): the formatters write its repr(); mask that when it holds a
+    # configured secret (only looked at when the SDK has one registered).
+    if not _REGISTERED_SECRETS:
+        return value
+    text = _safe_repr(value)
+    masked = mask_configured_secrets(text)
+    return value if masked == text else masked
+
+
+class _ContainsItself(Exception):
+    """A container inside a field contains itself (see :func:`_for_output`)."""
+
+
+def _container_for_output(value: Any, depth: int, budget: "_MaskBudget", active: "set[int]") -> Any:
+    """The dict / list / tuple / set part of :func:`_for_output`."""
+    if isinstance(value, dict):
+        out = {}
+        changed = False
+        for key, item in list(value.items()):
+            if budget.left <= 0:
+                # The budget is spent: one placeholder for the rest.
+                out[_WITHHELD_NESTED] = _WITHHELD_NESTED
+                changed = True
+                break
+            new_key = _for_output(key, depth + 1, budget, active)
+            new_item = _for_output(item, depth + 1, budget, active)
+            changed = changed or new_key is not key or new_item is not item
+            out[new_key] = new_item
+        return out if changed else value
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = list(value)
+        new_items = _walk_items(
+            items, lambda item: _for_output(item, depth + 1, budget, active), budget
+        )
+        if len(new_items) == len(items) and all(
+            new is old for new, old in zip(new_items, items, strict=True)
+        ):
+            return value
+        if isinstance(value, frozenset):
+            return frozenset(new_items)
+        if isinstance(value, set):
+            return set(new_items)
+        if isinstance(value, tuple):
+            return tuple(new_items)
+        return new_items
+    return value
 
 
 def _non_finite_as_text(value: Any, depth: int = 0) -> Any:
@@ -302,7 +467,9 @@ class TextFormatter(logging.Formatter):
     the field values and an exception's text are escaped, so no value can
     move the cursor, recolor the terminal or forge a line; a traceback
     follows the line, each of its lines indented by ``  | ``. The level
-    name is colored when stderr is a terminal.
+    name is colored when stderr is a terminal. The connection settings and
+    the configured secrets are written as in the JSON format
+    (``**redacted**`` / ``***``).
     """
 
     # ANSI color codes
@@ -349,7 +516,7 @@ class TextFormatter(logging.Formatter):
         for key, value in record.__dict__.items():
             if key in JSONFormatter._STANDARD_RECORD_ATTRS or key in self._NOT_AS_PAIRS:
                 continue
-            pairs.append(f"{_escape_text(str(key))}={_format_value(value)}")
+            pairs.append(f"{_escape_text(str(key))}={_format_value(_for_output(value))}")
         if pairs:
             line += " " + " ".join(pairs)
 
@@ -363,7 +530,9 @@ class TextFormatter(logging.Formatter):
         if record.stack_info:
             extra_lines.append(self.formatStack(record.stack_info))
         for block in extra_lines:
-            escaped = _CONTROL_CHARS_BUT_NEWLINE.sub(_escape_control, block)
+            escaped = _CONTROL_CHARS_BUT_NEWLINE.sub(
+                _escape_control, mask_configured_secrets(block)
+            )
             line += "".join(f"\n  | {ln}" for ln in escaped.splitlines())
         return line
 
@@ -375,7 +544,11 @@ class TextFormatter(logging.Formatter):
 # A user info already masked ("***@", "***:***@") is left as it is.
 # Any URL quoted in a text (up to a space, a quote or an angle bracket);
 # its user info is found like a broker URL's (see _userinfo_end_any).
-_ANY_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>]+)")
+# The scheme is bounded (64 characters): an unbounded one made the search
+# quadratic on a long run of scheme characters with no "://" after it
+# ("a.a.a.a..."); a longer scheme is still matched from a later word
+# boundary within its last 64 characters, so its user info is still masked.
+_ANY_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]{0,63}://)([^\s'\"<>]+)")
 # A value already masked ("password=***" in a broker URL's query, possibly
 # followed by its masked fragment "#***" and by the punctuation that ends
 # the sentence, as in "...?password=***)." ) is left as it is: it is not
@@ -426,8 +599,187 @@ _REGISTERED_SECRETS: "set[str]" = set()
 # Shorter values are not registered: masking every occurrence of a
 # two-letter password would garble unrelated text.
 _REGISTERED_SECRET_MIN_LENGTH = 6
+# The pieces of the configured broker URL that may be part of its password
+# when the URL holds an '@' after a '/' (a password with an unencoded '/':
+# the parser reads part of it as the host and the virtual host; see
+# runtime.security.ambiguous_url_fragments), masked in every text
+# redact_secrets masks (see register_url_fragments). Empty for any other URL.
+_REGISTERED_URL_FRAGMENTS: "set[str]" = set()
+_url_fragment_pattern: "re.Pattern[str] | None" = None
+
+
+def url_fragment_pattern(pieces: Any) -> "re.Pattern[str] | None":
+    """One pattern matching each of ``pieces`` as written, whatever its
+    case, longest first; a piece of two characters only where no letter or
+    digit adjoins it, a piece of one character never. None without a
+    piece. Shared by the record masking and the transport's own texts
+    (runtime.security.hide_ambiguous_url_fragments), so both apply the same
+    rule."""
+    parts = []
+    for piece in sorted(
+        {p for p in pieces if isinstance(p, str) and len(p) >= 2}, key=lambda p: (-len(p), p)
+    ):
+        pattern = re.escape(piece)
+        if len(piece) < 3:
+            pattern = rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9])"
+        parts.append(pattern)
+    if not parts:
+        return None
+    return re.compile("|".join(parts), re.IGNORECASE)
+
+
+# The SDK's own setting names. A URL piece the masking hides (see
+# register_url_fragments) is left as written where it lies wholly inside
+# one of these names (the host ``rabbitmq`` inside
+# ``KBM_LEDSAS_RABBITMQ_URL``): the name is the SDK's fixed text, so it
+# shows nothing of the password, and masking inside it renamed the setting
+# a message tells the operator to check. Exact names only, matched as
+# written and as whole words; a piece that also reaches outside a name is
+# masked whole. Holds every name of runtime.config._FIELD_ENV_VARS (a test
+# keeps them in step) and the SDK's other settings.
+_SDK_SETTING_NAMES = (
+    "KBM_LEDSAS_SERVICE_NAME",
+    "KBM_LEDSAS_TENANT",
+    "KBM_LEDSAS_RABBITMQ_URL",
+    "KBM_LEDSAS_BLOB_CONN_STRING",
+    "KBM_LEDSAS_CONTAINER",
+    "KBM_LEDSAS_PREFETCH",
+    "KBM_LEDSAS_CONCURRENCY",
+    "KBM_LEDSAS_LOG_LEVEL",
+    "KBM_LEDSAS_LOG_FORMAT",
+    "KBM_LEDSAS_HANDLER_TIMEOUT",
+    "KBM_LEDSAS_MAX_RETRIES",
+    "KBM_LEDSAS_GENERIC_ERRORS",
+    "KBM_LEDSAS_MAX_PAYLOAD_BYTES",
+    "KBM_LEDSAS_HEALTH_PORT",
+    "KBM_LEDSAS_HEALTH_HOST",
+    "KBM_LEDSAS_HEALTH_VERBOSE",
+    "KBM_LEDSAS_CONNECT_TIMEOUT",
+    "KBM_LEDSAS_HEARTBEAT",
+    "KBM_LEDSAS_ALLOWED_CONTAINERS",
+    "KBM_LEDSAS_ALLOW_INSECURE_AMQP",
+    "KBM_LEDSAS_DEBUG",
+    "KBM_LEDSAS_DEPLOYMENT_ID",
+)
+_SDK_SETTING_NAME = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(name) for name in sorted(_SDK_SETTING_NAMES, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])"
+)
+
+
+def mask_url_fragments(pattern: "re.Pattern[str] | None", text: str) -> str:
+    """``text`` with every match of ``pattern`` (a :func:`url_fragment_pattern`)
+    replaced by ``***``, except a match that lies wholly inside one of the
+    SDK's own setting names (``KBM_LEDSAS_RABBITMQ_URL`` stays as written
+    for the piece ``rabbitmq``). Where the text holds such a name, every
+    occurrence of every piece is found, overlapping ones included, so that
+    leaving one inside a name never hides another that reaches outside it;
+    overlapping occurrences are masked together as one ``***``. Linear in
+    the length of the text for a given set of pieces."""
+    if pattern is None or not isinstance(text, str):
+        return text
+    if pattern.search(text) is None:
+        return text
+    names = [(m.start(), m.end()) for m in _SDK_SETTING_NAME.finditer(text)]
+    if not names:
+        return pattern.sub("***", text)
+    name_starts = [start for start, _end in names]
+    spans: list[list[int]] = []
+    for match in _overlapping(pattern.pattern, pattern.flags).finditer(text):
+        start = match.start()
+        end = start + len(match.group(1))
+        if end == start:
+            continue
+        i = bisect.bisect_right(name_starts, start) - 1
+        if i >= 0 and end <= names[i][1]:
+            continue  # wholly inside one of the SDK's setting names
+        if spans and start < spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([start, end])
+    if not spans:
+        return text
+    out = []
+    last = 0
+    for start, end in spans:
+        out.append(text[last:start])
+        out.append("***")
+        last = end
+    out.append(text[last:])
+    return "".join(out)
+
+
+_OVERLAPPING_CACHE: "dict[tuple[str, int], re.Pattern[str]]" = {}
+
+
+def _overlapping(source: str, flags: int) -> "re.Pattern[str]":
+    """``source`` as a pattern that reports, at every position, the
+    occurrence starting there (its text in group 1), so occurrences that
+    overlap are all reported."""
+    key = (source, flags)
+    compiled = _OVERLAPPING_CACHE.get(key)
+    if compiled is None:
+        if len(_OVERLAPPING_CACHE) >= 32:
+            _OVERLAPPING_CACHE.clear()
+        compiled = _OVERLAPPING_CACHE[key] = re.compile(f"(?=({source}))", flags)
+    return compiled
+
+
+def register_url_fragments(pieces: Any) -> None:
+    """Mask each of ``pieces`` (see :func:`url_fragment_pattern`) in every
+    text :func:`redact_secrets` masks: every record of every logger the SDK
+    masks (its own, and the client libraries' through
+    :func:`masked_logger` and the SDK's library filter) and every error
+    text the SDK masks before it reaches the caller. Registered by
+    :func:`register_connection_secrets` for a broker URL that holds an '@'
+    after a '/'. The pieces are matched as written: a percent-decoded or
+    IDNA-normalised form of a piece is covered only by the registration of
+    the whole password (:func:`register_secret`)."""
+    global _url_fragment_pattern
+    added = {p for p in pieces if isinstance(p, str) and len(p) >= 2} - _REGISTERED_URL_FRAGMENTS
+    if not added:
+        return
+    _REGISTERED_URL_FRAGMENTS.update(added)
+    _url_fragment_pattern = url_fragment_pattern(_REGISTERED_URL_FRAGMENTS)
+
+
+def reset_url_fragments() -> None:
+    """Forget the registered URL pieces (for tests: the registration is
+    process-wide)."""
+    global _url_fragment_pattern
+    _REGISTERED_URL_FRAGMENTS.clear()
+    _url_fragment_pattern = None
+
+
 # A broker URL quoted in a text (up to a space, a quote or an angle bracket).
 _BROKER_URL = re.compile(r"(?i)\bamqps?://[^\s'\"<>]+")
+# A broker URL in a text whose run of non-space characters holds a quote or
+# an angle bracket with an '@' after it (a user info holding one, which the
+# settings refuse, as a client library or the application may quote it):
+# everything from scheme:// to the LAST '@' of that run is masked as the
+# user info, although _BROKER_URL would stop at the quote (fails closed: a
+# quote after the host followed by another '@' masks the host as well). A
+# quote only after the last '@' (a quoted URL) is left to _BROKER_URL.
+# Linear in the text: the pattern only finds the runs (one pass, no nested
+# quantifier and no lookahead), and _mask_quoted_userinfo decides with one
+# rfind and one scan of the run.
+_BROKER_URL_RUN = re.compile(r"(?i)\b(amqps?://)(\S+)")
+_USERINFO_QUOTES = frozenset("'\"<>")
+
+
+def _mask_quoted_userinfo(match: "re.Match[str]") -> str:
+    scheme, run = match.group(1), match.group(2)
+    at = run.rfind("@")
+    if at <= 0 or _USERINFO_QUOTES.isdisjoint(run[:at]):
+        return match.group(0)
+    if at_after_authority(run):
+        # The text after the last '@' may be a piece of the password, of
+        # the virtual host or of a query value (see mask_url_secrets).
+        return f"{scheme}***:***@{HOST_WITHHELD}"
+    return f"{scheme}***:***@{run[at + 1:]}"
+
+
 # Punctuation that ends a sentence rather than the URL it follows.
 _URL_TRAILING_PUNCTUATION = ".,;:!?)]}"
 # A query parameter name shown as it is; any other name is masked too.
@@ -467,25 +819,55 @@ def _query_or_fragment_start(text: str) -> int:
 
 
 def _userinfo_end(rest: str) -> int:
-    """The index of the ``@`` that ends the user info of ``rest`` (a URL
-    after its ``scheme://``), or -1. Found before the query and the
-    fragment are split off, because a password may hold an unencoded
-    ``?``, ``#`` or ``/``; it fails closed (masks more rather than less):
+    """The index of the ``@`` that ends the user info of ``rest`` (a broker
+    URL after its ``scheme://``), or -1: the LAST ``@`` of ``rest``. It
+    fails closed (masks more rather than less): a password may hold an
+    unencoded ``@``, ``/``, ``?`` or ``#`` in any order
+    (``amqp://user:pa@ss/wo#rd@host/`` masks ``user:pa@ss/wo#rd``), so no
+    ``/``, ``?`` or ``#`` is taken for the end of the user info; an ``@``
+    in the virtual host or the query (written ``%40`` in a URL the SDK
+    accepts) masks the host and the path as well; the text after it is
+    then not shown either (see :func:`at_after_authority`)."""
+    return rest.rfind("@")
 
-    - the last ``@`` before the first ``/`` (a password with ``?`` or
-      ``#``: ``amqp://user:pa?ss@host/``);
-    - else the last ``@`` before the first ``?`` or ``#`` (a password with
-      ``/``: ``amqp://user:pa/ss@host/``);
-    - else the last ``@`` of all (a password with ``/`` and then ``?`` or
-      ``#``); so a ``@`` in the query or the fragment of a URL with no
-      user info masks its host and path as well."""
-    slash = rest.find("/")
-    at = rest.rfind("@", 0, len(rest) if slash == -1 else slash)
-    if at == -1:
-        at = rest.rfind("@", 0, _query_or_fragment_start(rest))
-    if at == -1:
-        at = rest.rfind("@")
-    return at
+
+# Written in place of everything after the last '@' of a broker URL that
+# holds an '@' after its first '/', '?' or '#' (see at_after_authority):
+# the text there may be a piece of the password, of the virtual host or of
+# a query value, not the host.
+HOST_WITHHELD = "<host withheld>"
+
+
+def _authority_end(rest: str) -> int:
+    """The index of the first ``/``, ``?`` or ``#`` of ``rest`` (its length
+    when there is none)."""
+    end = len(rest)
+    for char in "/?#":
+        index = rest.find(char, 0, end)
+        if index != -1:
+            end = index
+    return end
+
+
+def at_after_authority(rest: str) -> bool:
+    """True when ``rest`` (a broker URL after its ``scheme://``) holds an
+    ``@`` after its first ``/``, ``?`` or ``#``: the text after the last
+    ``@`` may then be a piece of the password (one with an unencoded ``/``,
+    ``?`` or ``#``), of the virtual host or of a query value
+    (``u:pw@host/?name=a@tail``) rather than the host, so the masking does
+    not show it. Linear in the length of ``rest``."""
+    return rest.find("@", _authority_end(rest)) != -1
+
+
+def host_is_ambiguous(rest: str) -> bool:
+    """True when the host of ``rest`` (a broker URL after its
+    ``scheme://``) cannot be told apart from its credentials: an ``@``
+    after its first ``/``, ``?`` or ``#`` (see :func:`at_after_authority`),
+    or more than one ``@`` before it. The rule of
+    ``runtime.security.broker_url_is_ambiguous``, on the text as written;
+    linear in the length of ``rest``."""
+    end = _authority_end(rest)
+    return rest.count("@", 0, end) > 1 or rest.find("@", end) != -1
 
 
 # A host and port ("127.0.0.1:10000", "acct.blob.core.windows.net:443",
@@ -525,21 +907,23 @@ def mask_url_secrets(url: str) -> str:
     """``url`` with what may carry a secret masked, read as text (it works
     on a URL no parser accepts):
 
-    - the user info: everything before the last ``@`` of the part after
-      ``scheme://`` up to the first ``/`` becomes ``***:***`` (a ``?`` or
-      ``#`` in the password does not end it); with no ``@`` there,
-      everything before the last ``@`` ahead of the query and the fragment
-      (a password with an unencoded ``/``); with none there either,
-      everything before the last ``@`` of the URL (a password with ``/``
-      and ``?`` or ``#``: it fails closed, so a ``@`` in the query of a URL
-      without user info masks its host too);
+    - the user info: everything between ``scheme://`` and the last ``@``
+      of the URL becomes ``***:***`` (a password with an unencoded ``@``,
+      ``/``, ``?`` or ``#``, in any order, is masked whole; it fails
+      closed, so an ``@`` in the path or the query masks the host too);
     - every value of the query string (``?name=***&other=***``; an item
       without ``=`` or with an unusual name becomes ``***``);
     - the fragment (``#***``).
 
     The scheme, the host, the port and the path are kept. A broker URL has
     no secret in its query by design, but the client library reads some
-    settings from it and an operator may put anything there."""
+    settings from it and an operator may put anything there.
+
+    When an ``@`` follows the first ``/``, ``?`` or ``#`` (see
+    :func:`at_after_authority`), nothing after the last ``@`` is shown
+    either: the URL is written ``scheme://***:***@<host withheld>``,
+    since that text may be a piece of the password, of the virtual host or
+    of a query value rather than the host."""
     scheme, sep, rest = url.partition("://")
     if not sep:
         scheme, rest = "", url
@@ -547,6 +931,8 @@ def mask_url_secrets(url: str) -> str:
     at = _userinfo_end(rest)
     if at != -1:
         userinfo = _masked_userinfo(rest[:at]) + "@"
+        if at_after_authority(rest):
+            return f"{scheme}{sep}***:***@{HOST_WITHHELD}"
         rest = rest[at + 1 :]
     cut = _query_or_fragment_start(rest)
     head, tail = rest[:cut], rest[cut:]
@@ -560,10 +946,10 @@ def mask_url_secrets(url: str) -> str:
 
 def _mask_broker_url(match: "re.Match[str]") -> str:
     url = match.group(0)
-    trailing = ""
-    while url and url[-1] in _URL_TRAILING_PUNCTUATION:
-        url, trailing = url[:-1], url[-1] + trailing
-    return mask_url_secrets(url) + trailing
+    # The punctuation that ends the sentence, cut in one pass (linear in
+    # the length: a run of a million dots is cut at once).
+    stripped = url.rstrip(_URL_TRAILING_PUNCTUATION)
+    return mask_url_secrets(stripped) + url[len(stripped) :]
 
 
 def redact_secrets(text: str) -> str:
@@ -576,12 +962,15 @@ def redact_secrets(text: str) -> str:
     ``SharedAccessSignature=``, ``SharedAccessKey=``, ``Password=`` /
     ``Pwd=`` and ``account_key=`` (quoted or not), of a ``Bearer`` token
     and of the ``sig=``, ``code=``, ``access_token=`` and ``token=`` query
-    parameters (``***``). Used on texts the
+    parameters (``***``), and the pieces of a broker URL with an '@' after a
+    '/' that may be part of its password (see :func:`register_url_fragments`).
+    Used on texts the
     SDK logs or serves that come from code it does not control, such as the
     exception a health check raised."""
     if not isinstance(text, str):
         return text
     if "://" in text:
+        text = _BROKER_URL_RUN.sub(_mask_quoted_userinfo, text)
         text = _BROKER_URL.sub(_mask_broker_url, text)
     if "://" in text:
         text = _ANY_URL.sub(_mask_any_url_userinfo, text)
@@ -597,12 +986,18 @@ def redact_secrets(text: str) -> str:
     for secret in tuple(_REGISTERED_SECRETS):
         if secret in text:
             text = text.replace(secret, "***")
+    text = _mask_split_secrets(text)
+    pattern = _url_fragment_pattern
+    if pattern is not None:
+        text = mask_url_fragments(pattern, text)
     return text
 
 
 def mask_configured_secrets(text: str) -> str:
     """``text`` with only the secrets the SDK is configured with masked
-    (``***``; see :func:`register_secret`), and no pattern-based masking:
+    (``***``, also where the text splits one with a line break or
+    percent-encodes any of its characters; see :func:`register_secret`),
+    and no pattern-based masking:
     for texts a handler wrote for the caller (a ``user_message``, a status
     ``stage`` / ``note``), which reach the caller as written otherwise."""
     if not isinstance(text, str) or not _REGISTERED_SECRETS:
@@ -611,12 +1006,273 @@ def mask_configured_secrets(text: str) -> str:
     for secret in sorted(_REGISTERED_SECRETS, key=len, reverse=True):
         if secret in text:
             text = text.replace(secret, "***")
-    return text
+    return _mask_split_secrets(text)
+
+
+# What may split a configured secret where a text quotes it: whitespace
+# (a line break or a wrapped line's indentation), control and format
+# characters (invisible), and the escaped forms of a line break or a tab as
+# a repr() or a JSON text writes them (a backslash then n, r or t). A
+# configured secret is also masked with any run of these between its
+# characters (see _mask_split_secrets).
+_SECRET_SPLIT_PATTERN = "(?:[\\s\x00-\x1f\x7f-\x9f  " + _FORMAT_CHARS + "]|\\\\[nrt])+"
+_SECRET_SPLIT = re.compile(_SECRET_SPLIT_PATTERN)
+# One pass over a text for its searchable view (see _searchable_view): a run
+# of separators (group 1, dropped) or a run of percent escapes, upper- or
+# lower-case hex (group 2, decoded).
+_SECRET_VIEW_TOKEN = re.compile("(" + _SECRET_SPLIT_PATTERN + ")|((?:%[0-9A-Fa-f]{2})+)")
+# The separators inside the decoded text of a run of escapes (an encoded
+# line break splits a secret as a raw one does).
+_DECODED_SPLIT = re.compile(_SECRET_SPLIT_PATTERN)
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+# The skeletons of the configured secrets (the searchable view of each
+# registered form, 6+ characters), with the characters each needs (as
+# written or as a percent escape), rebuilt only when the registry changes
+# (see _split_secret_skeletons).
+_skeleton_cache: "tuple[frozenset[str], tuple[tuple[str, tuple[tuple[str, ...], ...]], ...]]" = (
+    frozenset(),
+    (),
+)
+# At most this many characters of a skeleton are looked up in a text before
+# its searchable view is built (the rarest kinds first).
+_SKELETON_PROBE_CHARS = 16
+
+
+def _probe_order(char: str) -> "tuple[int, str]":
+    # Punctuation and symbols first, then digits, upper case, lower case: the
+    # kinds least likely to be in ordinary text are looked up first.
+    if char.isalpha():
+        return (3 if char.islower() else 2, char)
+    return (1 if char.isdigit() else 0, char)
+
+
+def _probe_forms(char: str) -> "tuple[str, ...]":
+    """How a text can hold ``char`` of a skeleton: as written, or as the
+    percent escape of its first UTF-8 byte (each hex digit in either
+    case)."""
+    code = ord(char)
+    if 0xDC80 <= code <= 0xDCFF:  # an escaped byte that is not UTF-8
+        first = code - 0xDC00
+    else:
+        first = char.encode("utf-8", "surrogatepass")[0]
+    hexed = f"{first:02X}"
+    forms = {char}
+    for high in {hexed[0], hexed[0].lower()}:
+        for low in {hexed[1], hexed[1].lower()}:
+            forms.add(f"%{high}{low}")
+    return tuple(sorted(forms))
+
+
+def _decode_escapes(run: str, origin: int, piece: Any) -> None:
+    """Hand ``piece(chunk, origin, width)`` the decoded text of ``run`` (one
+    or more ``%XX`` escapes starting at ``origin`` in the text), without the
+    separators it decodes to: a UTF-8 sequence becomes its character, any
+    other byte a stand-in character of its own (U+DC80-U+DCFF, as Python's
+    surrogateescape writes it); ``width`` is the number of text characters
+    each decoded character stands for."""
+    data = bytes.fromhex(run.replace("%", ""))
+    if data.isascii():
+        _decoded_pieces(data.decode("ascii"), origin, 3, piece)
+        return
+    index = 0
+    plain = 0  # where the current run of ASCII bytes started
+    while index < len(data):
+        byte = data[index]
+        if byte < 0x80:
+            index += 1
+            continue
+        if index > plain:
+            _decoded_pieces(data[plain:index].decode("ascii"), origin + 3 * plain, 3, piece)
+        size = (
+            2
+            if 0xC2 <= byte <= 0xDF
+            else 3 if 0xE0 <= byte <= 0xEF else 4 if 0xF0 <= byte <= 0xF4 else 1
+        )
+        char = ""
+        if size > 1:
+            try:
+                char = data[index : index + size].decode("utf-8")
+            except UnicodeDecodeError:
+                char = ""
+        if len(char) != 1:
+            char, size = chr(0xDC00 + byte), 1
+        if not _DECODED_SPLIT.fullmatch(char):
+            piece(char, origin + 3 * index, 3 * size)
+        index += size
+        plain = index
+    if plain < len(data):
+        _decoded_pieces(data[plain:].decode("ascii"), origin + 3 * plain, 3, piece)
+
+
+def _decoded_pieces(decoded: str, origin: int, width: int, piece: Any) -> None:
+    position = 0
+    for match in _DECODED_SPLIT.finditer(decoded):
+        if match.start() > position:
+            piece(decoded[position : match.start()], origin + width * position, width)
+        position = match.end()
+    if position < len(decoded):
+        piece(decoded[position:], origin + width * position, width)
+
+
+def _searchable_view(text: str) -> "tuple[str, list[int], list[int], list[int]]":
+    """``(view, starts, origins, widths)``: ``text`` without its separators
+    (``_SECRET_SPLIT``) and with each percent escape (``%XX``, upper- or
+    lower-case hex) decoded, in one pass; piece ``i`` of the view starts at
+    ``starts[i]`` and comes from ``text[origins[i]:]``, each of its
+    characters standing for ``widths[i]`` characters of the text (1 as
+    written, 3 for an escape, 3 per byte for an encoded UTF-8 sequence).
+    Linear in the length of the text."""
+    parts: list[str] = []
+    starts: list[int] = []
+    origins: list[int] = []
+    widths: list[int] = []
+    length = 0
+
+    def piece(chunk: str, origin: int, width: int) -> None:
+        nonlocal length
+        parts.append(chunk)
+        starts.append(length)
+        origins.append(origin)
+        widths.append(width)
+        length += len(chunk)
+
+    position = 0
+    for match in _SECRET_VIEW_TOKEN.finditer(text):
+        if match.start() > position:
+            piece(text[position : match.start()], position, 1)
+        escapes = match.group(2)
+        if escapes is not None:
+            _decode_escapes(escapes, match.start(), piece)
+        position = match.end()
+    if position < len(text):
+        piece(text[position:], position, 1)
+    return "".join(parts), starts, origins, widths
+
+
+def _split_secret_skeletons() -> "tuple[tuple[str, tuple[tuple[str, ...], ...]], ...]":
+    """``((skeleton, probe), ...)`` for the configured secrets, from a
+    snapshot of the registry: each registered form's searchable view (see
+    :func:`_searchable_view`), with the forms a text can hold each of its
+    probe characters in; recomputed only when the registry holds other
+    values than at the last call."""
+    global _skeleton_cache
+    snapshot = frozenset(tuple(_REGISTERED_SECRETS))
+    if snapshot == _skeleton_cache[0]:
+        return _skeleton_cache[1]
+    skeletons = set()
+    for secret in snapshot:
+        skeleton = _searchable_view(_SECRET_SPLIT.sub("", secret))[0]
+        if len(skeleton) >= _REGISTERED_SECRET_MIN_LENGTH and skeleton != "***":
+            skeletons.add(skeleton)
+    built = tuple(
+        (
+            skeleton,
+            tuple(
+                _probe_forms(c)
+                for c in sorted(set(skeleton), key=_probe_order)[:_SKELETON_PROBE_CHARS]
+            ),
+        )
+        for skeleton in sorted(skeletons)
+    )
+    _skeleton_cache = (snapshot, built)
+    return built
+
+
+def _mask_split_secrets(text: str) -> str:
+    """``text`` with each configured secret (see :func:`register_secret`)
+    masked (``***``) also where the text splits it with whitespace, a line
+    break, a control or format character, or an escaped line break or tab
+    (``_SECRET_SPLIT``) between its characters, and where it percent-encodes
+    any of its characters (``%2F`` or ``%2f`` for ``/``, as
+    ``urllib.parse.quote`` writes it with or without ``safe=''``, or any
+    other choice of characters): from its first character to its last,
+    whatever lies between. Runs after the exact masking.
+
+    Linear in the length of the text: a secret can only match where the
+    text holds each of its characters (as written or as an escape) and is
+    at least as long (checked first, with ``in`` and ``len``; this never
+    skips a real match); only then is the searchable view built once (see
+    :func:`_searchable_view`), each candidate secret is searched in it with
+    ``str.find``, and a match is mapped back to the text through the start
+    and the width of each piece, so the masked span covers every character
+    of the text the match came from. A ``%`` right before a secret whose
+    first characters are hex digits (``%`` then ``ab12...``) is read as an
+    escape by the view; such a secret is also found from its third (or
+    second) character on where the text holds its first characters as
+    written right before. The registry is read from a snapshot. Raises
+    nothing of its own; an error propagates to the caller's fail-closed
+    handling."""
+    if not _REGISTERED_SECRETS:
+        return text
+    skeletons = _split_secret_skeletons()
+    candidates = [
+        skeleton
+        for skeleton, probe in skeletons
+        if len(skeleton) <= len(text)
+        and all(any(form in text for form in forms) for forms in probe)
+    ]
+    if not candidates or not _SECRET_VIEW_TOKEN.search(text):
+        return text
+    view, piece_starts, piece_origins, piece_widths = _searchable_view(text)
+
+    def piece_of(index: int) -> int:
+        return bisect.bisect_right(piece_starts, index) - 1
+
+    def origin(index: int) -> int:
+        piece = piece_of(index)
+        return piece_origins[piece] + (index - piece_starts[piece]) * piece_widths[piece]
+
+    def after(index: int) -> int:
+        # Just past the text characters view character ``index`` came from.
+        piece = piece_of(index)
+        return piece_origins[piece] + (index - piece_starts[piece] + 1) * piece_widths[piece]
+
+    spans = []
+    for skeleton in candidates:
+        start = view.find(skeleton)
+        while start != -1:
+            spans.append((origin(start), after(start + len(skeleton) - 1)))
+            start = view.find(skeleton, start + len(skeleton))
+        if "%" not in text:
+            continue
+        # A '%' before the secret took its first one or two characters
+        # into an escape: find the rest, with those characters as written
+        # right before it in the text.
+        for cut in (1, 2):
+            head, tail = skeleton[:cut], skeleton[cut:]
+            if not all(c in _HEX_DIGITS for c in head):
+                break
+            start = view.find(tail)
+            while start != -1:
+                at = origin(start)
+                if at >= cut and text[at - cut : at] == head:
+                    spans.append((at - cut, after(start + len(tail) - 1)))
+                start = view.find(tail, start + 1)
+    if not spans:
+        return text
+    spans.sort()
+    out = []
+    end = 0
+    for first, last in spans:
+        if first < end:  # overlaps the span just masked: extend it
+            end = max(end, last)
+            continue
+        out.append(text[end:first])
+        out.append("***")
+        end = last
+    out.append(text[end:])
+    return "".join(out)
 
 
 def register_secret(value: Any) -> None:
     """Mask ``value`` (and its percent-encoded and percent-decoded forms)
-    wherever a record or a reply text quotes it, in addition to the
+    wherever a record or a reply text quotes it, also split by whitespace,
+    a line break, a control or format character, or an escaped line break
+    or tab between its characters, and with any of its characters
+    percent-encoded (upper- or lower-case hex; a space also as ``+``) (see
+    :func:`_mask_split_secrets`), in addition to the
     pattern-based masking (see :func:`redact_secrets`). The SDK registers
     the secrets it is configured with (the broker password, the storage
     account key or SAS signature) when its configuration is read; values
@@ -626,6 +1282,7 @@ def register_secret(value: Any) -> None:
     forms = {value}
     try:
         forms.add(_url_quote(value, safe=""))
+        forms.add(_url_quote_plus(value, safe=""))
         forms.add(_url_unquote(value))
     except Exception:  # pragma: no cover - quote/unquote do not fail on text
         pass
@@ -634,17 +1291,103 @@ def register_secret(value: Any) -> None:
             _REGISTERED_SECRETS.add(form)
 
 
+# The settings already reported (once per process each) for holding a
+# secret too short to be masked (see _report_short_secret).
+_SHORT_SECRET_REPORTED: "set[str]" = set()
+# RabbitMQ's published default account: not a secret, not reported.
+_WELL_KNOWN_BROKER_ACCOUNT = ("guest", "guest")
+
+
+def _report_short_secret(setting: str, what: str, value: Any) -> None:
+    """One WARNING per process and setting when ``value`` (a configured
+    secret; ``what`` names it, e.g. "broker password") is shorter than the
+    masking threshold, so it is not masked where a text quotes it (see
+    :func:`register_secret`). Names the setting, never the value; an empty
+    value is not reported."""
+    if not isinstance(value, str) or not value or setting in _SHORT_SECRET_REPORTED:
+        return
+    try:
+        decoded = _url_unquote(value)
+    except Exception:  # pragma: no cover - unquote does not fail on text
+        decoded = value
+    if min(len(value), len(decoded)) >= _REGISTERED_SECRET_MIN_LENGTH:
+        return
+    _SHORT_SECRET_REPORTED.add(setting)
+    logging.getLogger(__name__).warning(
+        "%s: the %s is shorter than %d characters, so the SDK does not mask "
+        "it where a log record or an error text quotes it (it is masked "
+        "only as part of the setting itself). Use a longer %s.",
+        setting,
+        what,
+        _REGISTERED_SECRET_MIN_LENGTH,
+        what,
+    )
+
+
+def _is_loopback(host: "str | None", loopback_hosts: Any) -> bool:
+    """True for a host (as the client library reads it) on this machine; an
+    unknown or empty host is not."""
+    return bool(host) and host in loopback_hosts
+
+
 def register_connection_secrets(rabbitmq_url: Any, blob_conn_string: Any) -> None:
     """Register (see :func:`register_secret`) the password of the broker
     URL and the AccountKey / SharedAccessSignature / sig values of the
-    storage connection string."""
+    storage connection string.
+
+    A configured password, account key or SAS signature shorter than the
+    masking threshold (six characters) is reported by one WARNING per
+    setting that names the setting and not the value. Not reported: RabbitMQ's
+    published default account (``guest`` / ``guest``), and a broker password
+    for a loopback host (``localhost``, ``127.0.0.1``, ``::1``: a broker on
+    the developer's own machine, such as ``admin:admin@localhost``). The
+    host is the one the client library connects to
+    (runtime.security.client_library_host). A broker URL that library
+    cannot read is not reported: the transport start refuses it.
+
+    The password is taken both up to the ``@`` that ends the user info as
+    the masking reads it (:func:`_userinfo_end`: a password holding an
+    unencoded ``/`` and ``@`` is registered whole) and up to the first
+    ``@`` (a valid virtual host holding ``@``, ``amqps://u:p@host/vh@x``,
+    where the first reading runs past the host): both are registered.
+
+    A broker URL whose host cannot be told apart from its credentials (an
+    '@' after the first '/', '?' or '#', or more than one '@' before it; see
+    runtime.security.broker_url_is_ambiguous) also has its pieces that may
+    be part of the password registered (see :func:`register_url_fragments`):
+    the host and the virtual host as the parser reads them may be such
+    pieces, and they are shorter than a registered secret may be."""
     if isinstance(rabbitmq_url, str) and "://" in rabbitmq_url:
         rest = rabbitmq_url.split("://", 1)[1]
+        for at in {_userinfo_end(rest), rest.find("@")}:
+            if at > 0:
+                _user, colon, password = rest[:at].partition(":")
+                if colon:
+                    register_secret(password)
+        # Imported here: runtime.security imports this module.
+        from kbm_ledsas_sdk.runtime.security import (
+            LOOPBACK_HOSTS,
+            _client_library_refuses,
+            ambiguous_url_fragments,
+            client_library_host,
+        )
+
         at = _userinfo_end(rest)
         if at > 0:
-            _user, colon, password = rest[:at].partition(":")
-            if colon:
-                register_secret(password)
+            user, colon, password = rest[:at].partition(":")
+            # Not for a URL the client library refuses: the transport start
+            # refuses it (runtime.security.check_client_library_reads), and
+            # the library reads no host from it, so a loopback URL would
+            # look remote here.
+            if (
+                colon
+                and (user, password) != _WELL_KNOWN_BROKER_ACCOUNT
+                and not _client_library_refuses(rabbitmq_url)
+                and not _is_loopback(client_library_host(rabbitmq_url), LOOPBACK_HOSTS)
+            ):
+                _report_short_secret("KBM_LEDSAS_RABBITMQ_URL", "broker password", password)
+
+        register_url_fragments(ambiguous_url_fragments(rabbitmq_url))
     if isinstance(blob_conn_string, str):
         for part in blob_conn_string.split(";"):
             key, eq, val = part.strip().partition("=")
@@ -652,11 +1395,18 @@ def register_connection_secrets(rabbitmq_url: Any, blob_conn_string: Any) -> Non
                 continue
             if key.strip().lower() in ("accountkey", "sharedaccesssignature", "sharedaccesskey"):
                 register_secret(val.strip())
+                if key.strip().lower() != "sharedaccesssignature":
+                    _report_short_secret(
+                        "KBM_LEDSAS_BLOB_CONN_STRING", f"{key.strip()} value", val.strip()
+                    )
                 if key.strip().lower() == "sharedaccesssignature":
                     for item in val.split("&"):
                         name, eq2, sig = item.partition("=")
                         if eq2 and name.strip().lower() == "sig":
                             register_secret(sig)
+                            _report_short_secret(
+                                "KBM_LEDSAS_BLOB_CONN_STRING", "SAS signature (sig)", sig
+                            )
 
 
 # What a record carries in place of a text that could not be masked: the
@@ -683,14 +1433,30 @@ class _MaskBudget:
         self.left = _MASK_MAX_ITEMS
 
 
+def _walk_items(items: "list[Any]", walk: Any, budget: _MaskBudget) -> "list[Any]":
+    """``walk(item)`` for each of ``items`` while the budget lasts. Once it
+    is spent the walk stops: the items not walked are written as ONE
+    placeholder, so a field's output stays bounded by its input (not one
+    placeholder per item left)."""
+    out: list[Any] = []
+    for item in items:
+        if budget.left <= 0:
+            out.append(_WITHHELD_NESTED)
+            break
+        out.append(walk(item))
+    return out
+
+
 def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
     """``value`` with every text inside it masked (see redact_secrets): a
     string itself, the keys and values of a dict and the items of a list,
     tuple or set (nested ones too, as a copy: the caller's object is never
     changed), and the text another object is written as (its repr, which
     the formatters write in its place). A part deeper than
-    ``_MASK_MAX_DEPTH`` levels, or past ``_MASK_MAX_ITEMS`` items in all,
-    becomes a placeholder (also a structure that contains itself)."""
+    ``_MASK_MAX_DEPTH`` levels becomes a placeholder (also a structure that
+    contains itself); once ``_MASK_MAX_ITEMS`` items in all are walked the
+    walk stops and the rest of each open container becomes ONE placeholder
+    (not one per item left: the output stays bounded by the input)."""
     budget.left -= 1
     if budget.left < 0 or depth > _MASK_MAX_DEPTH:
         return _WITHHELD_NESTED
@@ -702,6 +1468,11 @@ def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
         masked_dict = {}
         changed = False
         for key, item in list(value.items()):
+            if budget.left <= 0:
+                # The budget is spent: one placeholder for the rest.
+                masked_dict[_WITHHELD_NESTED] = _WITHHELD_NESTED
+                changed = True
+                break
             new_key = _mask_value(key, depth + 1, budget) if isinstance(key, str) else key
             new_item = _mask_value(item, depth + 1, budget)
             changed = changed or new_key is not key or new_item is not item
@@ -709,8 +1480,10 @@ def _mask_value(value: Any, depth: int, budget: _MaskBudget) -> Any:
         return masked_dict if changed else value
     if isinstance(value, (list, tuple, set, frozenset)):
         items = list(value)
-        new_items = [_mask_value(item, depth + 1, budget) for item in items]
-        if all(new is old for new, old in zip(new_items, items)):  # noqa: B905
+        new_items = _walk_items(items, lambda item: _mask_value(item, depth + 1, budget), budget)
+        if len(new_items) == len(items) and all(
+            new is old for new, old in zip(new_items, items, strict=True)
+        ):
             return value
         # A copy of the built-in type (a subclass, such as a namedtuple, is
         # written as a list or set either way).
@@ -845,6 +1618,90 @@ def _command_fields(envelope: Any) -> "dict[str, Any]":
     return fields
 
 
+# The identity of the command whose handler is running in this task (and
+# in the threads it starts with asyncio.to_thread, which copy the context):
+# the fields of _command_fields, set by the handler registry around each
+# handler run. None outside a command.
+_current_command: "ContextVar[dict[str, Any] | None]" = ContextVar(
+    "kbm_ledsas_sdk_current_command", default=None
+)
+
+
+def bind_command_fields(fields: "dict[str, Any]") -> "Token[dict[str, Any] | None]":
+    """Make ``fields`` the command identity of the SDK records written in
+    this context until :func:`reset_command_fields` is called with the
+    returned token."""
+    return _current_command.set(dict(fields))
+
+
+def reset_command_fields(token: "Token[dict[str, Any] | None]") -> None:
+    """Undo :func:`bind_command_fields`.
+
+    Never raises: a token made in another context (a coroutine finalized
+    elsewhere) or already used is left alone, so the exception the handler
+    run is ending with is not replaced by this one."""
+    try:
+        _current_command.reset(token)
+    except (ValueError, RuntimeError):
+        pass
+
+
+# The broker connections whose outages the SDK reports itself (one WARNING
+# when the connection is lost, one INFO when it is back). Each watcher has
+# ``reports_broker_record(kind, connection) -> bool``; see
+# ``broker_record_reported``. Weak: a transport that is gone drops out.
+_broker_outage_watchers: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def watch_broker_outages(watcher: Any) -> None:
+    """Register a transport that reports the outages of its broker
+    connection in the SDK log."""
+    _broker_outage_watchers.add(watcher)
+
+
+def unwatch_broker_outages(watcher: Any) -> None:
+    """Remove a transport registered with :func:`watch_broker_outages`."""
+    _broker_outage_watchers.discard(watcher)
+
+
+def broker_record_reported(kind: str, connection: Any) -> bool:
+    """True when a transport reports, in the SDK's own records, the event a
+    client-library record about ``connection`` describes: ``"close"`` (the
+    broker closed the connection; the SDK logs its own WARNING for it),
+    ``"reconnect"`` (a reconnect attempt during an outage the SDK has
+    reported and not yet reported as over) or ``"consumer_cancel"`` (the
+    broker cancelled a consumer; ``connection`` is then the record's
+    ``(consumer tag, channel)`` pair, and the SDK logs its own ERROR for a
+    cancel of its command consumer). Never raises."""
+    try:
+        watchers = list(_broker_outage_watchers)
+    except Exception:  # pragma: no cover - a set changed while copied
+        return False
+    for watcher in watchers:
+        try:
+            if watcher.reports_broker_record(kind, connection):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+class CommandContextFilter(logging.Filter):
+    """Adds the running command's identity (``correlation_id``,
+    ``message_id``, ``command_name``, ``trace_id``, ``idempotency_key``,
+    ``job_id``) to a record written while its handler runs, so a record of
+    a lower layer (a blob call's ``Blob not found``) can be tied to its
+    command. A field the record already carries is kept."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        fields = _current_command.get()
+        if fields:
+            for key, value in fields.items():
+                if key not in record.__dict__:
+                    setattr(record, key, value)
+        return True
+
+
 def setup_logging(
     log_level: str = "INFO",
     log_format: str = "json",
@@ -883,6 +1740,9 @@ def setup_logging(
     # covers the records of every child logger, including one that has no
     # filter of its own); the SDK modules' loggers mask them already.
     handler.addFilter(SecretMaskFilter())
+    # The running command's identity on every SDK record written inside
+    # its handler (the blob layer's records included).
+    handler.addFilter(CommandContextFilter())
 
     # Attach the service-name filter to the HANDLER (not the logger).
     # Logger-level filters only fire on records originated at that exact
@@ -893,6 +1753,8 @@ def setup_logging(
     # log with my service name."
     if service_name:
         handler.addFilter(ServiceNameFilter(service_name))
+    global _process_service_name
+    _process_service_name = service_name or None
 
     handler.setFormatter(formatter)
     logger.addHandler(handler)
@@ -1060,7 +1922,13 @@ def json_log_formatter(datefmt: str | None = None) -> logging.Formatter:
 
     Returns:
         A ``logging.Formatter`` that emits one JSON object per record,
-        including every caller-supplied ``extra={...}`` key.
+        including every caller-supplied ``extra={...}`` key. The broker
+        URL and the storage connection string of the configuration are
+        written ``**redacted**`` (in a field, inside ``dict(config)``, or
+        as a message argument) and the configured secrets ``***``. Once a
+        ``ServiceApp`` runs, a record without a ``service_name`` field (a
+        client library's, your own) gets the service's name, as the SDK's
+        own records do.
 
     Raises:
         TypeError: ``datefmt`` is not a ``str`` (or None). Every record
@@ -1073,7 +1941,9 @@ def json_log_formatter(datefmt: str | None = None) -> logging.Formatter:
             "json_log_formatter(datefmt=...): datefmt is a strftime format "
             f"string (or None), got {type(datefmt).__name__}"
         )
-    return JSONFormatter(datefmt=datefmt)
+    formatter = JSONFormatter(datefmt=datefmt)
+    formatter._stamp_service_name = True
+    return formatter
 
 
 def get_logger(name: str) -> logging.Logger:

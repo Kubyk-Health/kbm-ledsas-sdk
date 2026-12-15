@@ -7,6 +7,7 @@ settings from ``KBM_LEDSAS_*`` environment variables. See
 """
 
 import ipaddress
+import logging
 import os
 import re
 from typing import Any, ClassVar
@@ -23,16 +24,18 @@ from pydantic import (
 
 from kbm_ledsas_sdk.blob.operations import parse_allowed_containers
 from kbm_ledsas_sdk.runtime.security import (
+    INLINE_COMMENT_HINT,
     _is_truthy,
     _read_env,
     check_topology_name_budget,
     check_transport_security,
+    inline_comment_hint,
     parse_bool_env,
     redacted,
 )
 from kbm_ledsas_sdk.utils.logging import masked_logger, register_connection_secrets
 
-_logger = masked_logger(__name__)
+_logger: logging.Logger = masked_logger(__name__)
 
 
 # Free-text settings: any value is accepted, so an inline "# comment" that
@@ -76,14 +79,14 @@ def _int_env(name: str, default: str) -> int:
     """Parse an integer env var, naming the variable on parse failure.
 
     ``int(os.getenv(name, default))`` raises ValueError with only
-    ``invalid literal for int() with base 10: 'abc'`` — a customer with
+    ``invalid literal for int() with base 10: 'abc'`` — a user with
     multiple env vars set can't tell which one was misconfigured. This
     helper names the offending variable in the error so the startup
     message points at the actual knob.
     """
     raw = _env(name, default)
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         if raw == "":
             # Set but empty (``KBM_LEDSAS_PREFETCH=`` in a .env file): refused
@@ -93,7 +96,40 @@ def _int_env(name: str, default: str) -> int:
                 f"{name}={os.getenv(name, default)!r} is empty: unset it to use "
                 f"the default ({default}) or give a whole number"
             ) from None
-        raise ValueError(f"{name}={os.getenv(name, default)!r} is not a valid integer") from None
+        # An inline comment (``KBM_LEDSAS_PREFETCH=10 # per worker`` in an
+        # env file) is read as part of the value: name it.
+        hint = inline_comment_hint(raw)
+        raise ValueError(
+            f"{name}={os.getenv(name, default)!r} is not a valid integer{hint}"
+        ) from None
+    if not _ASCII_WHOLE_NUMBER.fullmatch(raw):
+        # ``int()`` also reads digits of other scripts (``"٦٠"`` is 60),
+        # ``_`` separators and a leading ``+``. Still read, as before; one
+        # WARNING per setting says how to write it.
+        _warn_integer_form_once(name, value)
+    return value
+
+
+# The written form of a whole-number setting: ASCII digits, optional "-".
+_ASCII_WHOLE_NUMBER = re.compile(r"-?[0-9]+")
+_integer_form_warned: set = set()
+
+
+def _warn_integer_form_once(name: str, value: int) -> None:
+    """One WARNING per process and setting whose whole number is written
+    in a form other than ASCII digits (the value is read as ``value``)."""
+    if name in _integer_form_warned:
+        return
+    _integer_form_warned.add(name)
+    _logger.warning(
+        "%s is read as %d, but it is not written with the ASCII digits "
+        "0-9 only (digits of another script, a '_' or a '+'). Write it as "
+        "%d: a future release will refuse any other form.",
+        name,
+        value,
+        value,
+        extra={"setting": name},
+    )
 
 
 def _bool_env(name: str, default: str = "false") -> bool:
@@ -223,6 +259,13 @@ SERVICE_NAME_RULE = (
 )
 
 
+# The errors of the service_name field that break that rule (said in its
+# words by describe_config_errors).
+_SERVICE_NAME_RULE_ERRORS = frozenset(
+    {"string_pattern_mismatch", "string_too_short", "string_too_long"}
+)
+
+
 def service_name_problem(value: Any) -> str | None:
     """Why ``value`` cannot be a service name (the rule of the
     ``service_name`` setting), or None."""
@@ -244,6 +287,10 @@ def describe_config_errors(error: ValidationError) -> str:
         loc = err.get("loc", ())
         msg = str(err.get("msg", "")).removeprefix("Value error, ")
         field = str(loc[0]) if loc else ""
+        if field == "service_name" and err.get("type") in _SERVICE_NAME_RULE_ERRORS:
+            # The rule in words, as ServiceApp(service_name=...) says it,
+            # instead of the pattern the field checks.
+            msg = SERVICE_NAME_RULE
         var = _FIELD_ENV_VARS.get(field)
         if not field:
             label = ""
@@ -262,6 +309,11 @@ def describe_config_errors(error: ValidationError) -> str:
                 label = var
             else:
                 label = f"{var}={_shown_setting(raw)}"
+        if var is not None and field not in _SECRET_FIELDS and INLINE_COMMENT_HINT not in msg:
+            # An inline "# comment" read into the value: say so for
+            # every refused setting, not only the whole numbers.
+            if inline_comment_hint(_read_env(var)):
+                msg = f"{msg} ({INLINE_COMMENT_HINT})"
         if msg:
             parts.append(f"{label}: {msg}" if label else msg)
     return "; ".join(parts) if parts else str(error)
@@ -331,19 +383,19 @@ class SDKConfig(BaseModel):
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-]*$",
     )
     tenant: str | None = Field(
-        None,
+        default=None,
         description="Tenant identifier (optional). Same URL-safe shape as service_name.",
         min_length=1,
         max_length=64,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-]*$",
     )
 
-    rabbitmq_url: str | None = Field(None, description="RabbitMQ connection URL")
+    rabbitmq_url: str | None = Field(default=None, description="RabbitMQ connection URL")
 
     # Blob storage
-    blob_conn_string: str | None = Field(None, description="Azure Blob connection string")
+    blob_conn_string: str | None = Field(default=None, description="Azure Blob connection string")
     blob_container: str = Field(
-        "dev",
+        default="dev",
         description=(
             "Informational: logged at startup as default_container; every "
             "upload and download names its own container"
@@ -351,12 +403,12 @@ class SDKConfig(BaseModel):
     )
 
     # Performance
-    prefetch: int = Field(10, ge=1, le=1000, description="Message prefetch count")
-    concurrency: int = Field(4, ge=1, le=100, description="Max concurrent handlers")
+    prefetch: int = Field(default=10, ge=1, le=1000, description="Message prefetch count")
+    concurrency: int = Field(default=4, ge=1, le=100, description="Max concurrent handlers")
 
     # Logging
-    log_level: str = Field("INFO", description="Log level (DEBUG, INFO, WARNING, ERROR)")
-    log_format: str = Field("json", description="Log format (json or text)")
+    log_level: str = Field(default="INFO", description="Log level (DEBUG, INFO, WARNING, ERROR)")
+    log_format: str = Field(default="json", description="Log format (json or text)")
 
     # Error handling and retry
     #
@@ -367,15 +419,15 @@ class SDKConfig(BaseModel):
     # well above any sane production setting and well below the broker's
     # 128 MiB frame-max + protocol limits.
     handler_timeout: int = Field(
-        1800,
+        default=1800,
         ge=0,
         le=86400,
         description="Handler timeout in seconds (0=disabled, max 86400=1 day)",
     )
-    max_retries: int = Field(3, ge=0, le=100, description="Maximum retry attempts")
-    generic_errors: bool = Field(False, description="Return generic error messages")
+    max_retries: int = Field(default=3, ge=0, le=100, description="Maximum retry attempts")
+    generic_errors: bool = Field(default=False, description="Return generic error messages")
     max_payload_bytes: int = Field(
-        16 * 1024 * 1024,
+        default=16 * 1024 * 1024,
         ge=0,
         le=256 * 1024 * 1024,
         description=(
@@ -387,20 +439,20 @@ class SDKConfig(BaseModel):
 
     # Health endpoints
     health_port: int = Field(
-        8090,
+        default=8090,
         ge=0,
         le=65535,
         description="HTTP port for liveness/readiness endpoints (0 disables)",
     )
     health_host: str = Field(
-        "127.0.0.1",
+        default="127.0.0.1",
         description=(
             "Bind address for the health server (default: loopback only): "
             "an IPv4 or IPv6 address, or a host name"
         ),
     )
     health_verbose: bool = Field(
-        False,
+        default=False,
         description=(
             "If True, health endpoints include SDK version, service "
             "name, and check-by-check status (fingerprintable, useful "
@@ -410,7 +462,7 @@ class SDKConfig(BaseModel):
     )
 
     connect_timeout: int = Field(
-        15,
+        default=15,
         ge=1,
         le=300,
         description=(
@@ -419,7 +471,7 @@ class SDKConfig(BaseModel):
     )
 
     heartbeat: int = Field(
-        DEFAULT_HEARTBEAT_S,
+        default=DEFAULT_HEARTBEAT_S,
         ge=0,
         le=600,
         description=(
@@ -430,7 +482,7 @@ class SDKConfig(BaseModel):
     )
 
     allowed_containers: frozenset[str] | None = Field(
-        None,
+        default=None,
         description=(
             "Containers handler code may use through ctx.blob "
             "(KBM_LEDSAS_ALLOWED_CONTAINERS, comma-separated); None (unset or "
@@ -536,7 +588,7 @@ class SDKConfig(BaseModel):
            127-byte protocol limit.
         2. Cleartext-AMQP refusal. Running the check here at
            config-load (rather than inside ``DirectTransport.start``)
-           means the customer sees a clean
+           means the user sees a clean
            ``Configuration error: amqp:// to non-loopback host ...``
            on the first line of output, rather than the same error
            buried after ~7 INFO lines of half-built transport state.
