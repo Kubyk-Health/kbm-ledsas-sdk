@@ -3638,7 +3638,7 @@ the queue and the logs.
 ---
 
 **Version:** 0.3.7
-**Release:** 2026-12-15
+**Release:** 2026-12-16
 
 ### Version history
 
