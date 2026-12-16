@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.7] - 2026-12-15
+## [0.3.7] - 2026-12-16
 
 Hardening release, upgrading from 0.3.6. No public method or parameter was removed or renamed. Where
 a value will be refused later, this release logs one WARNING that says so and still accepts it; each
