@@ -120,7 +120,7 @@ active:
 ```bash
 # Both images pinned by tag and digest (Docker uses the digest): the same images on every machine.
 docker run -d --name ledsas-quickstart-rabbitmq -p 127.0.0.1:5672:5672 \
-  rabbitmq:4.1.8-management-alpine@sha256:474713004388f78230bfc9ab8e941b22704f285da890d6c28cdbb7bd7f97fa3e
+  rabbitmq:4.1.8-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
 docker run -d --name ledsas-quickstart-azurite -p 127.0.0.1:10000:10000 \
   mcr.microsoft.com/azure-storage/azurite:3.34.0@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9 \
   azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
@@ -446,7 +446,7 @@ CMD ["python", "my_service.py"]
   Python, not a virtual environment: a virtual environment gets its own pip, which that step does
   not remove, so its check fails the build. The base image keeps `setuptools`, `wheel` and Python's
   bundled `ensurepip`, which holds the same pip and setuptools releases the image installs
-  (pip 26.3 and setuptools 84.2.1 in 0.3.7). Like any Alpine image, it
+  (pip 26.3.1 and setuptools 84.2.1 in 0.3.7). Like any Alpine image, it
   also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and
   `nc` among them.
 - Never list `kbm-ledsas-sdk` in your `requirements.txt`: the image pins its SDK version.

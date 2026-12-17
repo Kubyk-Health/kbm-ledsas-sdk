@@ -68,7 +68,8 @@ among them.
 
 | Image tag | kbm-ledsas-sdk | Python | OS | Platforms | Digest at release |
 |-----------|----------------|--------|----|-----------|-------------------|
-| `0.3.7-current` | 0.3.7 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.7; build on this tag |
+| `0.3.7-current` | 0.3.7 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.7 (on 2026-12-16, the same image as `0.3.7`); build on this tag |
+| `0.3.7`   | 0.3.7 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:54d1c69500e7e39b0f9355c79f84772b8fc6cb7c17ca4a32311dfba7cb268fa3`; carries an SBOM attestation; the first image of the release (pip 26.3.1, setuptools 84.2.1) |
 | `0.3.6-current` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | moves to each new security rebuild of 0.3.6 (on 2026-11-15, the same image as `0.3.6-r4`); build on this tag |
 | `0.3.6-r4` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:c6d00433361c7d289522d50e5280c7b7be9c45de9de1f7bd0ed073f162a8daa3`; carries an SBOM attestation; security rebuild, the image `0.3.6-current` names on 2026-11-15 |
 | `0.3.6-r3` | 0.3.6 | 3.11 | Alpine Linux (musl libc) | `linux/amd64`, `linux/arm64` | `sha256:aa84652080b1cc9d08f6f7c1cc43ed811913113315a8c2477206ee1eb7ee8928`; carries an SBOM attestation; same content as `0.3.6-r4`; superseded: use `0.3.6-current` |
@@ -78,9 +79,9 @@ among them.
 | `latest`  | the newest release | | | | |
 
 There is no image for a number that was not released. The image is built by the project
-maintainers; its build recipe is maintained by them and is not published, so the image carries no
-`org.opencontainers.image.source` label (its `org.opencontainers.image.documentation` label names
-this project). Verify an image by its digest: the table above lists each image's digest
+maintainers. It carries no `org.opencontainers.image.source` label (its
+`org.opencontainers.image.documentation` label names this project). Its provenance attestation
+names the repository and revision it was built from and includes its Dockerfile. Verify an image by its digest: the table above lists each image's digest
 (`docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:<tag>` shows it too),
 and,
 where the table says the image carries an SBOM attestation, read it with
@@ -92,8 +93,8 @@ the [current COMPATIBILITY.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/bl
 The copy of this file in a release's source archive, or at its tag, can lack the digests of images
 published after that release.
 
-The images of 0.3.7 (`0.3.7`, then each `0.3.7-r<N>`) are added to the table above, with their
-digests, on the default branch once each is published. To pin one yourself before that, run
+Each security rebuild of 0.3.7 (`0.3.7-r<N>`) is added to the table above, with its digest, on
+the default branch once it is published. To pin the image `0.3.7-current` names now, run
 `docker buildx imagetools inspect ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current --format
 '{{.Manifest.Digest}}'` and build `FROM ghcr.io/kebormed/kbm-ledsas-base-direct:0.3.7-current@sha256:<digest>`
 ("Pin the base image by digest yourself" in the
