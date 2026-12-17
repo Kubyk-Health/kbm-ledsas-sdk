@@ -90,7 +90,7 @@ jobs:
     services:
       rabbitmq:
         # The image of examples/hello_world_service/deploy/local, pinned by digest.
-        image: rabbitmq:4.1.8-management-alpine@sha256:474713004388f78230bfc9ab8e941b22704f285da890d6c28cdbb7bd7f97fa3e
+        image: rabbitmq:4.1.8-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
         ports:
           - 5672:5672
         options: >-

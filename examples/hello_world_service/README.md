@@ -151,7 +151,7 @@ docker run --rm --network "${HELLO_WORLD_NETWORK:-hello-world-net}" --env-file .
   install into the base image's Python, not a virtual environment; the step fails the build if an
   installed copy of pip is left. The base image keeps `setuptools`, `wheel` and Python's bundled
   `ensurepip`: removing pip removes only the installed copy the build uses, not the means to bring
-  one back. `ensurepip` holds the same pip and setuptools releases the image installs (pip 26.3 and
+  one back. `ensurepip` holds the same pip and setuptools releases the image installs (pip 26.3.1 and
   setuptools 84.2.1 in 0.3.7), so a virtual environment would get those, with a pip of its own
   that the step does not remove: that is why the image must not create a virtual environment or
   run `ensurepip`. Install everything at build

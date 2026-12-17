@@ -342,18 +342,29 @@ def test_the_docs_show_how_to_pin_the_base_image_yourself(rel):
     "rel", PIN_DOCS + ["examples/hello_world_service/Dockerfile", "CHANGELOG.md"]
 )
 def test_no_digest_is_written_down_for_an_unpublished_image(rel):
-    # The 0.3.7 images are published after the release: their digests are added on the
-    # default branch then, never guessed here.
+    # A 0.3.7 image's digest is written down only in COMPATIBILITY.md, once the image is
+    # published: the guides build on the tag and pin a digest the reader looks up.
     for m in re.finditer(r"0\.3\.7(?:-current|-r[0-9]+)?@sha256:([0-9a-f]+)", read(rel)):
         pytest.fail(f"{rel}: a digest for a 0.3.7 image: {m.group(0)}")
-    for row in re.findall(r"^\| `0\.3\.7[^`]*` \|.*$", read("COMPATIBILITY.md"), re.M):
-        assert "sha256:" not in row, row
+    rows = re.findall(r"^\| `(0\.3\.7[^`]*)` +\|(.*)$", read("COMPATIBILITY.md"), re.M)
+    assert [tag for tag, _ in rows][:2] == ["0.3.7-current", "0.3.7"], rows
+    for tag, rest in rows:
+        if tag == "0.3.7":
+            assert re.findall(r"sha256:[0-9a-f]{64}", rest) == [PUBLISHED_0_3_7], rest
+        else:
+            assert "sha256:" not in rest, (tag, rest)
+
+
+# The first 0.3.7 image as published (the multi-platform index); the security rebuilds
+# of 0.3.7 are added to COMPATIBILITY.md as each is published.
+PUBLISHED_0_3_7 = "sha256:54d1c69500e7e39b0f9355c79f84772b8fc6cb7c17ca4a32311dfba7cb268fa3"
 
 
 def test_compatibility_says_when_the_0_3_7_rows_come():
     text = flat(read("COMPATIBILITY.md"))
     assert (
-        "The images of 0.3.7 (`0.3.7`, then each `0.3.7-r<N>`) are added to the table above" in text
+        "Each security rebuild of 0.3.7 (`0.3.7-r<N>`) is added to the table above, with its digest,"
+        in text
     )
 
 

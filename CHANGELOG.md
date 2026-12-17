@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- COMPATIBILITY.md lists the first 0.3.7 base image, `0.3.7`, with its digest, and the 0.3.6 security
+  rebuilds `0.3.6-r5` to `0.3.6-r9`; `0.3.6-current` now names `0.3.6-r9`.
+- The 0.3.7 base image installs pip 26.3.1, not 26.3 as the 0.3.7 README, UPGRADING.md, this
+  changelog's 0.3.7 entry and the example README say; setuptools 84.2.1 is right. The README,
+  UPGRADING.md and the example README now say 26.3.1.
+- The RabbitMQ image pinned in the README, the example's compose file and CI is the current build
+  of `4.1.8-management-alpine` (`sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9`).
+
 ## [0.3.7] - 2026-12-16
 
 Hardening release, upgrading from 0.3.6. No public method or parameter was removed or renamed. Where

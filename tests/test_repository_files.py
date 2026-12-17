@@ -263,12 +263,13 @@ def test_compatibility_describes_the_base_image():
 
 
 def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
-    """The recipe is not published: the text says so, names no recipe a reader
-    could rebuild from, and points to what each release lists (the digest; the
+    """The text names no recipe a reader could rebuild from, makes no claim about
+    where the recipe lives, and points to what each release lists (the digest; the
     SBOM attestation only where the table says the image carries one)."""
     base = " ".join(section(read("COMPATIBILITY.md"), "Container base image").split())
     assert "same recipe" not in base
-    assert "is maintained by them and is not published" in base
+    assert "not published" not in base
+    assert "provenance attestation" not in base
     assert "carries no `org.opencontainers.image.source` label" in base
     assert "Verify an image by its digest: the table above lists each image's digest" in base
     # where a digest published after the release tag is recorded
@@ -1145,7 +1146,7 @@ def test_the_base_image_bundle_is_described_as_it_is_in_0_3_7(rel):
     if rel == "UPGRADING.md":
         text = text.split("## Upgrading to 0.3.6", 1)[0]
     assert "the same pip and setuptools releases the image installs" in text, rel
-    assert "pip 26.3 and setuptools 84.2.1" in text, rel
+    assert "pip 26.3.1 and setuptools 84.2.1" in text, rel
     assert not re.search(
         r"whose pip and setuptools are old releases|brings back old pip", text
     ), rel
