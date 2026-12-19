@@ -1328,7 +1328,11 @@ def test_the_base_image_bundle_is_described_as_it_is_in_0_3_7(rel):
     if rel == "UPGRADING.md":
         text = text.split("## Upgrading to 0.3.6", 1)[0]
     assert "the same pip and setuptools releases the image installs" in text, rel
-    assert "pip 26.3.1 and setuptools 84.2.1" in text, rel
+    if rel == "UPGRADING.md":  # the released 0.3.7 section, kept as released
+        assert "pip 26.3.1 and setuptools 84.2.1" in text, rel
+    else:  # the current docs: floors, never the exact release of a moving channel
+        assert "pip 26.3.1 or later and setuptools 84.2.1 or later" in text, rel
+        assert "pip 26.3.1 and setuptools 84.2.1" not in text, rel
     assert not re.search(
         r"whose pip and setuptools are old releases|brings back old pip", text
     ), rel
