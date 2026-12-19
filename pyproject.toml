@@ -7,7 +7,7 @@
 # so is the sdist once .github/scripts/normalize_sdist.py has set its archive
 # headers (owner and group 0, every time SOURCE_DATE_EPOCH). Keep these pins
 # equal to .github/release-requirements.in. Bump deliberately.
-requires = ["setuptools==84.0.0", "wheel==0.48.0"]
+requires = ["setuptools==84.2.1", "wheel==0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
