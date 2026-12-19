@@ -1,0 +1,6 @@
+# The aio-pika 9.x cell of .github/workflows/ci.yml: the lowest major the
+# dependency range admits, with the aiormq it needs. Compiled together with
+# pyproject.toml and ci-requirements.in (the header of
+# .github/ci-aio-pika9-requirements.txt).
+aio-pika>=9.4.0,<10
+aiormq<7

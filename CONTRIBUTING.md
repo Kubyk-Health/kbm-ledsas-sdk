@@ -17,6 +17,19 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"          # pytest, ruff, black, mypy, build, twine
 ```
 
+CI installs the same tools at the versions of a hash-pinned lock, `.github/ci-requirements.txt`
+(and `.github/ci-aio-pika9-requirements.txt` for the `aio-pika` 9.x cell), then the package with
+`--no-deps`. To use the lock locally:
+
+```bash
+pip install --require-hashes -r .github/ci-requirements.txt
+pip install --no-deps --no-build-isolation -e .
+```
+
+When you change the dependencies, the `dev` extra or `[build-system]` in `pyproject.toml`,
+regenerate both locks with the `uv pip compile` command in the header of each (a test checks that
+the locks hold a version inside every range).
+
 ## Running the tests
 
 ```bash

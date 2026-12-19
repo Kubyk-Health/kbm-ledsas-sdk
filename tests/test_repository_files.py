@@ -5,6 +5,7 @@ guides, workflows, packaging files), not the package: they run from a clone,
 and the sdist does not carry them (MANIFEST.in prunes tests/).
 """
 
+import json
 import os
 import re
 import shutil
@@ -437,7 +438,10 @@ def test_release_uploads_carry_attestations_and_contributing_says_how_to_check_t
     assert "attestations: false" not in read(".github/workflows/release.yml")
     releases = section(read("CONTRIBUTING.md"), "Releases (maintainers)").replace("\\\n", " ")
     releases = " ".join(releases.split())
-    assert "pypi-attestations verify pypi --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk" in releases
+    assert (
+        "pypi-attestations verify pypi --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk"
+        in releases
+    )
     assert "https://pypi.org/integrity/kbm-ledsas-sdk/" in releases
 
 
@@ -804,6 +808,132 @@ def test_the_build_backend_pins_are_the_release_toolchain_pins():
     for pin in backend:
         assert pin in lock_in, pin
     assert [ln for ln in lock_in if re.match(r"(?:setuptools|wheel)\b", ln)] == backend
+
+
+@pytest.mark.parametrize("workflow", ALL_WORKFLOWS)
+def test_every_job_runs_on_a_pinned_runner_image(workflow):
+    # ubuntu-latest moves to a new image on GitHub's schedule; every job names one.
+    labels = re.findall(r"^\s+runs-on: (.+)$", read(f".github/workflows/{workflow}"), re.M)
+    assert labels, workflow
+    for label in labels:
+        assert re.fullmatch(r"ubuntu-\d\d\.04", label.strip()), (workflow, label)
+
+
+CI_LOCKS = {
+    ".github/ci-requirements.txt": [".github/ci-requirements.in"],
+    ".github/ci-aio-pika9-requirements.txt": [
+        ".github/ci-requirements.in",
+        ".github/ci-aio-pika9-requirements.in",
+    ],
+}
+
+
+def lock_pins(rel: str) -> list[tuple[str, str, str, int]]:
+    """(name, version, marker, number of hashes) of each pin of a hash-pinned lock."""
+    from packaging.utils import canonicalize_name
+
+    text = read(rel)
+    pins = []
+    for block in re.split(r"\n(?=[A-Za-z0-9])", text):
+        head = re.match(r"([A-Za-z0-9_.-]+)==([^\s;\\]+)(?:\s*;\s*([^\\\n]+?))?\s*\\?\n", block)
+        if head:
+            name, version, marker = head.groups()
+            pins.append(
+                (canonicalize_name(name), version, marker or "", block.count("--hash=sha256:"))
+            )
+    return pins
+
+
+def ci_pythons() -> list[str]:
+    ci = read(".github/workflows/ci.yml")
+    return json.loads(re.search(r"^\s+python-version: (\[.*\])$", ci, re.M).group(1))
+
+
+@pytest.mark.parametrize("lock", sorted(CI_LOCKS))
+def test_ci_lock_pins_what_the_package_and_its_dev_extra_require(lock):
+    """The hash-pinned CI lock holds, for every Python of the CI matrix on Linux, a
+    version inside each range of pyproject.toml (dependencies, the dev extra, the
+    build backend) and of its .in files: regenerate it (the command is in its header)
+    when one of them changes."""
+    from packaging.markers import Marker, default_environment
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    pins = lock_pins(lock)
+    assert pins, lock
+    for name, version, _marker, hashes in pins:
+        assert hashes >= 1, (lock, name)
+    project = tomllib.loads(read("pyproject.toml"))
+    wanted = list(project["project"]["dependencies"])
+    wanted += project["project"]["optional-dependencies"]["dev"]
+    wanted += project["build-system"]["requires"]
+    for rel in CI_LOCKS[lock]:
+        wanted += [
+            ln.strip() for ln in read(rel).splitlines() if ln.strip() and not ln.startswith("#")
+        ]
+    pythons = ci_pythons() if lock == ".github/ci-requirements.txt" else ["3.11"]
+    for python in pythons:
+        env = default_environment()
+        env.update(
+            python_version=python,
+            python_full_version=f"{python}.0",
+            sys_platform="linux",
+            platform_system="Linux",
+            platform_machine="x86_64",
+            os_name="posix",
+            implementation_name="cpython",
+            platform_python_implementation="CPython",
+        )
+        here = {
+            name: Version(version)
+            for name, version, marker, _ in pins
+            if not marker or Marker(marker).evaluate(env)
+        }
+        for line in wanted:
+            req = Requirement(line)
+            if req.marker and not req.marker.evaluate(env):
+                continue
+            name = canonicalize_name(req.name)
+            assert name in here, (lock, python, line)
+            assert req.specifier.contains(here[name], prereleases=True), (
+                lock,
+                python,
+                line,
+                str(here[name]),
+            )
+
+
+def test_ci_lock_build_backend_is_the_build_system_pins():
+    backend = tomllib.loads(read("pyproject.toml"))["build-system"]["requires"]
+    lock_in = [ln for ln in read(".github/ci-requirements.in").splitlines() if ln[:1].isalpha()]
+    assert lock_in == backend
+
+
+def test_ci_installs_its_toolchain_from_the_hash_pinned_lock():
+    ci = read(".github/workflows/ci.yml")
+    installs = [ln.strip() for ln in _code_lines("ci.yml") if re.search(r"\bpip install\b", ln)]
+    assert installs
+    for line in installs:
+        if "--require-hashes" in line:
+            # The test jobs' lock, or the release toolchain lock (the build job).
+            assert re.search(
+                r'-r (?:"\$LOCK"|\.github/(?:ci|release)-requirements\.txt)$', line
+            ), line
+        else:
+            # The package itself: no dependency and no build backend from outside the lock.
+            assert line == "pip install --no-deps --no-build-isolation -e .", line
+    for lock in CI_LOCKS:
+        assert lock in ci, lock
+    # pip check after each install: the lock holds what the installed package requires.
+    for job in ("test", "integration"):
+        install = _jobs("ci.yml")[job].split("- name: Install", 1)[1].split("\n      - ", 1)[0]
+        assert "pip install --no-deps --no-build-isolation -e ." in install, job
+        lines = [ln.strip() for ln in install.splitlines()]
+        assert "pip check" in lines, job
+        assert lines.index("pip check") > lines.index(
+            "pip install --no-deps --no-build-isolation -e ."
+        ), job
 
 
 def test_contributing_names_the_pins_updated_by_hand():
@@ -1606,7 +1736,10 @@ def test_ci_unit_tests_fail_on_a_warning_and_cover_aio_pika_9():
     unit = [s for s in steps("ci.yml") if '-m "not integration"' in s]
     assert unit and all("-W error" in s for s in unit), unit
     test_job = _jobs("ci.yml")["test"]
-    assert 'aio-pika: "9"' in test_job and '"aio-pika>=9.4.0,<10"' in test_job
+    assert 'aio-pika: "9"' in test_job and ".github/ci-aio-pika9-requirements.txt" in test_job
+    assert "aio-pika>=9.4.0,<10" in read(".github/ci-aio-pika9-requirements.in").splitlines()
+    pinned = {n: v for n, v, _, _ in lock_pins(".github/ci-aio-pika9-requirements.txt")}
+    assert pinned["aio-pika"].startswith("9."), pinned["aio-pika"]
 
 
 def test_every_tool_table_in_pyproject_is_a_tool_the_repository_installs():
