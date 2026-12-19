@@ -425,6 +425,22 @@ def test_pypi_check_compares_the_build_digests():
     assert 'pathlib.Path("dist")' not in check
 
 
+def test_release_uploads_carry_attestations_and_contributing_says_how_to_check_them():
+    # PEP 740: each file is uploaded with an attestation of this workflow's Trusted
+    # Publishing identity. The action's default is on; the workflow states it, so a
+    # change of default (or an edit of the step) cannot drop it unnoticed.
+    jobs = _jobs("release.yml")
+    for name in ("publish-pypi", "publish-testpypi"):
+        publish = jobs[name].split("pypa/gh-action-pypi-publish@", 1)[1].split("\n      - ", 1)[0]
+        assert re.search(r"^          attestations: true$", publish, re.M), name
+        assert "password:" not in publish, name  # Trusted Publishing, no token
+    assert "attestations: false" not in read(".github/workflows/release.yml")
+    releases = section(read("CONTRIBUTING.md"), "Releases (maintainers)").replace("\\\n", " ")
+    releases = " ".join(releases.split())
+    assert "pypi-attestations verify pypi --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk" in releases
+    assert "https://pypi.org/integrity/kbm-ledsas-sdk/" in releases
+
+
 def test_release_publish_is_checked_against_pypi():
     publish = "\n".join(s for s in steps("release.yml") if "pypi" in s.lower())
     if "skip-existing: true" in publish:

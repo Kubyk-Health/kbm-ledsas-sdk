@@ -224,6 +224,26 @@ to PyPI (Trusted Publishing), and attaches the files and an SBOM to the Release.
 ruleset that lets only maintainers create `v*` tags, an environment `pypi` with required
 reviewers and a `v*` tag rule, and an environment `testpypi` limited to `main`.
 
+Each file goes to PyPI with a [PEP 740](https://peps.python.org/pep-0740/) attestation, signed
+with the Trusted Publishing identity of the `Release` workflow of this repository (environment
+`pypi`). PyPI serves it from its integrity API
+(`https://pypi.org/integrity/kbm-ledsas-sdk/<version>/<file name>/provenance`). After a release,
+check both files from a clone at the release tag (the version is read from `pyproject.toml`):
+
+```bash
+(
+  VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+  python3 -m venv /tmp/attestation-check && /tmp/attestation-check/bin/pip install --quiet pypi-attestations || exit 1
+  for f in "kbm_ledsas_sdk-${VERSION}-py3-none-any.whl" "kbm_ledsas_sdk-${VERSION}.tar.gz"; do
+    /tmp/attestation-check/bin/pypi-attestations verify pypi \
+      --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk "pypi:${f}" || exit 1
+  done
+)
+```
+
+Each file prints `OK: <file name>`; a file without an attestation, or with one signed by
+another repository, fails the block (exit status 1).
+
 A release pull request is never squash-merged: it is merged with a merge commit, so the
 release commit, signed off by its author, stays on `main` unchanged and is the commit the tag
 names. The merge commit takes the message prepared with the release, pasted unchanged in place
