@@ -12,7 +12,7 @@ Requires **Python 3.11+**.
 ```bash
 git clone https://github.com/Kubyk-Health/kbm-ledsas-sdk.git
 cd kbm-ledsas-sdk
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"          # pytest, ruff, black, mypy, build, twine
 ```

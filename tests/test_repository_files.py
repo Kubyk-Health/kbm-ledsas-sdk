@@ -346,6 +346,31 @@ def test_upgrading_shows_the_handler_registration_errors():
     assert "--upgrade-strategy eager" in text
 
 
+def test_the_live_test_runs_the_readme_rabbitmq_image_with_its_digest():
+    from tests.integration.test_readme_quickstart_live import README_RABBITMQ_IMAGE
+
+    quickstart = README[README.index("## Quickstart") : README.index("### Send it a command")]
+    found = README_RABBITMQ_IMAGE.search(quickstart)
+    assert found, "no RabbitMQ image in the README quickstart"
+    image = found.group(1)
+    assert re.fullmatch(r"rabbitmq:[0-9][\w.-]*@sha256:[0-9a-f]{64}", image), image
+    ci = read(".github/workflows/ci.yml")
+    assert re.search(rf"^\s+image: {re.escape(image)}$", ci, re.M), image  # the image CI runs
+    # A tag without a digest is still read whole; a digest that is cut short is not taken.
+    assert README_RABBITMQ_IMAGE.search(" rabbitmq:4.1.8-management-alpine\n").group(1) == (
+        "rabbitmq:4.1.8-management-alpine"
+    )
+    assert not README_RABBITMQ_IMAGE.search(" rabbitmq:4.1.8@sha256:0536ef62 ")
+
+
+def test_contributing_creates_the_environment_with_python3():
+    # Before a virtual environment exists, `python` is missing on many systems
+    # (macOS, Debian and Ubuntu install `python3` only).
+    setup = section(read("CONTRIBUTING.md"), "Development setup")
+    assert "python3 -m venv .venv" in setup
+    assert not re.search(r"^python -m venv", setup, re.M)
+
+
 def test_contributing_documents_the_integration_tests():
     text = read("CONTRIBUTING.md")
     assert "pytest -m integration" in text
