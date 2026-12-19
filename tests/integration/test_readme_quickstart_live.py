@@ -64,6 +64,9 @@ CONTAINER_PREFIX = os.environ.get("LEDSAS_TEST_CONTAINER_PREFIX") or "ledsas-qui
 README_EXCHANGE = "cmd.csv-processor.v1"
 README_QUEUE = "queue.csv-processor.v1"
 README_REPLY_EXCHANGE = 'f"reply-ex-quickstart-{uuid.uuid4().hex[:8]}"'
+# The README's RabbitMQ image as it is written, its digest included: Docker then
+# runs exactly the image the README pins (by its digest), as CI does.
+README_RABBITMQ_IMAGE = re.compile(r"\s(rabbitmq:[0-9][\w.-]*(?:@sha256:[0-9a-f]{64})?)(?=\s|$)")
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -298,7 +301,7 @@ def test_the_rabbitmq_wait_ends_when_the_port_is_taken(tmp_path):
     rabbit_and_wait = "\n".join(
         [lines[start]] + [ln for ln in lines[start + 1 : end] if "azurite" not in ln]
     )
-    image = re.search(r"\s(rabbitmq:[0-9][\w.-]*)", rabbit_and_wait).group(1)
+    image = README_RABBITMQ_IMAGE.search(rabbit_and_wait).group(1)
     name = f"{CONTAINER_PREFIX}-{uuid.uuid4().hex[:8]}"
     holder = f"{name}-holder"
     try:

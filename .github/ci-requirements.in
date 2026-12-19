@@ -1,0 +1,7 @@
+# The test toolchain of .github/workflows/ci.yml (the test and integration
+# jobs), next to pyproject.toml, which the compile command in the header of
+# .github/ci-requirements.txt reads for the runtime dependencies and the dev
+# extra: the build backend of the editable install (pyproject.toml
+# [build-system]; kept equal, a test checks it).
+setuptools==84.2.1
+wheel==0.48.0

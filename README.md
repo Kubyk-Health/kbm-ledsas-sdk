@@ -446,8 +446,8 @@ CMD ["python", "my_service.py"]
   Python, not a virtual environment: a virtual environment gets its own pip, which that step does
   not remove, so its check fails the build. The base image keeps `setuptools`, `wheel` and Python's
   bundled `ensurepip`, which holds the same pip and setuptools releases the image installs
-  (pip 26.3.1 and setuptools 84.2.1 in 0.3.7). Like any Alpine image, it
-  also has the package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and
+  (pip 26.3.1 or later and setuptools 84.2.1 or later). Like any Alpine image, it also has the
+  package manager `apk` (it installs only as root) and BusyBox's tools, `wget` and
   `nc` among them.
 - Never list `kbm-ledsas-sdk` in your `requirements.txt`: the image pins its SDK version.
 - Alpine uses musl libc: packages without `musllinux` wheels (torch, onnxruntime, ...) do not install.

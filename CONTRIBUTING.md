@@ -12,10 +12,23 @@ Requires **Python 3.11+**.
 ```bash
 git clone https://github.com/Kubyk-Health/kbm-ledsas-sdk.git
 cd kbm-ledsas-sdk
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"          # pytest, ruff, black, mypy, build, twine
 ```
+
+CI installs the same tools at the versions of a hash-pinned lock, `.github/ci-requirements.txt`
+(and `.github/ci-aio-pika9-requirements.txt` for the `aio-pika` 9.x cell), then the package with
+`--no-deps`. To use the lock locally:
+
+```bash
+pip install --require-hashes -r .github/ci-requirements.txt
+pip install --no-deps --no-build-isolation -e .
+```
+
+When you change the dependencies, the `dev` extra or `[build-system]` in `pyproject.toml`,
+regenerate both locks with the `uv pip compile` command in the header of each (a test checks that
+the locks hold a version inside every range).
 
 ## Running the tests
 
@@ -71,7 +84,7 @@ Every pull request runs these checks; all must pass except the advisory `mypy sr
 | Typing of the public modules (`ci.yml`) | `MYPYPATH=src mypy --strict --follow-imports=silent src/kbm_ledsas_sdk/models src/kbm_ledsas_sdk/runtime/context.py src/kbm_ledsas_sdk/blob/operations.py src/kbm_ledsas_sdk/blob/direct_operations.py src/kbm_ledsas_sdk/utils/logging.py src/kbm_ledsas_sdk/app.py` |
 | Typing of a strict consumer of the public API (`ci.yml`) | `MYPYPATH=src mypy --config-file tests/typing/mypy.ini tests/typing/typed_consumer.py` |
 | The documented calls under `mypy --strict` (`ci.yml`) | `LEDSAS_REQUIRE_MYPY=1 python -m pytest -q tests/test_typed_consumer.py` |
-| Unit tests on Python 3.11, 3.12, 3.13, and on 3.11 with `aio-pika` 9.x (`ci.yml`) | `pytest -m "not integration" -W error` |
+| Unit tests on Python 3.11, 3.12, 3.13, 3.14, 3.15, and on 3.11 with `aio-pika` 9.x (`ci.yml`) | `pytest -m "not integration" -W error` |
 | Example service tests (`ci.yml`) | see "Running the tests" |
 | Integration tests against RabbitMQ and Azurite, none skipped (`ci.yml`) | see "Running the tests" |
 | Build twice, identical wheels and sdists, metadata check (`ci.yml`) | see "Reproducible build" below |
@@ -223,6 +236,26 @@ workflow checks the tag (format, on `main`, equal to `pyproject.toml` and
 to PyPI (Trusted Publishing), and attaches the files and an SBOM to the Release. It relies on a
 ruleset that lets only maintainers create `v*` tags, an environment `pypi` with required
 reviewers and a `v*` tag rule, and an environment `testpypi` limited to `main`.
+
+Each file goes to PyPI with a [PEP 740](https://peps.python.org/pep-0740/) attestation, signed
+with the Trusted Publishing identity of the `Release` workflow of this repository (environment
+`pypi`). PyPI serves it from its integrity API
+(`https://pypi.org/integrity/kbm-ledsas-sdk/<version>/<file name>/provenance`). After a release,
+check both files from a clone at the release tag (the version is read from `pyproject.toml`):
+
+```bash
+(
+  VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+  python3 -m venv /tmp/attestation-check && /tmp/attestation-check/bin/pip install --quiet pypi-attestations || exit 1
+  for f in "kbm_ledsas_sdk-${VERSION}-py3-none-any.whl" "kbm_ledsas_sdk-${VERSION}.tar.gz"; do
+    /tmp/attestation-check/bin/pypi-attestations verify pypi \
+      --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk "pypi:${f}" || exit 1
+  done
+)
+```
+
+Each file prints `OK: <file name>`; a file without an attestation, or with one signed by
+another repository, fails the block (exit status 1).
 
 A release pull request is never squash-merged: it is merged with a merge commit, so the
 release commit, signed off by its author, stays on `main` unchanged and is the commit the tag

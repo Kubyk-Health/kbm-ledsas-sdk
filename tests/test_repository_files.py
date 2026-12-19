@@ -5,6 +5,7 @@ guides, workflows, packaging files), not the package: they run from a clone,
 and the sdist does not carry them (MANIFEST.in prunes tests/).
 """
 
+import json
 import os
 import re
 import shutil
@@ -345,6 +346,31 @@ def test_upgrading_shows_the_handler_registration_errors():
     assert "--upgrade-strategy eager" in text
 
 
+def test_the_live_test_runs_the_readme_rabbitmq_image_with_its_digest():
+    from tests.integration.test_readme_quickstart_live import README_RABBITMQ_IMAGE
+
+    quickstart = README[README.index("## Quickstart") : README.index("### Send it a command")]
+    found = README_RABBITMQ_IMAGE.search(quickstart)
+    assert found, "no RabbitMQ image in the README quickstart"
+    image = found.group(1)
+    assert re.fullmatch(r"rabbitmq:[0-9][\w.-]*@sha256:[0-9a-f]{64}", image), image
+    ci = read(".github/workflows/ci.yml")
+    assert re.search(rf"^\s+image: {re.escape(image)}$", ci, re.M), image  # the image CI runs
+    # A tag without a digest is still read whole; a digest that is cut short is not taken.
+    assert README_RABBITMQ_IMAGE.search(" rabbitmq:4.1.8-management-alpine\n").group(1) == (
+        "rabbitmq:4.1.8-management-alpine"
+    )
+    assert not README_RABBITMQ_IMAGE.search(" rabbitmq:4.1.8@sha256:0536ef62 ")
+
+
+def test_contributing_creates_the_environment_with_python3():
+    # Before a virtual environment exists, `python` is missing on many systems
+    # (macOS, Debian and Ubuntu install `python3` only).
+    setup = section(read("CONTRIBUTING.md"), "Development setup")
+    assert "python3 -m venv .venv" in setup
+    assert not re.search(r"^python -m venv", setup, re.M)
+
+
 def test_contributing_documents_the_integration_tests():
     text = read("CONTRIBUTING.md")
     assert "pytest -m integration" in text
@@ -423,6 +449,25 @@ def test_pypi_check_compares_the_build_digests():
     assert "DIGESTS: ${{ needs.build.outputs.digests }}" in check
     assert 'base64.b64decode(os.environ["DIGESTS"])' in check
     assert 'pathlib.Path("dist")' not in check
+
+
+def test_release_uploads_carry_attestations_and_contributing_says_how_to_check_them():
+    # PEP 740: each file is uploaded with an attestation of this workflow's Trusted
+    # Publishing identity. The action's default is on; the workflow states it, so a
+    # change of default (or an edit of the step) cannot drop it unnoticed.
+    jobs = _jobs("release.yml")
+    for name in ("publish-pypi", "publish-testpypi"):
+        publish = jobs[name].split("pypa/gh-action-pypi-publish@", 1)[1].split("\n      - ", 1)[0]
+        assert re.search(r"^          attestations: true$", publish, re.M), name
+        assert "password:" not in publish, name  # Trusted Publishing, no token
+    assert "attestations: false" not in read(".github/workflows/release.yml")
+    releases = section(read("CONTRIBUTING.md"), "Releases (maintainers)").replace("\\\n", " ")
+    releases = " ".join(releases.split())
+    assert (
+        "pypi-attestations verify pypi --repository https://github.com/Kubyk-Health/kbm-ledsas-sdk"
+        in releases
+    )
+    assert "https://pypi.org/integrity/kbm-ledsas-sdk/" in releases
 
 
 def test_release_publish_is_checked_against_pypi():
@@ -790,6 +835,132 @@ def test_the_build_backend_pins_are_the_release_toolchain_pins():
     assert [ln for ln in lock_in if re.match(r"(?:setuptools|wheel)\b", ln)] == backend
 
 
+@pytest.mark.parametrize("workflow", ALL_WORKFLOWS)
+def test_every_job_runs_on_a_pinned_runner_image(workflow):
+    # ubuntu-latest moves to a new image on GitHub's schedule; every job names one.
+    labels = re.findall(r"^\s+runs-on: (.+)$", read(f".github/workflows/{workflow}"), re.M)
+    assert labels, workflow
+    for label in labels:
+        assert re.fullmatch(r"ubuntu-\d\d\.04", label.strip()), (workflow, label)
+
+
+CI_LOCKS = {
+    ".github/ci-requirements.txt": [".github/ci-requirements.in"],
+    ".github/ci-aio-pika9-requirements.txt": [
+        ".github/ci-requirements.in",
+        ".github/ci-aio-pika9-requirements.in",
+    ],
+}
+
+
+def lock_pins(rel: str) -> list[tuple[str, str, str, int]]:
+    """(name, version, marker, number of hashes) of each pin of a hash-pinned lock."""
+    from packaging.utils import canonicalize_name
+
+    text = read(rel)
+    pins = []
+    for block in re.split(r"\n(?=[A-Za-z0-9])", text):
+        head = re.match(r"([A-Za-z0-9_.-]+)==([^\s;\\]+)(?:\s*;\s*([^\\\n]+?))?\s*\\?\n", block)
+        if head:
+            name, version, marker = head.groups()
+            pins.append(
+                (canonicalize_name(name), version, marker or "", block.count("--hash=sha256:"))
+            )
+    return pins
+
+
+def ci_pythons() -> list[str]:
+    ci = read(".github/workflows/ci.yml")
+    return json.loads(re.search(r"^\s+python-version: (\[.*\])$", ci, re.M).group(1))
+
+
+@pytest.mark.parametrize("lock", sorted(CI_LOCKS))
+def test_ci_lock_pins_what_the_package_and_its_dev_extra_require(lock):
+    """The hash-pinned CI lock holds, for every Python of the CI matrix on Linux, a
+    version inside each range of pyproject.toml (dependencies, the dev extra, the
+    build backend) and of its .in files: regenerate it (the command is in its header)
+    when one of them changes."""
+    from packaging.markers import Marker, default_environment
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    from packaging.version import Version
+
+    pins = lock_pins(lock)
+    assert pins, lock
+    for name, version, _marker, hashes in pins:
+        assert hashes >= 1, (lock, name)
+    project = tomllib.loads(read("pyproject.toml"))
+    wanted = list(project["project"]["dependencies"])
+    wanted += project["project"]["optional-dependencies"]["dev"]
+    wanted += project["build-system"]["requires"]
+    for rel in CI_LOCKS[lock]:
+        wanted += [
+            ln.strip() for ln in read(rel).splitlines() if ln.strip() and not ln.startswith("#")
+        ]
+    pythons = ci_pythons() if lock == ".github/ci-requirements.txt" else ["3.11"]
+    for python in pythons:
+        env = default_environment()
+        env.update(
+            python_version=python,
+            python_full_version=f"{python}.0",
+            sys_platform="linux",
+            platform_system="Linux",
+            platform_machine="x86_64",
+            os_name="posix",
+            implementation_name="cpython",
+            platform_python_implementation="CPython",
+        )
+        here = {
+            name: Version(version)
+            for name, version, marker, _ in pins
+            if not marker or Marker(marker).evaluate(env)
+        }
+        for line in wanted:
+            req = Requirement(line)
+            if req.marker and not req.marker.evaluate(env):
+                continue
+            name = canonicalize_name(req.name)
+            assert name in here, (lock, python, line)
+            assert req.specifier.contains(here[name], prereleases=True), (
+                lock,
+                python,
+                line,
+                str(here[name]),
+            )
+
+
+def test_ci_lock_build_backend_is_the_build_system_pins():
+    backend = tomllib.loads(read("pyproject.toml"))["build-system"]["requires"]
+    lock_in = [ln for ln in read(".github/ci-requirements.in").splitlines() if ln[:1].isalpha()]
+    assert lock_in == backend
+
+
+def test_ci_installs_its_toolchain_from_the_hash_pinned_lock():
+    ci = read(".github/workflows/ci.yml")
+    installs = [ln.strip() for ln in _code_lines("ci.yml") if re.search(r"\bpip install\b", ln)]
+    assert installs
+    for line in installs:
+        if "--require-hashes" in line:
+            # The test jobs' lock, or the release toolchain lock (the build job).
+            assert re.search(
+                r'-r (?:"\$LOCK"|\.github/(?:ci|release)-requirements\.txt)$', line
+            ), line
+        else:
+            # The package itself: no dependency and no build backend from outside the lock.
+            assert line == "pip install --no-deps --no-build-isolation -e .", line
+    for lock in CI_LOCKS:
+        assert lock in ci, lock
+    # pip check after each install: the lock holds what the installed package requires.
+    for job in ("test", "integration"):
+        install = _jobs("ci.yml")[job].split("- name: Install", 1)[1].split("\n      - ", 1)[0]
+        assert "pip install --no-deps --no-build-isolation -e ." in install, job
+        lines = [ln.strip() for ln in install.splitlines()]
+        assert "pip check" in lines, job
+        assert lines.index("pip check") > lines.index(
+            "pip install --no-deps --no-build-isolation -e ."
+        ), job
+
+
 def test_contributing_names_the_pins_updated_by_hand():
     text = " ".join(read("CONTRIBUTING.md").split())
     assert "Pins that Dependabot does not update" in text
@@ -824,19 +995,30 @@ def test_dependencies_name_the_security_floors_and_the_libraries_used_directly()
         assert set(rows[name].split(",")) == set(spec.split(",")), (name, rows[name], spec)
 
 
+def test_contributing_names_the_pythons_of_the_ci_matrix():
+    row = re.search(
+        r"^\| Unit tests on Python ([0-9., ]+), and on 3\.11 with", read("CONTRIBUTING.md"), re.M
+    )
+    assert row and row.group(1).split(", ") == ci_pythons(), row and row.group(1)
+
+
 def test_compatibility_names_every_python_release_as_tested_or_untested():
+    """Every Python the classifiers declare has a CI cell and a row; the next one is
+    "not yet tested". CI may test a Python before it is declared (a new cell goes
+    green first, the classifier follows), never the other way round."""
     table = section(read("COMPATIBILITY.md"), "Python")
-    for minor in (11, 12, 13):
-        assert re.search(rf"^\| 3\.{minor} ", table, re.M), minor
-    assert re.search(r"^\| 3\.14 and newer \| Installs, not yet tested \|$", table, re.M)
     classifiers = tomllib.loads(read("pyproject.toml"))["project"]["classifiers"]
-    tested = sorted(c.rsplit(" ", 1)[1] for c in classifiers if re.search(r"Python :: 3\.\d+$", c))
-    ci = read(".github/workflows/ci.yml")
-    assert f"python-version: {json_list(tested)}" in ci, tested
-
-
-def json_list(items: list[str]) -> str:
-    return "[" + ", ".join(f'"{i}"' for i in items) + "]"
+    declared = [c.rsplit(" ", 1)[1] for c in classifiers if re.search(r"Python :: 3\.\d+$", c)]
+    minors = sorted(int(v.split(".")[1]) for v in declared)
+    assert minors == list(range(11, minors[-1] + 1)), declared  # from 3.11, no gap
+    for minor in minors:
+        assert re.search(rf"^\| 3\.{minor} +\| ✅ \|$", table, re.M), minor
+    nxt = minors[-1] + 1
+    assert re.search(rf"^\| 3\.{nxt} and newer \| Installs, not yet tested \|$", table, re.M)
+    ci = ci_pythons()
+    assert ci == sorted(ci, key=lambda v: int(v.split(".")[1])), ci
+    assert ci[: len(minors)] == [f"3.{m}" for m in minors], (ci, declared)
+    assert f"CI tests 3.11 to 3.{minors[-1]}" in " ".join(table.split())
 
 
 # --------------------------------------------------------------------------- #
@@ -1146,7 +1328,11 @@ def test_the_base_image_bundle_is_described_as_it_is_in_0_3_7(rel):
     if rel == "UPGRADING.md":
         text = text.split("## Upgrading to 0.3.6", 1)[0]
     assert "the same pip and setuptools releases the image installs" in text, rel
-    assert "pip 26.3.1 and setuptools 84.2.1" in text, rel
+    if rel == "UPGRADING.md":  # the released 0.3.7 section, kept as released
+        assert "pip 26.3.1 and setuptools 84.2.1" in text, rel
+    else:  # the current docs: floors, never the exact release of a moving channel
+        assert "pip 26.3.1 or later and setuptools 84.2.1 or later" in text, rel
+        assert "pip 26.3.1 and setuptools 84.2.1" not in text, rel
     assert not re.search(
         r"whose pip and setuptools are old releases|brings back old pip", text
     ), rel
@@ -1590,7 +1776,10 @@ def test_ci_unit_tests_fail_on_a_warning_and_cover_aio_pika_9():
     unit = [s for s in steps("ci.yml") if '-m "not integration"' in s]
     assert unit and all("-W error" in s for s in unit), unit
     test_job = _jobs("ci.yml")["test"]
-    assert 'aio-pika: "9"' in test_job and '"aio-pika>=9.4.0,<10"' in test_job
+    assert 'aio-pika: "9"' in test_job and ".github/ci-aio-pika9-requirements.txt" in test_job
+    assert "aio-pika>=9.4.0,<10" in read(".github/ci-aio-pika9-requirements.in").splitlines()
+    pinned = {n: v for n, v, _, _ in lock_pins(".github/ci-aio-pika9-requirements.txt")}
+    assert pinned["aio-pika"].startswith("9."), pinned["aio-pika"]
 
 
 def test_every_tool_table_in_pyproject_is_a_tool_the_repository_installs():

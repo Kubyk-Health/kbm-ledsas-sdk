@@ -6,7 +6,8 @@
   the packages declare without an extra, and a component's required-extra property
   only for an extra a package of the environment requires; it names who supplies the SDK and each
   dependency (names only, no e-mail address) and the platform the closure was
-  resolved for (its CycloneDX 1.6 validation runs in the release workflow).
+  resolved for (its CycloneDX 1.6 validation runs in the release workflow); and it gives every
+  licence as an SPDX id, once (a trove classifier name is mapped, a duplicate dropped).
 """
 
 from __future__ import annotations
@@ -314,3 +315,132 @@ def test_the_sbom_compares_extra_names_normalised():
         [{"name": extra, "value": "Foo.Bar"}],
         None,
     ]
+
+
+def _licence_case() -> tuple[dict, dict]:
+    """The 0.3.7 SBOM's licence entries for aiosignal, isodate, certifi and requests (PUB-9 PKG-03), and
+    a pip report with isodate's licence text (a 3-clause BSD)."""
+    cls = "License :: OSI Approved :: "
+
+    def lic(**kw):
+        return {"license": {"acknowledgement": "declared", **kw}}
+
+    raw = {
+        "metadata": {
+            "component": {
+                "bom-ref": "root",
+                "name": "kbm-ledsas-sdk",
+                "version": "1.0.0",
+                "licenses": [lic(id="Apache-2.0")],
+            }
+        },
+        "components": [
+            {
+                "bom-ref": "aiosignal==1.4.0",
+                "name": "aiosignal",
+                "version": "1.4.0",
+                "licenses": [lic(name=cls + "Apache Software License")],
+            },
+            {
+                "bom-ref": "isodate==0.7.2",
+                "name": "isodate",
+                "version": "0.7.2",
+                "licenses": [lic(name=cls + "BSD License")],
+            },
+            {
+                "bom-ref": "certifi==1",
+                "name": "certifi",
+                "version": "1",
+                "licenses": [
+                    lic(id="MPL-2.0"),
+                    lic(name=cls + "Mozilla Public License 2.0 (MPL 2.0)"),
+                ],
+            },
+            {
+                "bom-ref": "requests==2",
+                "name": "requests",
+                "version": "2",
+                "licenses": [lic(id="Apache-2.0"), lic(name=cls + "Apache Software License")],
+            },
+            {
+                "bom-ref": "aiohttp==3",
+                "name": "aiohttp",
+                "version": "3",
+                "licenses": [{"acknowledgement": "declared", "expression": "Apache-2.0 AND MIT"}],
+            },
+        ],
+    }
+    report = {
+        "install": [
+            {
+                "metadata": {
+                    "name": "isodate",
+                    "version": "0.7.2",
+                    "license": (
+                        "Copyright (c) 2009, Gerhard Weis\nAll rights reserved.\n\nRedistribution and use in source and "
+                        "binary forms, with or without\nmodification, are permitted ...\n  * Neither the name of the authors "
+                        "nor the names of its contributors\n    may be used to endorse or promote products ..."
+                    ),
+                }
+            }
+        ]
+    }
+    return raw, report
+
+
+def test_the_sbom_gives_licences_as_spdx_ids_without_duplicates():
+    """0.3.7 PUB-9 PKG-03: aiosignal and isodate carried classifier names, certifi and requests an SPDX
+    id plus the same licence again as a classifier name."""
+    finish = load("finish_sbom")
+    raw, report = _licence_case()
+    changes, problems = finish.spdx_licenses(raw, report)
+    assert problems == []
+    got = {c["name"]: c["licenses"] for c in raw["components"]}
+    declared = {"acknowledgement": "declared"}
+    assert got["aiosignal"] == [{"license": {**declared, "id": "Apache-2.0"}}]
+    assert got["isodate"] == [{"license": {**declared, "id": "BSD-3-Clause"}}]
+    assert got["certifi"] == [{"license": {**declared, "id": "MPL-2.0"}}]
+    assert got["requests"] == [{"license": {**declared, "id": "Apache-2.0"}}]
+    assert got["aiohttp"] == [{"acknowledgement": "declared", "expression": "Apache-2.0 AND MIT"}]
+    assert raw["metadata"]["component"]["licenses"] == [
+        {"license": {**declared, "id": "Apache-2.0"}}
+    ]
+    assert "License :: " not in json.dumps(raw)
+    assert any("dropped a duplicate licence MPL-2.0" in c for c in changes)
+
+
+def test_the_sbom_reads_a_bsd_classifier_from_the_licence_text():
+    finish = load("finish_sbom")
+    assert finish.bsd_from_text(
+        "Redistribution and use in source and binary forms ... Neither the name"
+    ) == ("BSD-3-Clause")
+    assert finish.bsd_from_text(
+        "Redistribution and use in source and binary\nforms, with or without"
+    ) == ("BSD-2-Clause")
+    assert finish.bsd_from_text("BSD") is None and finish.bsd_from_text(None) is None
+
+
+def test_a_licence_classifier_without_an_spdx_id_fails_the_sbom(tmp_path):
+    finish = load("finish_sbom")
+    raw, report = _licence_case()
+    report["install"][0]["metadata"][
+        "license"
+    ] = "BSD"  # not a licence text: no way to tell 2 from 3
+    raw["components"].append(
+        {
+            "bom-ref": "x==1",
+            "name": "x",
+            "version": "1",
+            "licenses": [{"license": {"name": "License :: OSI Approved :: Some New License"}}],
+        }
+    )
+    _changes, problems = finish.spdx_licenses(raw, report)
+    assert any("isodate 0.7.2: no SPDX id" in p for p in problems), problems
+    assert any("x 1: no SPDX id for the licence classifier" in p for p in problems), problems
+    wheel = _wheel(
+        tmp_path / "kbm_ledsas_sdk-1.0.0-py3-none-any.whl", "Pub Lisher <help@example.org>"
+    )
+    _doc, problems = finish.finish(
+        {**_raw_sbom(), "components": raw["components"]}, report, wheel, "1.0.0"
+    )
+    assert any("no SPDX id" in p for p in problems), problems

@@ -3,7 +3,8 @@ name: Release
 # Two ways to run:
 #   1. Publish a GitHub Release  -> checks the tag, tests, builds (recording the
 #      SHA-256 of every file built), publishes to PyPI after checking the files
-#      against those digests, checks that PyPI holds exactly the built files,
+#      against those digests (each file with a PEP 740 attestation), checks that
+#      PyPI holds exactly the built files,
 #      then generates the SBOM and attaches the sdist, the wheel and the SBOM to
 #      the Release.
 #   2. Run manually (workflow_dispatch) on main -> the same build with a
@@ -245,6 +246,10 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
+          # A PEP 740 attestation for each file, signed with this workflow's
+          # Trusted Publishing identity (the default of the action, stated so a
+          # change of default cannot drop it). See CONTRIBUTING.md, "Releases".
+          attestations: true
           # A re-run after a partial upload skips the files PyPI already has
           # (PyPI files are immutable); the next step then fails the run unless
           # PyPI holds exactly the files built in this run.
@@ -319,6 +324,8 @@ jobs:
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
           repository-url: https://test.pypi.org/legacy/
+          # As on PyPI: a PEP 740 attestation for each file.
+          attestations: true
 
   attach-release-assets:
     name: Attach dist + SBOM to GitHub Release

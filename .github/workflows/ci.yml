@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         aio-pika: ["default"]
         include:
           # The lowest major the dependency range admits (a fresh install gets 10.x).
@@ -40,10 +40,16 @@ jobs:
         env:
           AIO_PIKA: ${{ matrix.aio-pika }}
         # The pip of actions/setup-python (pinned above by commit): no unpinned pip
-        # upgrade runs before the install.
+        # upgrade runs before the install. The toolchain comes from a hash-pinned
+        # lock (.github/ci-requirements*.txt), then the package itself, editable,
+        # with nothing else; pip check proves the lock holds what it requires.
         run: |
-          pip install -e ".[dev]"
-          if [ "$AIO_PIKA" = 9 ]; then pip install "aio-pika>=9.4.0,<10" "aiormq<7"; fi
+          set -euo pipefail
+          LOCK=.github/ci-requirements.txt
+          if [ "$AIO_PIKA" = 9 ]; then LOCK=.github/ci-aio-pika9-requirements.txt; fi
+          pip install --require-hashes -r "$LOCK"
+          pip install --no-deps --no-build-isolation -e .
+          pip check
           pip list | grep -Ei '^(aio-pika|aiormq) '
       - name: Lint (ruff)
         run: ruff check .
@@ -107,8 +113,12 @@ jobs:
           python-version: "3.11"
           cache: pip
       - name: Install
-        # The pip of actions/setup-python, as in the test job.
-        run: pip install -e ".[dev]"
+        # The pip of actions/setup-python and the hash-pinned lock, as in the test job.
+        run: |
+          set -euo pipefail
+          pip install --require-hashes -r .github/ci-requirements.txt
+          pip install --no-deps --no-build-isolation -e .
+          pip check
       - name: Start Azurite
         run: |
           set -euo pipefail

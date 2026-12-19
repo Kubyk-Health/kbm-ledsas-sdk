@@ -3,7 +3,7 @@
 pip
 build
 twine
-setuptools==84.0.0
+setuptools==84.2.1
 wheel==0.48.0
 pytest>=9.0.3
 pytest-asyncio>=1.3
