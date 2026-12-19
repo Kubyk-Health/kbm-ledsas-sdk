@@ -84,7 +84,7 @@ Every pull request runs these checks; all must pass except the advisory `mypy sr
 | Typing of the public modules (`ci.yml`) | `MYPYPATH=src mypy --strict --follow-imports=silent src/kbm_ledsas_sdk/models src/kbm_ledsas_sdk/runtime/context.py src/kbm_ledsas_sdk/blob/operations.py src/kbm_ledsas_sdk/blob/direct_operations.py src/kbm_ledsas_sdk/utils/logging.py src/kbm_ledsas_sdk/app.py` |
 | Typing of a strict consumer of the public API (`ci.yml`) | `MYPYPATH=src mypy --config-file tests/typing/mypy.ini tests/typing/typed_consumer.py` |
 | The documented calls under `mypy --strict` (`ci.yml`) | `LEDSAS_REQUIRE_MYPY=1 python -m pytest -q tests/test_typed_consumer.py` |
-| Unit tests on Python 3.11, 3.12, 3.13, and on 3.11 with `aio-pika` 9.x (`ci.yml`) | `pytest -m "not integration" -W error` |
+| Unit tests on Python 3.11, 3.12, 3.13, 3.14, 3.15, and on 3.11 with `aio-pika` 9.x (`ci.yml`) | `pytest -m "not integration" -W error` |
 | Example service tests (`ci.yml`) | see "Running the tests" |
 | Integration tests against RabbitMQ and Azurite, none skipped (`ci.yml`) | see "Running the tests" |
 | Build twice, identical wheels and sdists, metadata check (`ci.yml`) | see "Reproducible build" below |

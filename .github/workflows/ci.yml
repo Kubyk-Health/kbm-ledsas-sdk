@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
         aio-pika: ["default"]
         include:
           # The lowest major the dependency range admits (a fresh install gets 10.x).

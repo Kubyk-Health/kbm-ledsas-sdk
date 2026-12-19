@@ -970,19 +970,30 @@ def test_dependencies_name_the_security_floors_and_the_libraries_used_directly()
         assert set(rows[name].split(",")) == set(spec.split(",")), (name, rows[name], spec)
 
 
+def test_contributing_names_the_pythons_of_the_ci_matrix():
+    row = re.search(
+        r"^\| Unit tests on Python ([0-9., ]+), and on 3\.11 with", read("CONTRIBUTING.md"), re.M
+    )
+    assert row and row.group(1).split(", ") == ci_pythons(), row and row.group(1)
+
+
 def test_compatibility_names_every_python_release_as_tested_or_untested():
+    """Every Python the classifiers declare has a CI cell and a row; the next one is
+    "not yet tested". CI may test a Python before it is declared (a new cell goes
+    green first, the classifier follows), never the other way round."""
     table = section(read("COMPATIBILITY.md"), "Python")
-    for minor in (11, 12, 13):
-        assert re.search(rf"^\| 3\.{minor} ", table, re.M), minor
-    assert re.search(r"^\| 3\.14 and newer \| Installs, not yet tested \|$", table, re.M)
     classifiers = tomllib.loads(read("pyproject.toml"))["project"]["classifiers"]
-    tested = sorted(c.rsplit(" ", 1)[1] for c in classifiers if re.search(r"Python :: 3\.\d+$", c))
-    ci = read(".github/workflows/ci.yml")
-    assert f"python-version: {json_list(tested)}" in ci, tested
-
-
-def json_list(items: list[str]) -> str:
-    return "[" + ", ".join(f'"{i}"' for i in items) + "]"
+    declared = [c.rsplit(" ", 1)[1] for c in classifiers if re.search(r"Python :: 3\.\d+$", c)]
+    minors = sorted(int(v.split(".")[1]) for v in declared)
+    assert minors == list(range(11, minors[-1] + 1)), declared  # from 3.11, no gap
+    for minor in minors:
+        assert re.search(rf"^\| 3\.{minor} +\| ✅ \|$", table, re.M), minor
+    nxt = minors[-1] + 1
+    assert re.search(rf"^\| 3\.{nxt} and newer \| Installs, not yet tested \|$", table, re.M)
+    ci = ci_pythons()
+    assert ci == sorted(ci, key=lambda v: int(v.split(".")[1])), ci
+    assert ci[: len(minors)] == [f"3.{m}" for m in minors], (ci, declared)
+    assert f"CI tests 3.11 to 3.{minors[-1]}" in " ".join(table.split())
 
 
 # --------------------------------------------------------------------------- #
