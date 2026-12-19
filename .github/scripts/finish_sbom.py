@@ -32,6 +32,15 @@ the result:
 - the platform the closure was resolved for (``metadata.properties``): the
   component hashes are those of the files pip installed for that Python
   version and platform;
+- licences as SPDX ids: ``cyclonedx-py environment`` records a licence a package
+  declares only by a trove classifier as that classifier's text
+  (``{"license": {"name": "License :: OSI Approved :: Apache Software License"}}``),
+  and a package that declares an SPDX id and a classifier twice (certifi,
+  requests); each classifier name becomes its SPDX id (``CLASSIFIER_SPDX``; the
+  ambiguous "BSD License" is read from the package's licence text in the pip
+  report: 3-clause or 2-clause), and the entries that are then the same are
+  dropped; a classifier this script cannot map fails the SBOM (add it to
+  ``CLASSIFIER_SPDX``);
 - no ``file://`` URL (a path on the build machine) anywhere in the document;
 - valid CycloneDX 1.6.
 
@@ -221,6 +230,77 @@ def prune_edges(raw: dict, report: dict) -> list[str]:
     return dropped
 
 
+# Trove licence classifiers with one SPDX id. "BSD License" names no single licence: it is read
+# from the package's licence text (``bsd_from_text``).
+CLASSIFIER_SPDX = {
+    "License :: OSI Approved :: Apache Software License": "Apache-2.0",
+    "License :: OSI Approved :: MIT License": "MIT",
+    "License :: OSI Approved :: MIT No Attribution License (MIT-0)": "MIT-0",
+    "License :: OSI Approved :: Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0",
+    "License :: OSI Approved :: ISC License (ISCL)": "ISC",
+    "License :: OSI Approved :: Python Software Foundation License": "PSF-2.0",
+    "License :: OSI Approved :: The Unlicense (Unlicense)": "Unlicense",
+    "License :: OSI Approved :: Zero-Clause BSD (0BSD)": "0BSD",
+    "License :: OSI Approved :: Boost Software License 1.0 (BSL-1.0)": "BSL-1.0",
+    "License :: OSI Approved :: Historical Permission Notice and Disclaimer (HPND)": "HPND",
+    "License :: OSI Approved :: GNU Lesser General Public License v3 (LGPLv3)": "LGPL-3.0-only",
+    "License :: OSI Approved :: GNU Lesser General Public License v3 or later (LGPLv3+)": "LGPL-3.0-or-later",
+    "License :: OSI Approved :: GNU Library or Lesser General Public License (LGPL)": None,
+    "License :: OSI Approved :: BSD License": None,
+}
+BSD_CLASSIFIER = "License :: OSI Approved :: BSD License"
+
+
+def bsd_from_text(text: str | None) -> str | None:
+    """BSD-3-Clause or BSD-2-Clause from a BSD licence text; None when the text is not one."""
+    flat = " ".join((text or "").split()).lower()
+    if "redistribution and use in source and binary forms" not in flat:
+        return None
+    if "neither the name" in flat or "endorse or promote products" in flat:
+        return "BSD-3-Clause"
+    return "BSD-2-Clause"
+
+
+def spdx_licenses(raw: dict, report: dict) -> tuple[list[str], list[str]]:
+    """Replace classifier licence names with SPDX ids and drop the entries that are then the same
+    (see the module docstring); return (changes, problems) as text lines."""
+    texts: dict[str, str] = {}
+    for item in report.get("install", []):
+        meta = item.get("metadata", {})
+        if meta.get("name"):
+            texts[_norm(meta["name"])] = meta.get("license") or ""
+    changes: list[str] = []
+    problems: list[str] = []
+    for comp in [raw.get("metadata", {}).get("component", {}), *raw.get("components", [])]:
+        entries = comp.get("licenses")
+        if not entries or any("expression" in e for e in entries):
+            continue  # CycloneDX: one expression, or licence objects; an expression is left as declared
+        label = f"{comp.get('name')} {comp.get('version')}"
+        kept: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            lic = dict(entry.get("license") or {})
+            name = lic.get("name")
+            if name and name.startswith("License :: "):
+                spdx = CLASSIFIER_SPDX.get(name)
+                if name == BSD_CLASSIFIER:
+                    spdx = bsd_from_text(texts.get(_norm(comp.get("name", ""))))
+                if spdx is None:
+                    problems.append(f"{label}: no SPDX id for the licence classifier {name!r}")
+                else:
+                    del lic["name"]
+                    lic["id"] = spdx
+                    changes.append(f"{label}: {name!r} -> {spdx}")
+            key = ("id", lic["id"]) if "id" in lic else ("name", str(lic.get("name")))
+            if key in seen:
+                changes.append(f"{label}: dropped a duplicate licence {key[1]}")
+                continue
+            seen.add(key)
+            kept.append({**entry, "license": lic})
+        comp["licenses"] = kept
+    return changes, problems
+
+
 def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, list[str]]:
     problems: list[str] = []
     hashes: dict[tuple[str, str], str] = {}
@@ -251,6 +331,10 @@ def finish(raw: dict, report: dict, wheel: Path, version: str) -> tuple[dict, li
         print(f"SBOM: dropped the edge {edge} (no requirement for this environment)")
     for extra in prune_required_extras(raw, report):
         print(f"SBOM: dropped the required extra {extra} (no requirement for this environment)")
+    changes, licence_problems = spdx_licenses(raw, report)
+    for change in changes:
+        print(f"SBOM: licence {change}")
+    problems += licence_problems
     publisher = wheel_publisher(wheel)
     if not publisher:
         problems.append(
