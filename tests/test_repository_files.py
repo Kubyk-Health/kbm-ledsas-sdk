@@ -1002,6 +1002,13 @@ def test_contributing_names_the_pythons_of_the_ci_matrix():
     assert row and row.group(1).split(", ") == ci_pythons(), row and row.group(1)
 
 
+def test_readme_names_the_tested_pythons():
+    classifiers = tomllib.loads(read("pyproject.toml"))["project"]["classifiers"]
+    declared = [c.rsplit(" ", 1)[1] for c in classifiers if re.search(r"Python :: 3\.\d+$", c)]
+    installation = " ".join(section(README, "Installation").split())
+    assert f"Requires Python 3.11 or newer (tested on 3.11 to {declared[-1]})" in installation
+
+
 def test_compatibility_names_every_python_release_as_tested_or_untested():
     """Every Python the classifiers declare has a CI cell and a row; the next one is
     "not yet tested". CI may test a Python before it is declared (a new cell goes

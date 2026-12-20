@@ -29,10 +29,10 @@ python3 -m venv .venv
 pip install kbm-ledsas-sdk
 ```
 
-Requires Python 3.11 or newer: if `python3 --version` prints an older version, use a newer
-interpreter in the first line (`python3.11 -m venv .venv`, for example). The quickstart below runs
-in a shell where this environment is active (`. .venv/bin/activate`). From a clone:
-`pip install -e ".[dev]"`.
+Requires Python 3.11 or newer (tested on 3.11 to 3.15): if `python3 --version` prints an older
+version, use a newer interpreter in the first line (`python3.11 -m venv .venv`, for example). The
+quickstart below runs in a shell where this environment is active (`. .venv/bin/activate`). From a
+clone: `pip install -e ".[dev]"`.
 
 ## Quickstart
 

@@ -10,9 +10,11 @@ upgrade: [UPGRADING.md](UPGRADING.md). What changed: [CHANGELOG.md](CHANGELOG.md
 | 3.11   | ✅ |
 | 3.12   | ✅ |
 | 3.13   | ✅ |
-| 3.14 and newer | Installs, not yet tested |
+| 3.14   | ✅ |
+| 3.15   | ✅ |
+| 3.16 and newer | Installs, not yet tested |
 
-The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.13. On 3.14
+The wheel declares `Requires-Python >=3.11` with no upper bound; CI tests 3.11 to 3.15. On 3.14
 and newer, `pydantic` must be a release with wheels for that Python: the floor, 2.8.2, does not
 install there (its pydantic-core has no such wheel and does not build), so a pin at the floor
 fails; an unpinned install resolves a newer `pydantic`.
