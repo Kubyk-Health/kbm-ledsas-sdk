@@ -54,7 +54,7 @@ services:
 
   azurite:
     # Pinned tag — keeps the local-dev image reproducible across machines.
-    image: mcr.microsoft.com/azure-storage/azurite:3.34.0@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
     ports:
       - "127.0.0.1:${HELLO_WORLD_BLOB_PORT:-10000}:10000"  # Blob service (queue/table not mapped)
     # --skipApiVersionCheck lets newer azure-storage-blob SDKs negotiate
