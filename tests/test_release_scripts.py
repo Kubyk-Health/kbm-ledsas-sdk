@@ -2,6 +2,8 @@
 
 - ``.github/scripts/normalize_sdist.py``: the sdist's archive headers name no
   account and no build time, and two builds give the same bytes;
+- ``.github/scripts/release_checksums.sh``: the source archive of the release and SHA256SUMS over
+  every file of it;
 - ``.github/scripts/finish_sbom.py``: the SBOM keeps only the dependency edges
   the packages declare without an extra, and a component's required-extra property
   only for an extra a package of the environment requires; it names who supplies the SDK and each
@@ -12,10 +14,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
 import re
+import shutil
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
@@ -518,8 +523,69 @@ def test_the_release_assets_are_attached_on_a_release_and_checked_on_a_rehearsal
         "attach-release-assets",
     }
     steps = text.split("  attach-release-assets:\n", 1)[1]
-    upload = steps.split("- name: Upload sdist, wheel and SBOM to the Release\n", 1)[1]
+    checks, upload = steps.split("- name: Upload the files to the Release\n", 1)
     assert upload.lstrip().startswith("if: github.event_name == 'release'\n")
+    # the source archive and the checksums are made in a rehearsal too, and all of it is uploaded
+    assert "- name: Add the source archive and SHA256SUMS\n        run: |\n" in checks
+    assert ".github/scripts/release_checksums.sh release-files\n" in checks
+    assert 'gh release upload "$TAG" release-files/* --clobber' in upload
+
+
+def _git(cwd: Path, *arguments: str) -> None:
+    identity = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *identity, *arguments], cwd=cwd, check=True, capture_output=True)
+
+
+@pytest.fixture()
+def release_tree(tmp_path: Path) -> tuple[Path, Path]:
+    """A small repository at 1.2.3 with the script, and the three files of a build."""
+    repository, files = tmp_path / "repo", tmp_path / "files"
+    script = repository / ".github" / "scripts" / "release_checksums.sh"
+    script.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / ".github" / "scripts" / script.name, script)
+    (repository / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n', encoding="utf-8")
+    (repository / "examples").mkdir()
+    (repository / "examples" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+    _git(repository, "init", "-q")
+    _git(repository, "add", "-A")
+    _git(repository, "commit", "-q", "-m", "x")
+    (repository / "untracked.txt").write_text("not in the commit\n", encoding="utf-8")
+    files.mkdir()
+    for name in ("sdk-1.2.3-py3-none-any.whl", "sdk-1.2.3.tar.gz", "sdk-1.2.3.cdx.json"):
+        (files / name).write_bytes(name.encode())
+    return script, files
+
+
+def test_the_source_archive_and_the_checksums_of_a_release(release_tree):
+    script, files = release_tree
+    runs = []
+    for _ in range(2):  # a second run replaces both files and gives the same bytes
+        subprocess.run(
+            [str(script), str(files)], cwd=script.parent, check=True, capture_output=True
+        )
+        runs.append((files / "SHA256SUMS").read_text(encoding="utf-8"))
+    assert runs[0] == runs[1]
+    sums = dict(reversed(line.split("  ", 1)) for line in runs[0].splitlines())
+    archive = "kbm-ledsas-sdk-1.2.3-source.tar.gz"
+    assert set(sums) == {p.name for p in files.iterdir()} - {"SHA256SUMS"} and len(sums) == 4
+    for name, digest in sums.items():
+        assert hashlib.sha256((files / name).read_bytes()).hexdigest() == digest, name
+    with tarfile.open(files / archive) as tar:
+        names = [m.name for m in tar.getmembers() if m.isfile()]
+    assert "kbm-ledsas-sdk-1.2.3/examples/main.py" in names
+    assert all(n.startswith("kbm-ledsas-sdk-1.2.3/") for n in names)
+    assert not any("untracked" in n for n in names)
+
+
+@pytest.mark.parametrize("version", ['version = "1.2.3.dev101"', "", 'version = "1.2"'])
+def test_the_checksums_need_one_release_version(release_tree, version):
+    script, files = release_tree
+    (script.parents[2] / "pyproject.toml").write_text(f"[project]\n{version}\n", encoding="utf-8")
+    run = subprocess.run(
+        [str(script), str(files)], cwd=script.parent, capture_output=True, text=True
+    )
+    assert run.returncode == 1 and "no single release version" in run.stderr
+    assert not (files / "SHA256SUMS").exists()
 
 
 def test_the_job_model_skips_a_job_behind_a_skipped_one():

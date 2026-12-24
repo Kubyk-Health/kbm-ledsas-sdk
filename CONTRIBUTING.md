@@ -233,7 +233,7 @@ A release is a GitHub Release on a `v<version>` tag of a commit on `main`. The `
 workflow checks the tag (format, on `main`, equal to `pyproject.toml` and
 `kbm_ledsas_sdk.__version__`), runs the tests, builds with the hash-pinned toolchain
 (`.github/release-requirements.txt`), checks the built files' SHA-256 before and after the upload
-to PyPI (Trusted Publishing), and attaches the files and an SBOM to the Release. It relies on a
+to PyPI (Trusted Publishing), and attaches the files, an SBOM, a source archive and `SHA256SUMS` to the Release. It relies on a
 ruleset that lets only maintainers create `v*` tags, an environment `pypi` with required
 reviewers and a `v*` tag rule, and an environment `testpypi` limited to `main`.
 
@@ -281,8 +281,9 @@ Before tagging:
 2. Set the `[<version>]` date in `CHANGELOG.md` and the `Release:` date at the end of
    `docs/SDK_API_REFERENCE.md` to the release day (UTC).
 3. Rehearse with a manual run of the workflow on `main` (TestPyPI, a `.devN` version). The run
-   ends with the job that attaches the files to the Release; there it only checks that the wheel,
-   the sdist and the SBOM are present.
+   ends with the job that attaches the files to the Release; there it checks that the wheel,
+   the sdist and the SBOM are present and makes the source archive and `SHA256SUMS`, and uploads
+   nothing.
 
 ### Pins that Dependabot does not update
 
