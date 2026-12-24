@@ -319,7 +319,7 @@ def test_the_sbom_compares_extra_names_normalised():
 
 
 def _licence_case() -> tuple[dict, dict]:
-    """The 0.3.7 SBOM's licence entries for aiosignal, isodate, certifi and requests (PUB-9 PKG-03), and
+    """The 0.3.7 SBOM's licence entries for aiosignal, isodate, certifi and requests, and
     a pip report with isodate's licence text (a 3-clause BSD)."""
     cls = "License :: OSI Approved :: "
 
@@ -390,7 +390,7 @@ def _licence_case() -> tuple[dict, dict]:
 
 
 def test_the_sbom_gives_licences_as_spdx_ids_without_duplicates():
-    """0.3.7 PUB-9 PKG-03: aiosignal and isodate carried classifier names, certifi and requests an SPDX
+    """In the 0.3.7 SBOM, aiosignal and isodate carried classifier names, certifi and requests an SPDX
     id plus the same licence again as a classifier name."""
     finish = load("finish_sbom")
     raw, report = _licence_case()

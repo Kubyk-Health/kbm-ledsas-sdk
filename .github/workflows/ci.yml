@@ -123,7 +123,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name azurite -p 127.0.0.1:10000:10000 "$AZURITE_IMAGE" \
-            azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+            azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --disableTelemetry
           for _ in $(seq 60); do nc -z 127.0.0.1 10000 && exit 0; sleep 1; done
           docker logs azurite
           exit 1
