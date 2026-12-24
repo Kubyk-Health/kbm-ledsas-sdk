@@ -345,6 +345,9 @@ jobs:
     permissions:
       contents: write        # required to upload assets to the Release
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: dist
@@ -363,10 +366,19 @@ jobs:
             echo "::error::expected one wheel, one sdist and one SBOM to attach"
             exit 1
           fi
-      - name: Upload sdist, wheel and SBOM to the Release
+      # The archive GitHub makes for a tag may change its bytes; this one is a file
+      # of the Release, so SHA256SUMS can name it beside the other three.
+      - name: Add the source archive and SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir release-files
+          cp dist/* sbom/*.cdx.json release-files/
+          .github/scripts/release_checksums.sh release-files
+          test "$(wc -l < release-files/SHA256SUMS)" -eq 4
+      - name: Upload the files to the Release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
           REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" dist/* sbom/*.cdx.json --clobber --repo "$REPO"
+        run: gh release upload "$TAG" release-files/* --clobber --repo "$REPO"
