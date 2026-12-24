@@ -955,3 +955,23 @@ def test_the_readme_says_a_warning_level_log_carries_no_deployment_id():
     )
     assert "with `KBM_LEDSAS_LOG_LEVEL=WARNING` the log carries none: read it from `/health`" in row
     assert "on the log of such a run" not in row
+
+
+def test_every_azurite_command_disables_telemetry():
+    commands = []
+    for rel in (
+        "README.md",
+        ".github/workflows/ci.yml",
+        "examples/hello_world_service/deploy/local/docker-compose.yml",
+    ):
+        for line in read(rel).replace("\\\n", " ").splitlines():
+            if re.search(r"\bazurite(?:-blob)?\s+--", line):
+                commands.append(rel)
+                assert "--disableTelemetry" in line, (rel, line)
+    assert len(commands) == 3, commands
+
+
+def test_the_installation_says_which_python_refuses_a_bare_pip_install():
+    text = flat(section(README, "Installation"))
+    assert "a current Python refuses" not in text
+    assert "the Python of Homebrew and of current Linux distributions refuses `pip install`" in text

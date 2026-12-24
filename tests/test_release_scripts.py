@@ -15,6 +15,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import tarfile
 import zipfile
 from pathlib import Path
@@ -318,7 +319,7 @@ def test_the_sbom_compares_extra_names_normalised():
 
 
 def _licence_case() -> tuple[dict, dict]:
-    """The 0.3.7 SBOM's licence entries for aiosignal, isodate, certifi and requests (PUB-9 PKG-03), and
+    """The 0.3.7 SBOM's licence entries for aiosignal, isodate, certifi and requests, and
     a pip report with isodate's licence text (a 3-clause BSD)."""
     cls = "License :: OSI Approved :: "
 
@@ -389,7 +390,7 @@ def _licence_case() -> tuple[dict, dict]:
 
 
 def test_the_sbom_gives_licences_as_spdx_ids_without_duplicates():
-    """0.3.7 PUB-9 PKG-03: aiosignal and isodate carried classifier names, certifi and requests an SPDX
+    """In the 0.3.7 SBOM, aiosignal and isodate carried classifier names, certifi and requests an SPDX
     id plus the same licence again as a classifier name."""
     finish = load("finish_sbom")
     raw, report = _licence_case()
@@ -444,3 +445,89 @@ def test_a_licence_classifier_without_an_spdx_id_fails_the_sbom(tmp_path):
         {**_raw_sbom(), "components": raw["components"]}, report, wheel, "1.0.0"
     )
     assert any("no SPDX id" in p for p in problems), problems
+
+
+# --- which jobs of the Release workflow run -----------------------------------------------------
+
+
+def _release_jobs(text: str) -> dict[str, tuple[list[str], str]]:
+    """Job id -> (the jobs it needs, its condition) of a workflow file."""
+    body = text.split("\njobs:\n", 1)[1]
+    blocks = re.split(r"(?m)^  ([\w-]+):\n", body)
+    jobs = {}
+    for name, block in zip(blocks[1::2], blocks[2::2], strict=True):
+        needs = re.search(r"(?m)^    needs: \[?([^\]\n]+)\]?$", block)
+        condition = re.search(r"(?m)^    if: (?:>-\n((?:      .*\n)+)|(.*)\n)", block)
+        text_of = " ".join((condition.group(1) or condition.group(2)).split()) if condition else ""
+        jobs[name] = (
+            [n.strip() for n in needs.group(1).split(",")] if needs else [],
+            re.sub(r"^\$\{\{ | \}\}$", "", text_of),
+        )
+    return jobs
+
+
+def _jobs_that_run(jobs: dict[str, tuple[list[str], str]], event: str) -> set[str]:
+    """The jobs GitHub runs when every job that starts succeeds. A condition without a status
+    function is `success() && (<condition>)`, and `success()` is false when any job before this
+    one, however far back, was skipped."""
+    results: dict[str, str] = {}
+
+    def before(name: str) -> set[str]:
+        direct = jobs[name][0]
+        return set(direct).union(*(before(n) for n in direct))
+
+    def result(name: str) -> str:
+        if name in results:
+            return results[name]
+        needs, condition = jobs[name]
+        expression = re.sub(
+            r"needs\.([\w-]+)\.result", lambda m: repr(result(m.group(1))), condition or "true"
+        )
+        for old, new in (
+            ("github.event_name", repr(event)),
+            ("github.ref", repr("refs/heads/main")),
+            ("!cancelled()", "True"),
+            ("&&", " and "),
+            ("||", " or "),
+            ("true", "True"),
+        ):
+            expression = expression.replace(old, new)
+        runs = eval(expression, {"__builtins__": {}})  # noqa: S307 - this repository's own file
+        if not re.search(r"\b(always|cancelled|failure|success)\(\)", condition):
+            runs = runs and all(result(n) == "success" for n in before(name))
+        results[name] = "success" if runs else "skipped"
+        return results[name]
+
+    return {name for name in jobs if result(name) == "success"}
+
+
+def test_the_release_assets_are_attached_on_a_release_and_checked_on_a_rehearsal():
+    text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    jobs = _release_jobs(text)
+    assert _jobs_that_run(jobs, "release") == {
+        "build",
+        "publish-pypi",
+        "sbom",
+        "attach-release-assets",
+    }
+    # the rehearsal runs the same job up to the upload, so its condition is exercised there
+    assert _jobs_that_run(jobs, "workflow_dispatch") == {
+        "build",
+        "publish-testpypi",
+        "sbom",
+        "attach-release-assets",
+    }
+    steps = text.split("  attach-release-assets:\n", 1)[1]
+    upload = steps.split("- name: Upload sdist, wheel and SBOM to the Release\n", 1)[1]
+    assert upload.lstrip().startswith("if: github.event_name == 'release'\n")
+
+
+def test_the_job_model_skips_a_job_behind_a_skipped_one():
+    """The 0.3.7 workflow: `if: github.event_name == 'release'` behind the skipped rehearsal job."""
+    jobs = {
+        "build": ([], ""),
+        "publish-testpypi": (["build"], "github.event_name == 'workflow_dispatch'"),
+        "sbom": (["build", "publish-testpypi"], "!cancelled() && needs.build.result == 'success'"),
+        "attach": (["sbom"], "github.event_name == 'release'"),
+    }
+    assert _jobs_that_run(jobs, "release") == {"build", "sbom"}

@@ -190,6 +190,16 @@ def test_readme_features_name_every_blob_method():
     assert methods and methods <= named, sorted(methods - named)
 
 
+def test_readme_local_development_uses_the_archive_of_this_release():
+    """The archive, the directory it unpacks to and the installed version are one release, the
+    one the README documents."""
+    body = section(read("README.md"), "Local development")
+    archives = re.findall(r"kbm-ledsas-sdk/archive/\S+", body)
+    assert archives == [f"kbm-ledsas-sdk/archive/refs/tags/v{VERSION}.tar.gz"], archives
+    assert f"cd kbm-ledsas-sdk-{VERSION}/examples/hello_world_service" in body
+    assert f"pip install kbm-ledsas-sdk=={VERSION}" in body
+
+
 def test_readme_local_development_loads_the_env_file_from_a_clone():
     local = section(README, "Local development")
     assert "From a clone of this repository" in local
@@ -270,7 +280,6 @@ def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
     base = " ".join(section(read("COMPATIBILITY.md"), "Container base image").split())
     assert "same recipe" not in base
     assert "not published" not in base
-    assert "provenance attestation" not in base
     assert "carries no `org.opencontainers.image.source` label" in base
     assert "Verify an image by its digest: the table above lists each image's digest" in base
     # where a digest published after the release tag is recorded
@@ -288,7 +297,12 @@ def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
     assert rows
     for row in rows:
         assert re.search(r"`sha256:[0-9a-f]{64}`", row), row
-        assert "SBOM attestation" in row, row
+        assert re.search(r"SBOM (?:and build provenance )?attestation", row), row
+    # a row that names the build provenance attestation needs the command that reads it
+    if any("build provenance" in row for row in rows):
+        assert "--format '{{json .Provenance}}'" in base
+    else:
+        assert "provenance attestation" not in base
 
 
 def _base_image_rows() -> dict[str, str]:
@@ -369,6 +383,11 @@ def test_contributing_creates_the_environment_with_python3():
     setup = section(read("CONTRIBUTING.md"), "Development setup")
     assert "python3 -m venv .venv" in setup
     assert not re.search(r"^python -m venv", setup, re.M)
+
+
+def test_contributing_commands_start_with_python3():
+    """`python` is missing on many systems until an environment is active."""
+    assert not re.findall(r"(?<![\w/.-])python -m venv", read("CONTRIBUTING.md"))
 
 
 def test_contributing_documents_the_integration_tests():
@@ -572,7 +591,11 @@ def test_publish_checks_the_build_digests_and_runs_no_unpinned_code_first():
         assert check < job.index("pypa/gh-action-pypi-publish"), name
     # The SBOM job (unpinned dependency closure) runs after the upload.
     assert "publish-pypi" in jobs["sbom"].split("needs:", 1)[1].splitlines()[0]
-    assert re.search(r"^    needs: \[publish-pypi, sbom\]$", jobs["attach-release-assets"], re.M)
+    assert re.search(
+        r"^    needs: \[publish-pypi, publish-testpypi, sbom\]$",
+        jobs["attach-release-assets"],
+        re.M,
+    )
 
 
 def test_release_and_ci_normalise_the_sdist_before_its_digest():
@@ -1609,8 +1632,11 @@ def resolves_as_written(dotted: str) -> bool:
 
 @pytest.mark.parametrize("rel", ["README.md", "UPGRADING.md", "COMPATIBILITY.md"])
 def test_every_dotted_package_name_in_the_guides_resolves(rel):
-    names = sorted(set(_DOTTED.findall(read(rel))))
-    assert [n for n in names if not resolves_as_written(n)] == []
+    text = read(rel)
+    names = set(_DOTTED.findall(text))
+    # a logger name is no import path
+    names -= set(re.findall(r"\blogger name\s+`(kbm_ledsas_sdk\.[\w.]+)`", text))
+    assert [n for n in sorted(names) if not resolves_as_written(n)] == []
 
 
 def test_resolves_as_written_refuses_a_path_through_an_attribute():
@@ -1642,11 +1668,13 @@ def test_upgrading_quotes_the_registration_errors_of_the_package():
     ):
         with pytest.raises((TypeError, ValueError)) as info:
             ServiceApp(service_name="svc").handler(name, version=version)(handler)
-        raised.append(f"{type(info.value).__name__}: {info.value}")
+        raised.append(info.value)
     assert len(quoted) == len(raised)
     for line, actual in zip(quoted, raised, strict=True):
-        expected = line[:-3].rstrip() if line.endswith("...") else line
-        assert actual.startswith(expected), (line, actual)
+        # the section is a release's history: the class it quotes stays a base of what is raised
+        class_name, expected = line.removesuffix("...").rstrip().split(": ", 1)
+        assert class_name in {c.__name__ for c in type(actual).__mro__}, (line, type(actual))
+        assert str(actual).startswith(expected), (line, actual)
 
 
 def test_upgrading_tells_how_a_handler_that_assigns_a_model_field_ends():

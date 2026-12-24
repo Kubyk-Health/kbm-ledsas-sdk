@@ -60,7 +60,8 @@ services:
     # --skipApiVersionCheck lets newer azure-storage-blob SDKs negotiate
     # API versions this Azurite image doesn't recognize yet; -l /data keeps
     # Azurite's data in the azurite_data volume (until `down -v`).
-    command: azurite --blobHost 0.0.0.0 -l /data --skipApiVersionCheck
+    # --disableTelemetry: the emulator sends no usage data.
+    command: azurite --blobHost 0.0.0.0 -l /data --skipApiVersionCheck --disableTelemetry
     volumes:
       - azurite_data:/data
     healthcheck:

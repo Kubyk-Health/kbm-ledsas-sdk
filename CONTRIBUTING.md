@@ -268,7 +268,7 @@ checks" above and three checks that no pull-request workflow runs:
 
 - `actionlint` on the workflows (`actionlint .github/workflows/*.yml`);
 - an install of the built wheel into a new virtual environment, outside the clone:
-  `python -m venv /tmp/wheel-check && /tmp/wheel-check/bin/pip install dist/*.whl && (cd /tmp && /tmp/wheel-check/bin/python -c "import kbm_ledsas_sdk; print(kbm_ledsas_sdk.__version__)")`;
+  `python3 -m venv /tmp/wheel-check && /tmp/wheel-check/bin/pip install dist/*.whl && (cd /tmp && /tmp/wheel-check/bin/python -c "import kbm_ledsas_sdk; print(kbm_ledsas_sdk.__version__)")`;
 - the steps of the `Generate SBOM` job of `.github/workflows/release.yml` on that wheel, which end
   with `.github/scripts/finish_sbom.py` (it checks the SBOM it writes).
 
@@ -276,9 +276,13 @@ Before tagging:
 
 1. Change every `blob/v<previous>/` and `tree/v<previous>/` link in `README.md`,
    `pyproject.toml` and `src/` to `v<version>`; the `Release` workflow refuses a tag whose links
-   name `main` or another tag.
-2. Set the `[<version>]` date in `CHANGELOG.md` to the release day (UTC).
-3. Rehearse with a manual run of the workflow on `main` (TestPyPI, a `.devN` version).
+   name `main` or another tag. The source archive and its directory under "Local development" in
+   `README.md` name the same version (a test checks it).
+2. Set the `[<version>]` date in `CHANGELOG.md` and the `Release:` date at the end of
+   `docs/SDK_API_REFERENCE.md` to the release day (UTC).
+3. Rehearse with a manual run of the workflow on `main` (TestPyPI, a `.devN` version). The run
+   ends with the job that attaches the files to the Release; there it only checks that the wheel,
+   the sdist and the SBOM are present.
 
 ### Pins that Dependabot does not update
 

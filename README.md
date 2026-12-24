@@ -21,7 +21,8 @@ health endpoints.
 
 ## Installation
 
-In a virtual environment (a current Python refuses `pip install` outside one):
+In a virtual environment (the Python of Homebrew and of current Linux distributions refuses
+`pip install` outside one):
 
 ```bash
 python3 -m venv .venv
@@ -123,7 +124,7 @@ docker run -d --name ledsas-quickstart-rabbitmq -p 127.0.0.1:5672:5672 \
   rabbitmq:4.1.8-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
 docker run -d --name ledsas-quickstart-azurite -p 127.0.0.1:10000:10000 \
   mcr.microsoft.com/azure-storage/azurite:3.34.0@sha256:0a47e12e3693483cef5c71f35468b91d751611f172d2f97414e9c69113b106d9 \
-  azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck
+  azurite-blob --blobHost 0.0.0.0 --skipApiVersionCheck --disableTelemetry
 # Wait until RabbitMQ has started (at most 2 minutes; stops at once if the container is not running):
 for i in $(seq 60); do
   docker logs ledsas-quickstart-rabbitmq 2>&1 | grep -q "Server startup complete" && break
@@ -531,6 +532,12 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 
 These documents and the example service are in the GitHub repository, at this release's tag. The
 packages on PyPI do not include them: they carry the SDK's source, this page and the license files.
+
+## Support
+
+Ask questions and report bugs in
+[GitHub Issues](https://github.com/Kubyk-Health/kbm-ledsas-sdk/issues). Do not report a security problem there: see the
+next section.
 
 ## Contributing, security and license
 
