@@ -190,6 +190,16 @@ def test_readme_features_name_every_blob_method():
     assert methods and methods <= named, sorted(methods - named)
 
 
+def test_readme_local_development_uses_the_archive_of_this_release():
+    """The archive, the directory it unpacks to and the installed version are one release, the
+    one the README documents."""
+    body = section(read("README.md"), "Local development")
+    archives = re.findall(r"kbm-ledsas-sdk/archive/\S+", body)
+    assert archives == [f"kbm-ledsas-sdk/archive/refs/tags/v{VERSION}.tar.gz"], archives
+    assert f"cd kbm-ledsas-sdk-{VERSION}/examples/hello_world_service" in body
+    assert f"pip install kbm-ledsas-sdk=={VERSION}" in body
+
+
 def test_readme_local_development_loads_the_env_file_from_a_clone():
     local = section(README, "Local development")
     assert "From a clone of this repository" in local
@@ -369,6 +379,11 @@ def test_contributing_creates_the_environment_with_python3():
     setup = section(read("CONTRIBUTING.md"), "Development setup")
     assert "python3 -m venv .venv" in setup
     assert not re.search(r"^python -m venv", setup, re.M)
+
+
+def test_contributing_commands_start_with_python3():
+    """`python` is missing on many systems until an environment is active."""
+    assert not re.findall(r"(?<![\w/.-])python -m venv", read("CONTRIBUTING.md"))
 
 
 def test_contributing_documents_the_integration_tests():
@@ -572,7 +587,11 @@ def test_publish_checks_the_build_digests_and_runs_no_unpinned_code_first():
         assert check < job.index("pypa/gh-action-pypi-publish"), name
     # The SBOM job (unpinned dependency closure) runs after the upload.
     assert "publish-pypi" in jobs["sbom"].split("needs:", 1)[1].splitlines()[0]
-    assert re.search(r"^    needs: \[publish-pypi, sbom\]$", jobs["attach-release-assets"], re.M)
+    assert re.search(
+        r"^    needs: \[publish-pypi, publish-testpypi, sbom\]$",
+        jobs["attach-release-assets"],
+        re.M,
+    )
 
 
 def test_release_and_ci_normalise_the_sdist_before_its_digest():

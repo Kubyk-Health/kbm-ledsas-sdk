@@ -9,7 +9,8 @@ name: Release
 #      the Release.
 #   2. Run manually (workflow_dispatch) on main -> the same build with a
 #      ".devN" version, published to TestPyPI only (a rehearsal of the whole
-#      flow; every run gets a new version, so it can be repeated).
+#      flow up to the upload of the Release assets; every run gets a new
+#      version, so it can be repeated).
 #
 # What is built is the tagged commit as it is: nothing in the tree is rewritten
 # before the build (the links of the package page already name the release
@@ -329,10 +330,16 @@ jobs:
 
   attach-release-assets:
     name: Attach dist + SBOM to GitHub Release
-    if: github.event_name == 'release'
     # After publish-pypi, whose last step proves PyPI holds exactly these files:
     # --clobber then only ever replaces an asset with the file PyPI has.
-    needs: [publish-pypi, sbom]
+    # The condition names the results it needs behind !cancelled(): without a
+    # status function GitHub skips a job as soon as any job before it was skipped,
+    # and one of the two publish jobs is skipped in every run. On a rehearsal
+    # the job runs up to the upload, so the condition is exercised there too.
+    needs: [publish-pypi, publish-testpypi, sbom]
+    if: >-
+      ${{ !cancelled() && needs.sbom.result == 'success' &&
+      (needs.publish-pypi.result == 'success' || needs.publish-testpypi.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -346,7 +353,18 @@ jobs:
         with:
           name: sbom
           path: sbom
+      - name: Check the three assets (wheel, sdist, SBOM)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          wheels=(dist/*.whl) sdists=(dist/*.tar.gz) sboms=(sbom/*.cdx.json)
+          printf '%s\n' "${wheels[@]}" "${sdists[@]}" "${sboms[@]}"
+          if [ "${#wheels[@]}" -ne 1 ] || [ "${#sdists[@]}" -ne 1 ] || [ "${#sboms[@]}" -ne 1 ]; then
+            echo "::error::expected one wheel, one sdist and one SBOM to attach"
+            exit 1
+          fi
       - name: Upload sdist, wheel and SBOM to the Release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
