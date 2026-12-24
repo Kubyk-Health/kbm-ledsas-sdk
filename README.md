@@ -533,6 +533,12 @@ list. A `KBM_LEDSAS_*` variable the SDK does not know is reported at startup.
 These documents and the example service are in the GitHub repository, at this release's tag. The
 packages on PyPI do not include them: they carry the SDK's source, this page and the license files.
 
+## Support
+
+Ask questions and report bugs in
+[GitHub Issues](https://github.com/Kubyk-Health/kbm-ledsas-sdk/issues). Do not report a security problem there: see the
+next section.
+
 ## Contributing, security and license
 
 See [CONTRIBUTING.md](https://github.com/Kubyk-Health/kbm-ledsas-sdk/blob/v0.3.7/CONTRIBUTING.md) (commits need a DCO sign-off) and the
