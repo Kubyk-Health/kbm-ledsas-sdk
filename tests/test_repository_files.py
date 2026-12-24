@@ -1632,8 +1632,11 @@ def resolves_as_written(dotted: str) -> bool:
 
 @pytest.mark.parametrize("rel", ["README.md", "UPGRADING.md", "COMPATIBILITY.md"])
 def test_every_dotted_package_name_in_the_guides_resolves(rel):
-    names = sorted(set(_DOTTED.findall(read(rel))))
-    assert [n for n in names if not resolves_as_written(n)] == []
+    text = read(rel)
+    names = set(_DOTTED.findall(text))
+    # a logger name is no import path
+    names -= set(re.findall(r"\blogger name\s+`(kbm_ledsas_sdk\.[\w.]+)`", text))
+    assert [n for n in sorted(names) if not resolves_as_written(n)] == []
 
 
 def test_resolves_as_written_refuses_a_path_through_an_attribute():
@@ -1665,11 +1668,13 @@ def test_upgrading_quotes_the_registration_errors_of_the_package():
     ):
         with pytest.raises((TypeError, ValueError)) as info:
             ServiceApp(service_name="svc").handler(name, version=version)(handler)
-        raised.append(f"{type(info.value).__name__}: {info.value}")
+        raised.append(info.value)
     assert len(quoted) == len(raised)
     for line, actual in zip(quoted, raised, strict=True):
-        expected = line[:-3].rstrip() if line.endswith("...") else line
-        assert actual.startswith(expected), (line, actual)
+        # the section is a release's history: the class it quotes stays a base of what is raised
+        class_name, expected = line.removesuffix("...").rstrip().split(": ", 1)
+        assert class_name in {c.__name__ for c in type(actual).__mro__}, (line, type(actual))
+        assert str(actual).startswith(expected), (line, actual)
 
 
 def test_upgrading_tells_how_a_handler_that_assigns_a_model_field_ends():
