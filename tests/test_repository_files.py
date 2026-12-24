@@ -280,7 +280,6 @@ def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
     base = " ".join(section(read("COMPATIBILITY.md"), "Container base image").split())
     assert "same recipe" not in base
     assert "not published" not in base
-    assert "provenance attestation" not in base
     assert "carries no `org.opencontainers.image.source` label" in base
     assert "Verify an image by its digest: the table above lists each image's digest" in base
     # where a digest published after the release tag is recorded
@@ -298,7 +297,12 @@ def test_compatibility_says_how_to_verify_the_base_image_without_its_recipe():
     assert rows
     for row in rows:
         assert re.search(r"`sha256:[0-9a-f]{64}`", row), row
-        assert "SBOM attestation" in row, row
+        assert re.search(r"SBOM (?:and build provenance )?attestation", row), row
+    # a row that names the build provenance attestation needs the command that reads it
+    if any("build provenance" in row for row in rows):
+        assert "--format '{{json .Provenance}}'" in base
+    else:
+        assert "provenance attestation" not in base
 
 
 def _base_image_rows() -> dict[str, str]:
