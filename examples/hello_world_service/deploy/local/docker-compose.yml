@@ -35,7 +35,7 @@ services:
     # RabbitMQ 4.1 (LTS).
     # Pinned by patch tag and digest (the digest wins): the same image on
     # every machine. To update, change both together.
-    image: rabbitmq:4.1.8-management-alpine@sha256:0536ef62227b73fa6930a8533b96f1f957a638010a5e04f3e770ba74c646dbf9
+    image: rabbitmq:4.4.2-management-alpine@sha256:6d46b6db6905068152b2930d3301ec7a8ab5ed4b287e2c8f57f23c86a338cd5a
     ports:
       - "127.0.0.1:${HELLO_WORLD_AMQP_PORT:-5672}:5672"    # AMQP protocol
       - "127.0.0.1:${HELLO_WORLD_MGMT_PORT:-15672}:15672"  # Management UI
